@@ -530,7 +530,7 @@ void testLateSiblingJunctionAtOrPastAPlannedCheckpoint() {
 // checkpoint a state the sibling resumes from: it is published as a junction
 // and outlives the producer's later progress instead of rolling with it.
 void testSharedJunctionAtACheckpointIsReusable() {
-  test::EngineHarness h({.pages = 512});
+  test::EngineHarness h({.pages = 512, .engine = {.prefillCheckpointTokens = 4096}});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   Events &events = h.events;
@@ -1030,7 +1030,7 @@ void testEndedReplyKeepsItsLastCheckpoint() {
 // prompt without a head keeps none: the second conversation starts from 0.
 void testASecondConversationResumesAtASharedHead() {
   for (const uint32_t headTokens : {3000U, 1024U, 512U, 0U}) {
-    test::EngineHarness h({.pages = 1024});
+    test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096}});
     Events &events = h.events;
     engine::Engine &engine = h.engine;
     double now = 1;
@@ -1140,7 +1140,7 @@ void testANewSessionInAnotherDirectoryResumesBelowItsHead() {
   };
   for (const Session &sizes : {Session{27'584, 2'236, 24'576}, Session{13'000, 2'000, 12'288},
                                Session{8'500, 1'500, 4'096}}) {
-    test::EngineHarness h({.pages = 2048});
+    test::EngineHarness h({.pages = 2048, .engine = {.prefillCheckpointTokens = 4096}});
     // A session's first request: the tools and the system prompt, whose last 300 tokens are its directory's, and a
     // first message of its own.
     const auto session = [&](uint64_t id, uint32_t directory, uint32_t message) {
@@ -1177,7 +1177,8 @@ void testANewSessionInAnotherDirectoryResumesBelowItsHead() {
 // next conversation, whose head first differs at 4,500, resumes at that checkpoint.
 void testACommandCapturesTheCheckpointBeforeTheHead() {
   constexpr uint32_t kHead = 4530;
-  test::EngineHarness h({.pages = 1024});
+  constexpr uint32_t checkpoint = 4096;
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = checkpoint}});
   const auto conversation = [&](uint64_t id, uint32_t differs, uint32_t session) {
     std::vector<uint32_t> prompt(kHead + 2500);
     std::iota(prompt.begin(), prompt.end(), 1);
@@ -1194,8 +1195,7 @@ void testACommandCapturesTheCheckpointBeforeTheHead() {
   h.engine.submit(conversation(2, kHead, 20'000));
   h.runUntil([&] { return idle(h.engine); }, "the first conversation did not complete");
   require(h.events.starts.back() == 1024, "the first conversation did not resume at 1,024");
-  const uint32_t checkpoint = engine::kPrefillCheckpointTokens;
-  require(checkpoint == 4096 && 3072 + model::ExecutionLimits::prefillTokenBudget > kHead,
+  require(3072 < checkpoint && checkpoint < kHead && 3072 + model::ExecutionLimits::prefillTokenBudget > kHead,
           "the checkpoint and the head's end do not lie in one command");
   h.engine.submit(conversation(3, 4500, 30'000));
   h.runUntil([&] { return idle(h.engine); }, "the second conversation did not complete");
@@ -1341,7 +1341,7 @@ void testCompletedReplyStateIsDroppedAtTheWall() {
 // a reclaim at turn 2's last page, 256.
 void testRepliesAreKeptOnceAConversationRendersThemBack() {
   const auto starts = [](uint32_t output, std::vector<bool> reclaimAfter, bool otherwise = false) {
-    test::EngineHarness h({.pages = 512});
+    test::EngineHarness h({.pages = 512, .engine = {.replyCheckpointTokens = 0}});
     Executor &executor = h.model;
     engine::Engine &engine = h.engine;
     executor.decodeFinishes = false;
@@ -1810,7 +1810,7 @@ void testReplyCaptureReusesACheckpointAsItIs() {
 // more to the SSD tier.
 void testRetryLeavesAnOpportunisticReplyOpportunistic() {
   const auto reclaimed = [](uint64_t turns) {
-    test::EngineHarness h({.pages = 512});
+    test::EngineHarness h({.pages = 512, .engine = {.replyCheckpointTokens = 0}});
     Executor &executor = h.model;
     engine::Engine &engine = h.engine;
     executor.decodeFinishes = false;
@@ -3111,7 +3111,7 @@ void testReplayFindsItsOwnBlocks() {
 // restores there, which the other request computed, and counts it though it
 // started cold.
 void testResumePastItsBlocksCountsAnotherRequestsKv() {
-  test::EngineHarness h({.pages = 1024});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096}});
   Executor &executor = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;

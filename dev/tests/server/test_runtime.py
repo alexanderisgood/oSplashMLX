@@ -1433,7 +1433,8 @@ class RuntimeTests(unittest.TestCase):
         factory = FakeFactory(initial_output=b"")
         commands = []
 
-        def spawn(command, **_options):
+        def spawn(command, **options):
+            self.assertEqual(options["env"]["OSPLASHMLX_REPLY_CHECKPOINT_TOKENS"], "0")
             commands.append(command)
             process = factory()
             if factory.initial_output == b"":
@@ -1443,6 +1444,7 @@ class RuntimeTests(unittest.TestCase):
 
         runtime = engine_runtime.MultiplexedRuntime(
             ("splash", "serve-native"),
+            engine_environment={"OSPLASHMLX_REPLY_CHECKPOINT_TOKENS": "0"},
             relaunch_command=lambda first: (
                 "splash",
                 "serve-native",

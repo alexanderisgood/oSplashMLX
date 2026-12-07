@@ -278,7 +278,7 @@ void testCancellationInFlightAtBoundaryPublishesNoState() {
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor(1);
   Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = 4096}), resources, executor, events);
   guardReleases(storage, engine);
   std::vector<uint32_t> prompt(4097, 11);
 
@@ -750,7 +750,7 @@ void testDuplicateCaptureIsDropped() {
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor;
   Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = 4096}), resources, executor, events);
   guardReleases(storage, engine);
   const std::vector<uint32_t> prompt(5001, 7);
   auto producer = request(1, prompt);
@@ -894,7 +894,7 @@ void testConcurrencyLimitDoesNotEvictCache() {
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor(1);
   Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = 4096}), resources, executor, events);
   guardReleases(storage, engine);
 
   engine.submit(request(22, std::vector<uint32_t>(65, 22)));
@@ -3312,7 +3312,7 @@ void testResumedProducerPlansJunctionsForSiblings() {
   Executor executor(2);
   Events events;
   GovernedHost host;
-  EngineConfig config = host.connect({});
+  EngineConfig config = host.connect({.prefillCheckpointTokens = 4096});
   engine::Engine engine(config, resources, executor, events);
   guardReleases(storage, engine);
   std::vector<uint32_t> prompt(20001);
@@ -6182,6 +6182,7 @@ void testCaptureKvPastTheMarginCutsNoCommand() {
     test::EngineHarness harness({.pages = 4 * extentPages,
                                  .pageBytes = pageBytes,
                                  .extentPages = extentPages,
+                                 .engine = {.prefillCheckpointTokens = 4096},
                                  .memory = test::FakeMemory::Config{},
                                  .timing = &test::kM6FlashNextQ2,
                                  .shape = test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget,

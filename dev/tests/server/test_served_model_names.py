@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 import transformers
 
+from dev.tests.server.main_args import main_args
 from dev.tests.server_fixtures import (
     PATHS,
     CharTokenizer,
@@ -22,7 +23,6 @@ from dev.tests.server_fixtures import (
     engine_ready,
     judgment_body,
     keep_stop_signals,
-    main_args,
     make_frontend,
     request_body,
     server_arguments,

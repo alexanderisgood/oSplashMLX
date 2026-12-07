@@ -16,6 +16,7 @@ from unittest import mock
 import transformers
 
 from dev.tests import native_peer
+from dev.tests.server.main_args import main_args
 from dev.tests.server_fixtures import (
     READY,
     FakeFactory,
@@ -25,7 +26,6 @@ from dev.tests.server_fixtures import (
     Plan,
     chat_body,
     console_written,
-    main_args,
     make_frontend,
     make_job,
     starts_read_late,

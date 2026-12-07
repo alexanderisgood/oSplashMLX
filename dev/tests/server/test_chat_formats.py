@@ -26,6 +26,7 @@ from tokenizers import (
 from transformers import PreTrainedTokenizerFast
 
 from dev.tests import server_fixtures as fixtures
+from dev.tests.server.main_args import main_args
 from dev.tests.tool_output import (
     argument_grammar,
     project,
@@ -2000,7 +2001,7 @@ class ServedFamilyTests(unittest.TestCase):
         runtime.capabilities = fixtures.engine_ready(131072)
         tokenizer = object()
         with (
-            mock.patch.object(api, "parse_args", return_value=fixtures.main_args()),
+            mock.patch.object(api, "parse_args", return_value=main_args()),
             fixtures.unprepared_hold(family),
             mock.patch.object(api, "load_thinking_key", return_value=None),
             mock.patch.object(

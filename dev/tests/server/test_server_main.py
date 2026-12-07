@@ -18,6 +18,7 @@ import transformers
 
 from dev.tests import native_peer
 from dev.tests.installer_fixtures import DENSE, MODEL, family_config
+from dev.tests.server.main_args import main_args
 from dev.tests.server_fixtures import (
     NO_THINKING_END,
     FakeFactory,
@@ -25,7 +26,6 @@ from dev.tests.server_fixtures import (
     console_written,
     engine_ready,
     keep_stop_signals,
-    main_args,
     unprepared_hold,
 )
 from install import families
@@ -42,7 +42,7 @@ GOLDEN = Path(__file__).parent
 class ServerMainTests(unittest.TestCase):
     def test_sigterm_uses_the_normal_main_cleanup_path(self):
         # Without a drain (--shutdown-timeout 0), as before drains existed.
-        args = main_args(shutdown_timeout=0)
+        args = main_args(shutdown_timeout=0, reply_checkpoint_tokens=2048)
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(262144)
         backend = mock.Mock()
@@ -114,7 +114,10 @@ class ServerMainTests(unittest.TestCase):
         runtime.kill.assert_called_once_with()
         command = ["splash", "serve-native", "model", "auto", "auto"]
         runtime_type.assert_called_once_with(
-            command, relaunch_command=mock.ANY, pending_limit=1
+            command,
+            relaunch_command=mock.ANY,
+            engine_environment={"OSPLASHMLX_REPLY_CHECKPOINT_TOKENS": "2048"},
+            pending_limit=1,
         )
         # Every relaunch asks for the context the first engine served.
         relaunch_command = runtime_type.call_args.kwargs["relaunch_command"]

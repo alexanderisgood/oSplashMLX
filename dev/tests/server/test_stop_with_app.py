@@ -13,10 +13,10 @@ from unittest import mock
 
 import transformers
 
+from dev.tests.server.main_args import main_args
 from dev.tests.server_fixtures import (
     NO_THINKING_END,
     keep_stop_signals,
-    main_args,
     unprepared_hold,
 )
 from server import server as api

@@ -7,9 +7,7 @@
 #include "engine/Status.hpp"
 #include "engine/ThermalState.hpp"
 
-#include <charconv>
 #include <chrono>
-#include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -122,21 +120,6 @@ protocolLimitsFor(const model::ModelCapabilities &capabilities,
     const protocol::ProtocolLimits &limits, uint32_t lanes);
 
 struct RuntimeBootstrapConfig {
-    // The serve launcher passes its reply interval to each native child,
-    // including relaunches, in the child process environment.
-    RuntimeBootstrapConfig() {
-        if (const char *setting = std::getenv("OSPLASHMLX_REPLY_CHECKPOINT_TOKENS")) {
-            const std::string_view value(setting);
-            uint32_t tokens = 0;
-            const auto end = setting + value.size();
-            const auto parsed = std::from_chars(setting, end, tokens);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || tokens % KvCache::pageTokens)
-                throw std::invalid_argument("--reply-checkpoint-tokens requires zero or a multiple of " +
-                                            std::to_string(KvCache::pageTokens));
-            nativeLoop.engine.replyCheckpointTokens = tokens;
-        }
-    }
-
     RuntimeResourcesConfig resources;
     // A relaunch serves its context (RuntimeResourcesConfig::relaunchContext)
     // as far as the memory plan holds it. Otherwise a zero engine maxContext

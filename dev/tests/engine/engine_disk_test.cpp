@@ -125,7 +125,7 @@ void testStateAlreadyOnDiskIsDeduplicated() {
   executor.stateTier = std::make_shared<OffloadControl>();
   executor.stateTier->ready = true;
   Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = 4096}), cache, executor, events);
   guardReleases(storage, engine);
   const std::vector<uint32_t> prompt(5001, 7);
   auto producer = request(1, prompt);
@@ -149,6 +149,7 @@ void testStateAlreadyOnDiskIsDeduplicated() {
 // A long prefill's disk checkpoint outlives its cancelled request: a branch restores it rather than
 // replay, and keeps it.
 void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
+  constexpr uint32_t checkpoint = 4096;
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
@@ -158,9 +159,9 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
   executor.stateTier->ready = true;
   executor.restoreControl->promotionDenied = true;
   Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = checkpoint}), cache, executor, events);
   guardReleases(storage, engine);
-  const std::vector<uint32_t> donor(2 * kPrefillCheckpointTokens + 1, 61);
+  const std::vector<uint32_t> donor(2 * checkpoint + 1, 61);
   engine.submit(request(600, donor));
   for (uint32_t step = 0; step < 128; ++step) {
     static_cast<void>(engine.tick(step + 1));
@@ -186,8 +187,8 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
   executor.restoreControl->ready = true;
   runUntilIdle(engine);
   counters = engine.snapshot();
-  require(events.starts.back() == 4096 &&
-              executor.restored == 4096 && executor.prefillRows == 6144 + 2049 &&
+  require(events.starts.back() == checkpoint &&
+              executor.restored == checkpoint && executor.prefillRows == 6144 + 2049 &&
               counters.completed == 1 && events.failedCount == 0 &&
               counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0,
@@ -197,6 +198,7 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
 // A final state refused beside another lane's write leaves the disk checkpoint, and the next turn
 // resumes from it, whether the request was cancelled or completed.
 void testFailedFinalStateKeepsTheDiskCheckpoint() {
+  constexpr uint32_t checkpoint = 4096;
   for (bool cancel : {true, false}) {
     test::TestKvStorage storage(512, 4096, 4);
     KvPool pool(storage, 0);
@@ -207,9 +209,9 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
     executor.stateTier->ready = true;
     executor.restoreControl->promotionDenied = true;
     Events events;
-    engine::Engine engine(test::engineConfig(), cache, executor, events);
+    engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = checkpoint}), cache, executor, events);
     guardReleases(storage, engine);
-    const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 1, 65);
+    const std::vector<uint32_t> prompt(2 * checkpoint + 1, 65);
     EngineRequest decoding = request(610, prompt);
     decoding.maxNewTokens = 64;
     engine.submit(decoding);
@@ -249,8 +251,8 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
     executor.restoreControl->ready = true;
     runUntilIdle(engine);
     counters = engine.snapshot();
-    require(events.starts.back() == 4096 &&
-                executor.restored == 4096 && counters.cancelled == (cancel ? 1U : 0U) &&
+    require(events.starts.back() == checkpoint &&
+                executor.restored == checkpoint && counters.cancelled == (cancel ? 1U : 0U) &&
                 counters.completed == (cancel ? 2U : 3U) && events.failedCount == 0 &&
                 counters.resources.stateCache.checkpointEntries == 1 &&
                 counters.resources.stateCache.checkpointRetirements == 0,
@@ -261,6 +263,7 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
 // A disk checkpoint stays the recovery point until its successor is published; a retry resumes
 // from it.
 void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
+  constexpr uint32_t checkpoint = 4096;
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
@@ -270,10 +273,10 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
   executor.stateTier->ready = true;
   executor.restoreControl->promotionDenied = true;
   Events events;
-  engine::Engine engine(test::engineConfig(), cache, executor, events);
+  engine::Engine engine(test::engineConfig({.prefillCheckpointTokens = checkpoint}), cache, executor, events);
   guardReleases(storage, engine);
   // Checkpoints at 4096 and 8192, the replay point at 12288.
-  const std::vector<uint32_t> prompt(3 * kPrefillCheckpointTokens + 1, 67);
+  const std::vector<uint32_t> prompt(3 * checkpoint + 1, 67);
   engine.submit(request(620, prompt));
   for (uint32_t step = 0; step < 128; ++step) {
     static_cast<void>(engine.tick(step + 1));
@@ -296,7 +299,7 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
           "the next checkpoint was not refused beside the other lane's write");
   require(counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0 &&
-              cache.probe(prompt, {}).cachedTokens() == kPrefillCheckpointTokens,
+              cache.probe(prompt, {}).cachedTokens() == checkpoint,
           "a checkpoint that was not published retired the one on disk");
   engine.cancel(620, 0.0);
   executor.stateTier->ready = true;
@@ -305,8 +308,8 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
   static_cast<void>(engine.tick(2000));
   executor.restoreControl->ready = true;
   runUntilIdle(engine);
-  require(events.starts.back() == kPrefillCheckpointTokens &&
-              executor.restored == kPrefillCheckpointTokens && events.failedCount == 0,
+  require(events.starts.back() == checkpoint &&
+              executor.restored == checkpoint && events.failedCount == 0,
           "the retry did not resume from the checkpoint on disk");
 }
 
