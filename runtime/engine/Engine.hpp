@@ -25,10 +25,10 @@
 namespace splash::engine {
 
 // Prefill checkpoints sit at multiples of this many tokens
-// (plannedCheckpoints) by default: two draft windows balance recovery
-// granularity and capture work.
-inline constexpr uint32_t kPrefillCheckpointTokens =
-    2 * model::ExecutionLimits::draftContextTokens;
+// (plannedCheckpoints), one draft window by default.
+inline constexpr uint32_t kPrefillCheckpointTokens = model::ExecutionLimits::draftContextTokens;
+inline constexpr uint32_t kReplyCheckpointTokens = 1024;
+static_assert(kReplyCheckpointTokens % KvCache::pageTokens == 0);
 static_assert(kPrefillCheckpointTokens >= model::ExecutionLimits::draftContextTokens &&
                   kPrefillCheckpointTokens % KvCache::pageTokens == 0,
               "a prefill checkpoint interval spans a draft window and whole KV pages");
@@ -67,6 +67,8 @@ struct EngineConfig final {
   double decodeGapMilliseconds = 500.0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
+  // Zero keeps just the existing rolling reply checkpoint.
+  uint32_t replyCheckpointTokens = kReplyCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
   // The governor that admits the engine's memory and whose ledger holds
   // the requests' claims on it (ClaimHandle), which connectToGovernor sets.
@@ -547,6 +549,9 @@ private:
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
     StateCheckpoint latestCheckpoint;
+    uint32_t lastDurableReplyCheckpointTokens = 0;
+    // Depth through which published reply pages have checked for </think>.
+    uint32_t checkedReplyTokens = 0;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
@@ -884,6 +889,9 @@ private:
   bool publishStateBoundary(Request &request, Request::StateBoundary objective,
                             std::shared_ptr<const CompositeState> state, bool recycled,
                             bool fromLane, double nowMilliseconds);
+  // Promote a periodic or structural reply capture in place. False leaves
+  // the page under the rolling checkpoint policy.
+  bool keepReplyCheckpoint(Request &request, uint64_t block, uint32_t tokens, double nowMilliseconds);
   // Takes what the plan's lanes need to run it as planned, and returns
   // Runnable with its items and captures; or, when that changed what the
   // plan was made from, Replan, the lanes refused added to `excluded`, a

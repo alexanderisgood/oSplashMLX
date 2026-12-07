@@ -515,6 +515,7 @@ class MultiplexedRuntime:
         # starts `command` again.
         relaunch_command: Callable[[wire.ReadyEvent], Sequence[str]] | None = None,
         process_factory: Callable[[], ProcessLike] | None = None,
+        engine_environment: dict[str, str] | None = None,
         startup_timeout: float = supervision.START_TIMEOUT_SECONDS,
         pending_limit: int = 64,
         eager_start: bool = False,
@@ -533,6 +534,7 @@ class MultiplexedRuntime:
         self._thresholds = supervision.THRESHOLDS
         self._relaunch_command = relaunch_command
         self._process_factory = process_factory
+        self._engine_environment = dict(engine_environment or {})
         self._startup_timeout = startup_timeout
         self._pending_limit = pending_limit
         self._admission_slots = threading.BoundedSemaphore(pending_limit)
@@ -609,7 +611,7 @@ class MultiplexedRuntime:
         return tuple(self._relaunch_command(first))
 
     @staticmethod
-    def _spawn(command: Sequence[str]) -> ProcessLike:
+    def _spawn(command: Sequence[str], environment=None) -> ProcessLike:
         # The engine shares the server's process group, so that a stop of the
         # group (Ctrl+C, the app, a supervisor) or its kill takes it too; it
         # then ends on the server's own SIGTERM alone, which follows the
@@ -620,7 +622,7 @@ class MultiplexedRuntime:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
-            env=dict(os.environ, SPLASH_ENGINE_STOPPED_BY_PARENT="1"),
+            env={**os.environ, **(environment or {}), "SPLASH_ENGINE_STOPPED_BY_PARENT": "1"},
         )
 
     @property
@@ -1018,7 +1020,7 @@ class MultiplexedRuntime:
         try:
             command = self._launch_command()
             if self._process_factory is None:
-                process = self._spawn(command)
+                process = self._spawn(command, self._engine_environment)
                 # The engine's lines reach the console as the server's do: one
                 # that stops draining never blocks the engine loop, which
                 # writes one at each request's first token.

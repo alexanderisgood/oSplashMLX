@@ -59,7 +59,8 @@ void runUntilCheckpoint(test::EngineHarness &h, uint64_t publications) {
 }
 
 void testConcurrentProgressRetainsAtMostOnePointPerLane() {
-  test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
+  test::EngineHarness h({.pages = 2048, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   Events &events = h.events;
@@ -255,7 +256,8 @@ void testRetryRetiresCheckpointAtDeeperJunction() {
 }
 
 void testPinnedCheckpointSkipsReplacementButNotOrdinaryState() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
@@ -263,7 +265,7 @@ void testPinnedCheckpointSkipsReplacementButNotOrdinaryState() {
   engine.submit(request(540, prompt));
   runUntilCheckpoint(h, 1);
   auto pinned = resources.lookup(prompt, {});
-  require(pinned.resumeBoundary() == kPrefillCheckpointTokens,
+  require(pinned.resumeBoundary() == 4096,
           "fixture did not pin its checkpoint");
   h.runUntilIdle();
   // The checkpoints at 8192 and 12288 cannot retire the pinned one: their
@@ -329,7 +331,8 @@ void testPinnedPredecessorTakesNoRoomFromOtherStates() {
 // unpinned while the command runs, it takes the predecessor's buffers after it;
 // still pinned, it is not published.
 void testPinnedPredecessorReleasedDuringTheCommand() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   Events &events = h.events;
@@ -344,7 +347,7 @@ void testPinnedPredecessorReleasedDuringTheCommand() {
   };
   // Checkpoints at 4096 and 8192: the command [6144, 8192) ends at the
   // second.
-  const std::vector<uint32_t> prompt(3 * kPrefillCheckpointTokens + 1, 43);
+  const std::vector<uint32_t> prompt(3 * 4096 + 1, 43);
   engine.submit(request(1, prompt));
   double now = 1;
   tickUntil(h, now,
@@ -354,14 +357,13 @@ void testPinnedPredecessorReleasedDuringTheCommand() {
             },
             "the request did not reach the command before its next checkpoint");
   CacheLookup pinned = resources.lookup(prompt, {});
-  require(pinned.resumeBoundary() == kPrefillCheckpointTokens,
-          "fixture did not pin the lane's checkpoint");
+  require(pinned.resumeBoundary() == 4096, "fixture did not pin the lane's checkpoint");
   // Memory is full: buffers come only from a state the cache lets go.
   memoryFull = true;
   *executor.evictedStateBytes = 0;
   executor.holdPrefillUntil = std::make_shared<std::atomic<bool>>(false);
   require(tickAt(h, now++) && engine.commandInFlight() &&
-              executor.requests.at(1).position == 2 * kPrefillCheckpointTokens,
+              executor.requests.at(1).position == 2 * 4096,
           "the command did not run to the next checkpoint");
   pinned = {};
   *executor.holdPrefillUntil = true;
@@ -372,7 +374,7 @@ void testPinnedPredecessorReleasedDuringTheCommand() {
               executor.snapshots == 1 &&
               counters.resources.stateCache.checkpointRetirements == 1 &&
               counters.resources.stateCache.evictions == 0 &&
-              resources.probe(prompt, {}).cachedTokens() == 2 * kPrefillCheckpointTokens,
+              resources.probe(prompt, {}).cachedTokens() == 2 * 4096,
           "the checkpoint was not taken in its predecessor's buffers once the pin went");
   executor.holdPrefillUntil.reset();
   memoryFull = false;
@@ -432,7 +434,8 @@ void testRollingHandleCannotRetirePromotedState() {
 // command, beside the lane's checkpoint, and its command captures it; the
 // lane's checkpoint retires once the next one is published.
 void testCheckpointRetiresOnceItsSuccessorIsPublished() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
@@ -464,7 +467,8 @@ void testInterruptedCommandKeepsTheLanesCheckpoint() {
   enum class End { Cancelled, Expired, Failed };
   for (const bool full : {false, true}) {
     for (const End end : {End::Cancelled, End::Expired, End::Failed}) {
-      test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+      test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                             .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
       engine::Cache &resources = h.cache;
       Executor &executor = h.model;
       Events &events = h.events;
@@ -536,7 +540,8 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
   enum class Kind { Junction, Checkpoint, ReplayPoint };
   for (const Kind kind : {Kind::Junction, Kind::Checkpoint, Kind::ReplayPoint}) {
     for (const bool cancelled : {false, true}) {
-      test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+      test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                             .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
       engine::Cache &resources = h.cache;
       Executor &executor = h.model;
       Events &events = h.events;
@@ -649,7 +654,8 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
 // earlier progress point. Past it, the replay state finds no checkpoint of
 // the lane's to keep.
 void testJunctionRetiresEarlierProgressPoint() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   engine::Engine &engine = h.engine;
   const std::vector<uint32_t> prompt(20001, 29);
@@ -683,7 +689,8 @@ void testJunctionRetiresEarlierProgressPoint() {
 // first's kept last checkpoint, pins a junction where they part, which retires
 // that checkpoint, and the third resumes at the junction.
 void testSecondConversationResumesFromTheLastCheckpoint() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   Events &events = h.events;
@@ -740,7 +747,8 @@ void testSecondConversationResumesFromTheLastCheckpoint() {
 // interval plans none: such a request starts from the start and keeps no
 // checkpoint.
 void testShortSharedPrefixFindsAndKeepsNoCheckpoint() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Events &events = h.events;
   engine::Engine &engine = h.engine;
   // Checkpoints at 4096 and 8192; the one at 8192 stays.
@@ -816,7 +824,8 @@ void testKeptCheckpointGoesFirstUnderPressure() {
 // refused, it stays the second's recovery point.
 void testSharedCheckpointSurvivesPeerReplayPoint() {
   for (const bool refused : {false, true}) {
-    test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
+    test::EngineHarness h({.pages = 2048, .engine = {.prefillCheckpointTokens = 4096},
+                           .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
     engine::Cache &resources = h.cache;
     Executor &executor = h.model;
     Events &events = h.events;
@@ -984,7 +993,8 @@ void suspendWithoutTheReplayPoint(test::EngineHarness &h, double &now, const std
 // generated history past it keeps the checkpoint it resumed from cached beside
 // both: the state past the replay point takes no checkpoint's buffers.
 void testStatePastTheReplayPointKeepsTheCheckpoint() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
@@ -1095,7 +1105,7 @@ void testShortSuffixContinuesCheckpointDraftState() {
 }
 
 void testDefaultCheckpointRestoresLatestCommittedPrefix() {
-  test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 2048, .shape = test::commandShape(1024)});
   engine::Cache &resources = h.cache;
   Executor &executor = h.model;
   Events &events = h.events;
@@ -1105,24 +1115,24 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
   for (uint32_t step = 0; step < 128; ++step) {
     static_cast<void>(tickAt(h, step + 1));
     if (!engine.commandInFlight() &&
-        executor.requests.at(600).position == 22528)
+        executor.requests.at(600).position == 23552)
       break;
   }
   const auto committed = engine.snapshot();
-  require(!engine.commandInFlight() && executor.prefillRows == 22528 &&
-              executor.requests.at(600).position == 22528 &&
-              committed.resources.pool.pagesPrefix == 22528 / KvCache::pageTokens,
-          "fixture did not commit 22528 prompt tokens before cancellation");
-  require(committed.checkpointPublications == 5 &&
+  require(!engine.commandInFlight() && executor.prefillRows == 23552 &&
+              executor.requests.at(600).position == 23552 &&
+              committed.resources.pool.pagesPrefix == 23552 / KvCache::pageTokens,
+          "fixture did not commit 23552 prompt tokens before cancellation");
+  require(committed.checkpointPublications == 11 &&
               committed.checkpointPublicationFailures == 0 &&
               committed.resources.stateCache.entries == 1 &&
               committed.resources.stateCache.checkpointEntries == 1 &&
-              committed.resources.stateCache.checkpointRetirements == 4,
+              committed.resources.stateCache.checkpointRetirements == 10,
           "default checkpoints accumulated or lost temporary states");
   {
     const auto lookup = resources.lookup(donor, {});
-    require(lookup.kvBoundary == 22528 && lookup.resumeBoundary() == 20480,
-            "completed KV tail did not retain its preceding 4K checkpoint");
+    require(lookup.kvBoundary == 23552 && lookup.resumeBoundary() == 22528,
+            "completed KV tail did not retain its preceding 2K checkpoint");
   }
   engine.cancel(600, 0.0);
   h.runUntilIdle();
@@ -1130,25 +1140,25 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
               resources.snapshot().stateCache.checkpointEntries == 1,
           "cancellation removed its completed recovery point");
 
-  std::vector<uint32_t> branch(donor.begin(), donor.begin() + 22529);
+  std::vector<uint32_t> branch(donor.begin(), donor.begin() + 23553);
   branch.back() = 62;
   engine.submit(request(601, branch));
   h.runUntilIdle();
   const auto finished = engine.snapshot();
   require(events.startIds.back() == 601 &&
-              events.starts.back() == 20480 &&
-              executor.prefillRows - 22528 == 2049 &&
+              events.starts.back() == 22528 &&
+              executor.prefillRows - 23552 == 1025 &&
               finished.completed == 1 && finished.cancelled == 1 &&
               events.failedCount == 0,
           "branch replayed before its latest checkpoint or failed completion");
   // The checkpoint the branch resumed from is its prompt's last: it stays
   // beside the replay state.
-  require(finished.checkpointPublications == 5 &&
+  require(finished.checkpointPublications == 11 &&
               finished.replayStatePublications == 1 &&
               finished.resources.stateCache.entries == 2 &&
               finished.resources.stateCache.checkpointEntries == 1 &&
-              finished.resources.stateCache.checkpointRetirements == 4 &&
-              resources.lookup(branch, {}).resumeBoundary() == 22528,
+              finished.resources.stateCache.checkpointRetirements == 10 &&
+              resources.lookup(branch, {}).resumeBoundary() == 23552,
           "branch completion did not keep its last checkpoint beside its replay state");
 }
 
@@ -1157,7 +1167,8 @@ void testDefaultCheckpointRestoresLatestCommittedPrefix() {
 // its replay boundary: not for a follow-up resuming at 2976 whose replay
 // boundary is 4192, nor for one resuming at 4064.
 void testCheckpointsSkipNearResumeAndReplayBoundaries() {
-  test::EngineHarness h({.pages = 1024, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  test::EngineHarness h({.pages = 1024, .engine = {.prefillCheckpointTokens = 4096},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Executor &executor = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;
@@ -1165,7 +1176,7 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
     const auto &boundaries = executor.plans.at(id).boundaries;
     return std::any_of(boundaries.begin(), boundaries.end(),
                        [](const DraftBoundaryPlan &boundary) {
-                         return boundary.boundary == kPrefillCheckpointTokens;
+                         return boundary.boundary == 4096;
                        });
   };
   std::vector<uint32_t> prompt(3009);
@@ -1197,10 +1208,114 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
+void testDurableReplyCheckpoints() {
+  test::EngineHarness h({.pages = 256});
+  h.model.decodeFinishes = false;
+  h.model.decodeTokens = 8;
+  const std::vector<uint32_t> prompt(64, 17);
+  auto donor = h.request(1, prompt);
+  donor.maxNewTokens = 3200;
+  h.engine.submit(std::move(donor));
+  h.runUntilIdle();
+  require(h.events.outputs.at(1) == std::vector<uint32_t>(3200, 42), "incomplete donor reply");
+  for (uint32_t depth : {1024u, 2048u, 3072u}) {
+    auto prefix = prompt;
+    prefix.resize(prompt.size() + depth, 42);
+    prefix.push_back(43);  // The anchor is evaluated again on restore.
+    const CacheLookup hit = h.cache.lookup(prefix, {});
+    require(hit.resumeBoundary() == prompt.size() + depth && !h.cache.checkpointState(hit.state->kvBlock()),
+            "the durable reply state was retired or left disposable at " + std::to_string(depth));
+  }
+
+  auto branch = prompt;
+  branch.resize(prompt.size() + 2300, 42);
+  branch.push_back(43);
+  h.model.decodeTokens = 1;
+  const auto prefilled = h.model.prefillRows;
+  h.engine.submit(h.request(2, branch));
+  h.runUntilIdle();
+  require(h.events.starts.back() == prompt.size() + 2048 && h.model.prefillRows - prefilled == 253 &&
+              h.events.completedCount == 2 && !h.events.failedCount,
+          "a diverged follow-up did not prefill just the suffix after its durable state");
+}
+
+void testThinkingCloseReplyCheckpoint() {
+  // One close exactly ends a page, the other lies inside it. Both must
+  // survive subsequent rolling captures. Zero disables both triggers.
+  for (const bool budget : {false, true})
+    for (const uint32_t interval : {0u, 1024u}) {
+      test::EngineHarness h({.engine = {.replyCheckpointTokens = interval}});
+      h.model.decodeFinishes = false;
+      const std::vector<uint32_t> prompt(64, 17);
+      auto donor = h.request(1, prompt);
+      donor.maxNewTokens = 160;
+      const uint32_t close = budget ? 91 : 248069;
+      if (budget)
+        donor.thinkingBudget = ThinkingBudget{.tokens = 100, .end = {37, close}, .alsoEnds = 99};
+      h.engine.submit(std::move(donor));
+      const uint32_t before = budget ? 41 : 63;
+      h.runUntil([&] { return h.events.emitted == before; }, "reply did not reach thinking close");
+      h.model.poisonRequest = 1;
+      h.model.poisonToken = close;
+      h.runUntil([&] { return h.events.emitted == before + 1; }, "thinking close did not arrive");
+      h.model.poisonToken.reset();
+      h.runUntilIdle();
+      auto branch = prompt;
+      const auto &output = h.events.outputs.at(1);
+      require(output.at(before) == close, "fixture missed its close token");
+      branch.insert(branch.end(), output.begin(), output.begin() + 64);
+      branch.push_back(43);
+      h.engine.submit(h.request(2, branch));
+      h.runUntilIdle();
+      require(h.events.starts.back() == (interval ? 128u : 32u) && h.events.completedCount == 2,
+              "thinking close did not follow the configured policy at the next captured page");
+    }
+}
+
+void testDurableReplyStatesUnderPressure() {
+  GovernedHost host;
+  test::EngineHarness h({.pages = 128, .engine = host.connect({.replyCheckpointTokens = 64})});
+  h.model.decodeFinishes = false;
+  h.model.decodeTokens = 8;
+  auto donor = h.request(1, std::vector<uint32_t>(64, 17));
+  donor.maxNewTokens = 256;
+  // Decline one durable boundary. The next page may still capture.
+  h.model.denyReservationAt = 128;
+  h.engine.submit(std::move(donor));
+  h.runUntilIdle();
+  const auto before = h.cache.snapshot().stateCache;
+  require(before.entries >= 3 && !before.pinned && h.events.completedCount == 1,
+          "tight reply capture failed its request or pinned the reply states");
+  host.pause(true);
+  h.model.reservationRoom = [&] {
+    if (*h.model.evictedStateBytes < 64)
+      return false;
+    *h.model.evictedStateBytes -= 64;
+    return true;
+  };
+  *h.model.evictedStateBytes = 0;
+  h.model.decodeTokens = 1;
+  // Several new replay points must replace ordinary history in the same pool.
+  for (uint32_t id = 2; id <= 8; ++id) {
+    h.engine.submit(h.request(id, std::vector<uint32_t>(65, id)));
+    h.runUntilIdle();
+  }
+  const auto after = h.cache.snapshot().stateCache;
+  std::vector<uint32_t> old(64, 17);
+  old.resize(320, 42);
+  require(h.events.completedCount == 8 && !h.events.failedCount && after.evictions > before.evictions &&
+              !after.pinned && !h.cache.lookup(old, {}).resumeBoundary(),
+          "durable reply states starved new requests or survived ordinary eviction");
+}
+
+
 } // namespace
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testDurableReplyCheckpoints", testDurableReplyCheckpoints},
+      {"testThinkingCloseReplyCheckpoint", testThinkingCloseReplyCheckpoint},
+      {"testDurableReplyStatesUnderPressure", testDurableReplyStatesUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},
       {"testRepeatedRetriesRollTheRestoredCheckpoint", testRepeatedRetriesRollTheRestoredCheckpoint},

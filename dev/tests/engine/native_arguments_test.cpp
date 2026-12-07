@@ -3,6 +3,7 @@
 
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
+#include "engine/Bootstrap.hpp"
 #include "engine/NativeArguments.hpp"
 
 #include <cstdlib>
@@ -22,6 +23,7 @@ namespace {
 
 using namespace splash;
 using engine::NativeArguments;
+using engine::RuntimeBootstrapConfig;
 using engine::StreamedSetting;
 using splash::test::rejects;
 using splash::test::require;
@@ -114,6 +116,9 @@ void testServerCommandLines(const char *path) {
       {"disk_off", [](NativeArguments &read) { read.maxCacheDisk = {}; }},
       {"disk", [](NativeArguments &read) { read.maxCacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.maxCacheDiskWritesBytes = 200 * kGiB; }},
+      // The launcher conveys the reply interval in the native child's environment.
+      {"reply_checkpoints_off", [](NativeArguments &) {}},
+      {"reply_checkpoints_spaced", [](NativeArguments &) {}},
       {"history_spacing", [](NativeArguments &read) { read.cacheHistorySpacingTokens = 16384; }},
       {"persistent_auto", [](NativeArguments &read) { read.persistentCache = true; }},
       {"persistent",
@@ -238,6 +243,24 @@ void testServerCommandLines(const char *path) {
             "the engine did not read the server's " + name + " command line as "
             "the server means it");
   }
+}
+
+// The public serve option is carried separately from the native argv.
+void testReplyCheckpointSetting() {
+  constexpr const char *key = "OSPLASHMLX_REPLY_CHECKPOINT_TOKENS";
+  unsetenv(key);
+  require(RuntimeBootstrapConfig{}.nativeLoop.engine.replyCheckpointTokens == 1024, "wrong reply interval default");
+  for (const char *value : {"0", "32", "2048"}) {
+    setenv(key, value, 1);
+    require(RuntimeBootstrapConfig{}.nativeLoop.engine.replyCheckpointTokens == std::stoul(value),
+            "bootstrap lost the launcher's reply checkpoint interval");
+  }
+  for (const char *value : {"", "-32", "33", "32x", "4294967296"}) {
+    setenv(key, value, 1);
+    rejects([] { static_cast<void>(RuntimeBootstrapConfig{}); }, "--reply-checkpoint-tokens",
+            "bootstrap accepted an invalid reply interval");
+  }
+  unsetenv(key);
 }
 
 // The Neural Engine split is on unless --ane off turns it off; --ane on, which
@@ -433,6 +456,7 @@ int main(int argc, char **argv) {
   modelConfigs = argv[2];
   try {
     testServerCommandLines(argv[1]);
+    testReplyCheckpointSetting();
     testNeuralEngine();
     testInt8Activations();
     testVerifyRows();
