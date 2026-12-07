@@ -2748,6 +2748,9 @@ struct Runtime::Impl {
       const VerifyBudget::Acceptance &acceptance =
           verifyBudget ? verifyBudget->acceptance(policy.samples()) : VerifyBudget::kPrior;
       tree.calibration = {acceptance.slope, acceptance.intercepts};
+      tree.topK = policy.topK;
+      tree.topP = policy.topP;
+      tree.minP = policy.minP;
       if (policy.samples()) {
         tree.temperature = policy.temperature;
         tree.noise = entry.cycleNoise;
@@ -3434,7 +3437,7 @@ struct Runtime::Impl {
         laneRows[lane] = lanes[lane].rows.rows;
         contexts[lane] = items[lane].logicalPosition;
       }
-      stepCosts->observeContext(step, std::span(laneRows).first(items.size()),
+      stepCosts->observeStep(step, std::span(laneRows).first(items.size()),
                                 std::span(contexts).first(items.size()), sampled());
     }
     return results;
@@ -4864,7 +4867,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       logLine("Decode step costs as an earlier start measured them, checked: a step of ", step.rows, " rows over ",
               width, width == 1 ? " lane" : " lanes", " takes ", times.str(), " ms, the table's ", std::fixed,
               std::setprecision(2), table, " ms",
-              stale ? ", more than a fifth above its median: measuring them again" : "");
+              stale ? ", outside the 10% level tolerance: measuring them again" : "");
     }
     for (uint32_t lane = 0; lane < width; ++lane) end(firstId + lane);
   } catch (...) {

@@ -1547,7 +1547,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   // af4g64 segments fused with af5g64 and with af8g64, as a mixed MLX quantization does (Qwen3.6-35B-A3B OptiQ's 4-
   // and 8-bit attention), and with Q8_0, as a safetensors target's BF16 projections load beside its MLX ones (one
   // quantization of the rows for both tiles' schedules).
-  for (const uint32_t other : {GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80})
+  for (const uint32_t other : {GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G128, GGUF_FMT_Q80})
     for (const uint32_t K : {1024u, 5120u}) {
       const Tensor a = tensor(backend, Fmt(GGUF_FMT_AF4G64), 512, K), b = tensor(backend, Fmt(other), 256, K),
                    c = tensor(backend, Fmt(GGUF_FMT_AF4G64), 256, K);
@@ -1626,7 +1626,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       }
     }
   }
-  section("int8 prefill: af4g64, af5g64, af8g64, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
+  section("int8 prefill: af4g64, af5g64, af8g64, af8g128, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
           "320 too), "
           "plain/residual/up-with-gate over 168-, 136- and 65-row chunks with and without outliers, 600 rows and the " +
           std::to_string(SPLASH_PREFILL_TOKEN_BUDGET) + "-row budget: worst added relative RMS " +

@@ -287,9 +287,8 @@ struct LinearScratchSize final {
 
 // The activation layout a plan reads: the producer's bf16 rows, or an X^T
 // table with fp32 row sums in LinearScratch that a producer can emit
-// alongside its ordinary output; or the int8 prefill tile's codes, which only
-// that tile writes, for a next plan over the same rows (a SwiGLU's up after
-// its gate).
+// alongside its ordinary output, or the int8 prefill tile's codes and scales
+// produced from the same BF16 rows (by its quantizer or a fused producer).
 enum class LinearInput : uint8_t {
   Plain,        // bf16 [rows][K]
   Table16,      // the register tile's table, sums per 16 and 32 inputs (kernels/common/gguf_sgmatrix.h)
@@ -326,6 +325,10 @@ public:
   // projection prepares its table from the rotated rows itself
   // (LinearGguf.cpp), so its producer writes plain rows.
   [[nodiscard]] LinearInput input() const noexcept;
+  // Layout for a producer that also implements the INT8 prefill quantizer.
+  [[nodiscard]] LinearInput preparedLayout() const noexcept {
+    return !rotated_ && config_.tile == LinearTile::GgufPrefillInt8 ? LinearInput::PrefillInt8 : input();
+  }
   [[nodiscard]] LinearScratchSize scratchSize() const noexcept;
   [[nodiscard]] uint64_t gateScratchBytes() const noexcept;
 

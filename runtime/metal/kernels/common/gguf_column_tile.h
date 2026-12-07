@@ -13,6 +13,13 @@ using namespace metal;
 // most GGUF_COLUMN_ROWS live rows (moe_column_tile, ops::LinearTile::GgufColumn). Includers set
 // `#pragma clang fp reassociate(off)` first.
 
+inline device const uint4 *column_input_words(device const bfloat *row) {
+  return reinterpret_cast<device const uint4 *>(row);
+}
+inline threadgroup const uint4 *column_input_words(threadgroup const bfloat *row) {
+  return reinterpret_cast<threadgroup const uint4 *>(row);
+}
+
 // Each row's sum over groups [g_begin, g_end) of K, of its first `rows` rows (at most Rows): per group one fp32 chain
 // of its 32 products in element order, then added to the row's sum. Every row sums alone, so a row's result does not
 // depend on the other rows, on its place among them or on Rows. The chain is written as multiplies and adds, whose
@@ -52,7 +59,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
+      auto xr = column_input_words(row_at(r) + g * 32);
       float sum = 0.0f;
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {

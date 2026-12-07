@@ -188,6 +188,7 @@ double StepCosts::level(uint32_t lanes, std::span<const double> replays) const {
 }
 
 void StepCosts::forget() {
+  perPass_ = passesTimesExcess_ = passesSquared_ = 0.0;
   for (std::vector<Point> &points : tables_)
     for (Point &point : points) point.milliseconds = 0.0;
 }
@@ -274,16 +275,22 @@ double StepCosts::price(uint32_t lanes, uint32_t rows, uint32_t cap) const {
   return atRows + (cap > point->cap ? wider : 0.0);
 }
 
-void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
-                               std::span<const uint64_t> contexts, double milliseconds) {
-  if (!std::isfinite(milliseconds) || milliseconds <= 0.0 || laneRows.size() != step.lanes ||
-      contexts.size() != step.lanes)
+namespace {
+double samplePasses(const ops::StepRows &step, std::span<const uint32_t> laneRows,
+                    std::span<const uint64_t> contexts, double milliseconds) {
+  if (!timed(milliseconds) || laneRows.size() != step.lanes || contexts.size() != step.lanes)
     throw std::invalid_argument("invalid step sample");
-  if (!measured(step.lanes))
-    return;
   double passes = 0.0;
   for (size_t lane = 0; lane < step.lanes; ++lane)
     passes += passesOf(std::max(laneRows[lane], 1U)) * double(contexts[lane]) / 1000.0;
+  return passes;
+}
+} // namespace
+
+void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
+                               std::span<const uint64_t> contexts, double milliseconds) {
+  const double passes = samplePasses(step, laneRows, contexts, milliseconds);
+  if (!measured(step.lanes)) return;
   // A stall counts at twice the cycle's predicted cost, as 1.6.2's line
   // counted one: dropped, every cycle at a history whose passes the table
   // lacks would read as a stall from a k of none, which would never learn.
@@ -292,6 +299,41 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
   passesTimesExcess_ = kContextDecay * passesTimesExcess_ + passes * (wall - table);
   passesSquared_ = kContextDecay * passesSquared_ + passes * passes;
   perPass_ = passesSquared_ > 0.0 ? std::max(passesTimesExcess_ / passesSquared_, 0.0) : 0.0;
+}
+
+void StepCosts::observeStep(const ops::StepRows &step, std::span<const uint32_t> laneRows,
+                            std::span<const uint64_t> contexts, double milliseconds) {
+  const double passes = samplePasses(step, laneRows, contexts, milliseconds);
+  if (!measured(step.lanes)) return;
+  const double base = price(step.lanes, step.rows, step.laneCap);
+  const double observed = milliseconds - perPass_ * passes;
+  const double prediction = base + perPass_ * passes;
+  if (milliseconds < 0.4 * prediction || milliseconds > 2.5 * prediction || observed <= 0.0) return;
+  // Give a first long history to the context fit before using it to move the intercept.
+  if (passesSquared_ == 0.0 && passes >= 1.0) {
+    observeContext(step, laneRows, contexts, milliseconds);
+    return;
+  }
+  auto &points = table(step.lanes);
+  auto last = std::ranges::lower_bound(points, step.rows, {}, &Point::last);
+  if (last == points.end()) return;
+  if (last->last == step.rows && last + 1 != points.end() &&
+      last[1].last == step.rows && last[1].cap == step.laneCap) ++last;
+  // Wide steps inside a narrow-cap class pay a separate surcharge in price().
+  // A rising class interpolates its two end points. Shift both by the same residual.
+  auto first = last;
+  if (last->rises && step.rows < last->last) --first;
+  const double delta = 0.05 * (observed - base);
+  for (auto point = first; point <= last; ++point)
+    point->milliseconds = std::max(point->milliseconds + delta, point->milliseconds * 0.4);
+  // Pool adjacent points only as far as this adjustment crossed their prices.
+  for (auto point = first; point != points.begin() && point[-1].milliseconds > point->milliseconds; --point)
+    point[-1].milliseconds = point->milliseconds;
+  for (auto point = last; point + 1 != points.end() && point[1].milliseconds < point->milliseconds; ++point)
+    point[1].milliseconds = point->milliseconds;
+  // At short histories the slope is poorly identified. Let the base follow clock drift
+  // without teaching a large per-pass cost from a tiny regressor.
+  if (passes >= 1.0) observeContext(step, laneRows, contexts, milliseconds);
 }
 
 StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chances,

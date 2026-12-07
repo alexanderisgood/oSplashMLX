@@ -212,22 +212,13 @@ static_assert(sizeof(MoeGgufExpertParams) == 32,
 // An int8 expert pass of a prefill chunk (kernels/shared/moe_int8.metal,
 // ops/MoE.cpp): the grouped rows' int8 codes and scales (the dense prefill's
 // rule, per row and 64 inputs, kernels/common/int8_activations.h), a row per
-// route, the scales' row stride, through the af4g64 or af5g64 planes of the
-// tile's expert as MoeGgufExpertParams reaches them.
+// route, the scales' row stride. Pipeline constants specialize each projection's routed and shared formats.
 struct MoeInt8ExpertParams {
-  uint32_t input_size;
-  uint32_t output_size; // per expert
-  uint32_t experts;
-  uint32_t routed_format;
-  uint32_t shared_format;
-  uint32_t floor_slots;
-  uint32_t chunk_slots;
-  uint32_t tiles; // MOE_TILES_*
-  uint32_t routes;
+  uint32_t input_size, output_size, experts;
+  uint32_t floor_slots, chunk_slots, routes;
 };
 
-static_assert(sizeof(MoeInt8ExpertParams) == 36,
-              "MoE int8 expert parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeInt8ExpertParams) == 24, "MoE int8 expert parameters are 24 bytes on both sides");
 
 // moe_gather_int8: the grouped rows' codes and scales from the chunk's
 // (rows of input_size codes, scales [input_size / 64][rows]).

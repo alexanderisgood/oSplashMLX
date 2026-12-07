@@ -923,9 +923,8 @@ double int8ActivationError(const float *x, const float *w, uint32_t K) {
   return error;
 }
 
-// One plan's run checked against the fp64 model, gate and up in one pass on the staged tiles or apart on the int8
-// passes (each pass then inside the int8 rule's interval too); returns its output rows and the tile kinds of its
-// routes.
+// Check the fused gate/up and down against the fp64 model, including activation quantization
+// error on the INT8 tile. Return the output rows and the tile kinds of their routes.
 MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan &plan,
                std::map<std::pair<uint32_t, uint32_t>, GateUp> &products, Stats &stats, const std::string &label,
                bool twoPasses = true) {
@@ -954,7 +953,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     const uint32_t *grid = nullptr;
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
-    require(dispatch.pipelineName.starts_with("moe_expert_gguf") == (grid != nullptr) &&
+    require(dispatch.pipelineName.starts_with("moe_expert_") == (grid != nullptr) &&
                 (!grid || (grid[0] == dispatch.threadgroups.x && grid[1] == tiles && grid[2] == 1 &&
                            dispatch.threadgroups.y == plan.maximumTiles())),
             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
@@ -964,9 +963,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     int8Passes += pass.starts_with("moe_expert_int8_");
   }
   const bool int8 = int8Passes != 0;
-  require(int8 ? int8Passes == 3 && downPasses == 1 && gateUpPasses == 0 : gateUpPasses == 1 && downPasses == 1,
-          label + (int8 ? ": the int8 passes are not gate, up and down" :
-                          ": gate and up do not run in one pass before down"));
+  require(gateUpPasses == 1 && downPasses == 1 && (!int8 || int8Passes == 2),
+          label + ": expected a fused gate/up pass and a down pass");
   for (uint32_t r = 0; r < rows; ++r) {
     const float *x = b.input.data() + uint64_t{r} * kHidden;
     // Routes: the fp64 top-k by descending key, ascending id, the key the
@@ -1123,6 +1121,21 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     require(!std::memcmp(result.output.data(), output, result.output.size() * 2),
             label + ": the output differs from a repeat of the run");
+  }
+  if (int8) {
+    // Replay the two passes with their exact live dimensions supplied directly.
+    // The staged-only two-pass oracle below uses the staged tile's parameters.
+    const auto &direct = graph.dispatches();
+    std::vector<ComputeDispatch> replay(direct.begin(), direct.end());
+    for (auto &d : replay) {
+      if (!d.indirectThreadgroups.buffer) continue;
+      d.indirectThreadgroups = {};
+      d.threadgroups.y = tiles;
+    }
+    std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+    static_cast<void>(backend.submitCommandAsync(replay).wait());
+    require(!std::memcmp(result.output.data(), output, result.output.size() * 2), label + ": live grids differ");
+    return result;
   }
   if (!twoPasses) return result;
   std::deque<MoeGgufExpertParams> passes;
@@ -1299,8 +1312,15 @@ int int8Experts(MetalBackend &backend) {
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
-  for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("q80"), fmtNamed("af3g64")}) {
-    const Model m = makeModel(backend, kShape, f, false, true);
+  const Fmt af4 = fmtNamed("af4g64"), af5 = fmtNamed("af5g64"), af8 = fmtNamed("af8g128");
+  std::vector<std::array<Fmt, 6>> cases;
+  for (Fmt format : {af4, af5, fmtNamed("q80"), fmtNamed("af3g64")})
+    cases.push_back({format, format, format, format, format, format});
+  cases.push_back({af4, af4, af4, af8, af8, af8});
+  cases.push_back({af5, af4, af5, af8, fmtNamed("af8g64"), af4});
+  for (const auto &formats : cases) {
+    const Fmt f = formats.front();
+    const Model m = makeModel(backend, kShape, formats);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     const bool takes = quant_moe_int8_format(f);
     const splash::ops::BlockMoeWeights *block = &m.weights;
@@ -1317,7 +1337,7 @@ int int8Experts(MetalBackend &backend) {
         MoeConfig config{MoeExpertTile::M32};
         config.int8Passes = on && runs && takes;
         const MoePlan plan = MoE::plan(kShape, rows, config);
-        const std::string label = std::string(fmtName(f)) + (on ? " int8" : " staged") + " prefill rows=" +
+        const std::string label = std::string(fmtName(f)) + "/" + fmtName(formats[3]) + (on ? " int8" : " staged") + " prefill rows=" +
                                   std::to_string(rows);
         allocate(backend, b, plan);
         CommandGraph graph;
@@ -2030,6 +2050,29 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   return failures;
 }
 
+// Load-time format selection and the 2048-row chunk plan can be checked without allocating a GPU buffer.
+void mixedInt8Selection() {
+  using namespace splash::ops;
+  MoeShape shape{.hiddenSize = 2048, .experts = 256, .expertsPerToken = 8, .expertIntermediateSize = 512};
+  BlockMoeWeights weights{};
+  const BlockMoeWeights *block = &weights;
+  for (auto *projection : {&weights.gate, &weights.up, &weights.down}) {
+    projection->routed.formatId = GGUF_FMT_AF4G64;
+    projection->shared.formatId = GGUF_FMT_AF8G128;
+  }
+  shape.int8Experts = moeInt8Experts(shape, {&block, 1});
+  DeviceCapabilities device;
+  device.appleGpuFamily = 10;
+  device.gpuCoreCount = 20;
+  device.memoryBytesPerSecond = 290'700'000'000;
+  const auto calibration = KernelCalibration::of(device);
+  const auto plan = selectMoe(calibration, Int8Activations::On, StepKind::Prefill, shape, GGUF_FMT_AF8G64, 2048);
+  require(plan.int8Passes && plan.expertTile == MoeExpertTile::M32, "mixed affine checkpoint missed the INT8 M32 tile");
+  weights.up.shared.formatId = GGUF_FMT_Q80;
+  require(!moeInt8Experts(shape, {&block, 1}), "unsupported shared up projection took the INT8 tile");
+  std::cout << "PASS mixed af4g64/af8g128 MoE selection on Apple10\n";
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
@@ -2038,6 +2081,7 @@ int main(int argc, const char *argv[]) {
       return 2;
     }
     try {
+      mixedInt8Selection();
       MetalBackend backend(argv[1]);
       if (stress) {
         const int iterations = std::atoi(argv[3]);

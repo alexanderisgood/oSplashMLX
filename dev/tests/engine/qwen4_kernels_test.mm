@@ -535,6 +535,90 @@ void hyperLowTest(MetalBackend &backend, bool exact) {
                         std::to_string(runs) + " plans");
 }
 
+void hyperUpMixTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(0x48f0);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  constexpr ops::HyperShape shape{2048, 4, 256};
+  constexpr auto f = gguf_reference::Fmt(GGUF_FMT_AF8G64);
+  const auto planes = gguf_reference::repack(f, gguf_reference::makeNative(f, shape.width(), shape.rank, rng),
+                                             shape.width(), shape.rank, nullptr);
+  ops::BlockWeights weights;
+  weights.segments.push_back(ops::QuantizedSegment::planes(f, shape.width(), shape.rank, upload(backend, planes.w0),
+                                                            {}, upload(backend, planes.meta)));
+  const ops::Projection up(shape.width(), shape.rank, std::move(weights));
+  const auto low = upload(backend, bf16s(randoms(rng, 16 * shape.rank, 1.0F)));
+  const auto normalized = upload(backend, bf16s(randoms(rng, 16 * shape.width(), 1.0F)));
+  const auto gate = scratch(backend, 16 * shape.width() * 2);
+  for (const auto tile : {ops::LinearTile::GgufColumn, ops::LinearTile::GgufMatrix}) {
+    if (tile == ops::LinearTile::GgufMatrix && !linear.calibration().projection.matrixSplits) continue;
+    const uint32_t maximum = tile == ops::LinearTile::GgufColumn ? GGUF_COLUMN_ROWS : 16;
+    for (uint32_t rows = 1; rows <= maximum; ++rows) {
+      const auto plan = ops::Linear::plan({{shape.width(), shape.rank}, rows}, {.tile = tile}, ops::FloatOutput::BFloat16);
+      const auto ref = scratch(backend, rows * shape.hidden * 2), fused = scratch(backend, ref.sizeBytes());
+      CommandGraph graph;
+      linear.add(graph, {.input = low, .output = gate}, up, plan);
+      ops::HyperConnection::addMix(graph, normalized, gate, ref, shape, rows);
+      check(ops::HyperConnection::addUpMix(graph, low, up, plan, normalized, fused, shape), "af8g64 up/mix selected");
+      run(backend, graph);
+      check(sameValues(exact, ref, fused, ref.sizeBytes()), std::string(tile == ops::LinearTile::GgufColumn ? "column" : "matrix") +
+                " af8g64 up/mix parity at " + std::to_string(rows) + " rows");
+    }
+  }
+}
+
+void hyperInt8Test(MetalBackend &backend) {
+  std::mt19937 rng(7184);
+  constexpr ops::HyperShape shape{2048, 4, 256};
+  constexpr uint32_t rows = 129, storage = gguf_prefill_storage_rows(rows);
+  const auto zero = [&](uint64_t bytes) {
+    const auto b = scratch(backend, bytes);
+    std::memset(b.contents(), 0, bytes);
+    return b;
+  };
+  const auto initialStreams = randoms(rng, rows * shape.width(), 1.0F);
+  const auto branches = upload(backend, bf16s(randoms(rng, rows * shape.hidden, 1.0F)));
+  const auto initialWeights = randoms(rng, rows * shape.streams, 1.0F);
+  const NormWeights norm{upload(backend, randoms(rng, shape.width(), 1.0F)), true};
+  const auto injection = upload(backend, randoms(rng, shape.streams * shape.width(), 0.01F));
+  const auto gate = upload(backend, bf16s(randoms(rng, rows * shape.width(), 1.0F)));
+  const bool exact = !std::getenv("MTL_SHADER_VALIDATION");
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    const bool normalizes = pass == 0 || pass == 3;
+    const uint32_t width = normalizes ? shape.width() : pass == 1 ? shape.rank : shape.hidden;
+    const auto table = [&] { return ops::LinearScratch{zero(gguf_prefill_int8_table_bytes(width, storage)),
+                                                       zero(gguf_prefill_int8_scale_bytes(width, storage)), {}, {}}; };
+    const auto ref = table(), fused = table();
+    const auto input = bf16s(randoms(rng, rows * width, 1.0F));
+    const auto a = upload(backend, input), b = upload(backend, input);
+    const auto wa = upload(backend, initialWeights), wb = upload(backend, initialWeights);
+    const auto stateA = upload(backend, initialStreams), stateB = upload(backend, initialStreams);
+    CommandGraph graph;
+    const auto produce = [&](const MetalBuffer &state, const MetalBuffer &out, const MetalBuffer &w,
+                             ops::LinearScratch t, ops::LinearInput layout) {
+      if (normalizes) {
+        const bool combines = pass == 3 && layout == ops::LinearInput::PrefillInt8;
+        if (pass == 3 && !combines)
+          ops::HyperConnection::addCombine(graph, state, branches, w, shape, rows);
+        return ops::HyperConnection::addNorm(graph, state, norm, injection, out, w, shape, rows,
+                                             combines ? branches : MetalBuffer{}, t, layout);
+      }
+      if (pass == 1) return ops::HyperConnection::addLow(graph, out, shape, rows, t, layout);
+      return ops::HyperConnection::addMix(graph, gate, gate, out, shape, rows, t, layout);
+    };
+    produce(stateA, a, wa, {}, ops::LinearInput::Plain);
+    const auto prepared = produce(stateB, b, wb, fused, ops::LinearInput::PrefillInt8);
+    check(prepared.source.sameView(b) && prepared.layout == ops::LinearInput::PrefillInt8, "hyper INT8 producer view");
+    // Quantize the fused BF16 output apart as well: compare codes and scales exactly even under shader instrumentation.
+    ops::addGgufPrefillInt8Quantize(graph, b, ref.input, ref.sums, width, rows, storage);
+    run(backend, graph);
+    check(sameValues(exact, stateA, stateB, stateA.sizeBytes(), true) &&
+              sameValues(exact, a, b, a.sizeBytes()) && sameValues(exact, wa, wb, wa.sizeBytes(), true) &&
+              !std::memcmp(ref.input.contents(), fused.input.contents(), ref.input.sizeBytes()) &&
+              !std::memcmp(ref.sums.contents(), fused.sums.contents(), ref.sums.sizeBytes()),
+          "fused hyper INT8 codes, scales, padding and BF16 producer output");
+  }
+}
+
 // A looped Qwen4's entry and mixer (kernels/shared/loop_adapter.metal)
 // against an fp64 reference of the release's open-channel recurrence
 // (model/Qwen4Loop.hpp), on rows of random streams with one of tiny values,
@@ -2569,6 +2653,8 @@ int main(int argc, const char *argv[]) {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
       if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
       MetalBackend backend(argv[1]);
+      hyperInt8Test(backend);
+      hyperUpMixTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");

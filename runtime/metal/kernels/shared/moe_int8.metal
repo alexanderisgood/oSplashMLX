@@ -1,6 +1,6 @@
 // The MoE experts' prefill passes on int8 activations (ops/MoE.cpp): the dense prefill's int8 tile
 // (kernels/common/gguf_prefill_int8_tile.h) over the grouping's tiles (kernels/shared/moe.metal), each tile's expert
-// reached as the staged passes reach it (moe_gguf_segment), in af4g64 or af5g64 (quant_moe_int8_format).
+// reached through its own routed or shared planes (moe_gguf_segment).
 #include "metal/abi/MoE.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
@@ -33,50 +33,67 @@ kernel void moe_gather_int8(device const char *codes [[buffer(0)]], device const
   }
 }
 
-// An expert pass of the grouping's tiles: threadgroup (x, y) computes column tile x of tile moe_first_tile + y with
-// its expert's weights, the tile's rows (at most GGUF_PREFILL_INT8_ROWS, the grouping's tile_rows) as the dense tile's
-// one row tile, its sums times its expert's scale of the projection (moe_expert_scale). The up pass (EpUpWithGate)
-// multiplies by the gate the gate pass wrote to `output`, each element in place: the thread that writes an element
-// has read its gate there.
-template <uint F, GgufEpilogue Ep, uint Shared, uint Projection>
-kernel void moe_expert_int8(device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],
-                            device const MoeTileDescriptor *tiles [[buffer(2)]],
-                            device const uint *tile_count [[buffer(3)]], device uchar *sw0 [[buffer(4)]],
-                            device uchar *sw1 [[buffer(5)]], device uchar *smeta [[buffer(6)]],
-                            device bfloat *output [[buffer(7)]], device const uint *slots [[buffer(8)]],
-                            device const float *expert_scales [[buffer(9)]],
-                            constant MoeInt8ExpertParams &p [[buffer(10)]], constant ulong *chunks [[buffer(11)]],
-                            uint2 group [[threadgroup_position_in_grid]],
-                            ushort lane [[thread_index_in_simdgroup]],
-                            ushort simd_group [[simdgroup_index_in_threadgroup]]) {
-  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
-  if (t >= moe_end_tile(tile_count, p.tiles)) return;
-  const MoeTileDescriptor tile = tiles[t];
-  const MoeGgufSegment s =
-      moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
-  const ulong out = ulong(tile.first_row) * p.output_size;
-  prefill_int8_tile<F, Ep>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
-                           s.meta, output + out, output + out,
-                           {p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size},
-                           uint2(group.x, 0), lane, simd_group,
-                           moe_expert_scale(expert_scales, tile.expert, p.experts, Projection));
+// Gate and up each own one SIMD group of the same 32-column tile. Down uses
+// both groups across 64 columns. These widths match the grouping's indirect grids.
+constant uint routed0 [[function_constant(0)]], shared0 [[function_constant(1)]];
+constant uint routed1 [[function_constant(2)]], shared1 [[function_constant(3)]];
+
+template <class Store>
+inline void expert_project(device const char *codes, device const float2 *scales, MoeTileDescriptor tile,
+                           constant MoeInt8ExpertParams &p, MoeGgufSegment s, uint column, ushort lane,
+                           float scale, Store store) {
+  const auto project = [&](auto format) {
+    prefill_int8_project<decltype(format)::value>(
+        codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1, s.meta, store,
+        {p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size}, uint2(column / 2, 0),
+        lane, ushort(column % 2), scale);
+  };
+  switch (s.format) {
+    case GGUF_FMT_AF4G64: return project(integral_constant<uint, GGUF_FMT_AF4G64>{});
+    case GGUF_FMT_AF5G64: return project(integral_constant<uint, GGUF_FMT_AF5G64>{});
+    case GGUF_FMT_AF8G64: return project(integral_constant<uint, GGUF_FMT_AF8G64>{});
+    case GGUF_FMT_AF8G128: return project(integral_constant<uint, GGUF_FMT_AF8G128>{});
+  }
 }
 
-using MoeExpertInt8Kernel = void(device const char *, device const float2 *, device const MoeTileDescriptor *,
-                                 device const uint *, device uchar *, device uchar *, device uchar *, device bfloat *,
-                                 device const uint *, device const float *, constant MoeInt8ExpertParams &,
-                                 constant ulong *, uint2, ushort, ushort);
-// moe_expert_int8_<format>_<pass><slices suffix>: the gate (plain), up (times the gate's SiLU) and down passes.
-#define MOE_EXPERT_INT8(F, f, Shared, suffix)                                                                         \
-  template [[host_name("moe_expert_int8_" #f "_gate" suffix)]] kernel MoeExpertInt8Kernel                            \
-      moe_expert_int8<F, EpNone, Shared, 0>;                                                                         \
-  template [[host_name("moe_expert_int8_" #f "_up" suffix)]] kernel MoeExpertInt8Kernel                              \
-      moe_expert_int8<F, EpUpWithGate, Shared, 1>;                                                                   \
-  template [[host_name("moe_expert_int8_" #f "_down" suffix)]] kernel MoeExpertInt8Kernel                            \
-      moe_expert_int8<F, EpNone, Shared, 2>;
-MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 1, "")
-MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 1, "")
-MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 2, "_s2")
-MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 2, "_s2")
-#undef MOE_EXPERT_INT8
+kernel void moe_expert_int8_gate_up(device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],
+    device const MoeTileDescriptor *tiles [[buffer(2)]], device uchar *gw0 [[buffer(3)]], device uchar *gw1 [[buffer(4)]],
+    device uchar *gm [[buffer(5)]], device uchar *uw0 [[buffer(6)]], device uchar *uw1 [[buffer(7)]],
+    device uchar *um [[buffer(8)]], device bfloat *output [[buffer(9)]], device const uint *slots [[buffer(10)]],
+    device const float *expert_scales [[buffer(11)]], constant MoeInt8ExpertParams &p [[buffer(12)]],
+    constant ulong *chunks [[buffer(13)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(GGUF_STAGED_COLUMNS == kInt8FragN && GGUF_PREFILL_INT8_SIMDGROUPS == 2);
+  const MoeTileDescriptor tile = tiles[group.y];
+  const MoeGgufSegment s = moe_gguf_segment<2>(tile.expert, p.experts, p.input_size, p.output_size,
+      sg ? routed1 : routed0, sg ? shared1 : shared0, slots, chunks, p.floor_slots, p.chunk_slots, sg,
+      sg ? uw0 : gw0, sg ? uw1 : gw1, sg ? um : gm);
+  threadgroup bfloat gate[kInt8RowFrags * kInt8Elements][32];
+  bfloat values[kInt8RowFrags * kInt8Elements];
+  expert_project(codes, scales, tile, p, s, group.x, lane, moe_expert_scale(expert_scales, tile.expert, p.experts, sg),
+                 [&](int i, ulong, float v) {
+                   if (sg == 0) gate[i][lane] = bfloat(v);
+                   else values[i] = bfloat(v);
+                 });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) return;
+  const PrefillInt8Shape shape{p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size};
+  output += ulong(tile.first_row) * p.output_size;
+  prefill_int8_elements(0, group.x * kInt8FragN, shape, prefill_int8_coord(lane), [&](int i, int e, ulong o) {
+    const uint j = i * kInt8Elements + e;
+    output[o] = bfloat(float(values[j]) * splash_silu(float(gate[j][lane])));
+  });
+}
+
+kernel void moe_expert_int8_down(device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],
+    device const MoeTileDescriptor *tiles [[buffer(2)]], device uchar *sw0 [[buffer(3)]], device uchar *sw1 [[buffer(4)]],
+    device uchar *sm [[buffer(5)]], device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+    device const float *expert_scales [[buffer(8)]], constant MoeInt8ExpertParams &p [[buffer(9)]],
+    constant ulong *chunks [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+  const MoeTileDescriptor tile = tiles[group.y];
+  const MoeGgufSegment s = moe_gguf_segment<2>(tile.expert, p.experts, p.input_size, p.output_size,
+      routed0, shared0, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, sm);
+  expert_project(codes, scales, tile, p, s, 2 * group.x + sg, lane, moe_expert_scale(expert_scales, tile.expert, p.experts, 2),
+                 [&](int, ulong o, float v) { output[ulong(tile.first_row) * p.output_size + o] = bfloat(v); });
+}

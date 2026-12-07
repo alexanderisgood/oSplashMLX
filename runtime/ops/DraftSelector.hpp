@@ -87,6 +87,9 @@ struct DraftTreeLane final {
   DraftCalibration calibration{};
   float temperature = 0.0F;
   uint64_t noise = 0;
+  uint32_t topK = 0;
+  float topP = 1.0F;
+  float minP = 0.0F;
 };
 
 // The tokens a draft proposes from, which its logits rows hold in order: the
