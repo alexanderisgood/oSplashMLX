@@ -88,20 +88,11 @@ constexpr uint64_t matrixBytesInFlight(uint32_t bits16) noexcept {
 // The matrix tile's split of a unit of `bits16` sixteenths of a bit per
 // weight on a device of `bytesPerSecond` (MatrixLaw); a unit of no known bits
 // as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint64_t bytesPerSecond) {
-  uint32_t window = law.latencyNanoseconds, limit = law.maximumSplits;
-  // On M5 Pro the 392-tile af8g64 input projection wins at S2 (R4)
-  // and S4 (R8). Longer K and R16 won at S2. Keep large heads on the
-  // bandwidth law and keep the measured window local to 8-bit weights.
-  if (law.eightBitWindowNanoseconds && rows <= 16 && n <= 16384 && k >= 2048 && bits16 >= 128 && bits16 <= 144) {
-    const bool four = rows > 4 && rows <= 8 && k == 2048;
-    window = law.eightBitWindowNanoseconds * (four ? 2 : 1);
-    limit = four ? 4 : 2;
-  }
+uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
   const uint64_t grid = n / GGUF_COLUMN_COLUMNS, inFlight = matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16),
-                 need = bytesPerSecond / 1'000'000 * window / 1'000;
+                 need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
   uint32_t splits = 1;
-  while (splits < limit && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
+  while (splits < law.maximumSplits && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
          (k / 32) % (2 * splits) == 0)
     splits *= 2;
   return splits;
@@ -281,7 +272,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // tile runs bf16 activations alone, unmeasured against them.
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, w.rows, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -409,8 +400,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
-        std::max(matrixSplits(*p.matrixSplits, n, k, w.rows, kLeastWeightBits16, calibration.memoryBytesPerSecond),
-                 matrixSplits(*p.matrixSplits, n, k, w.rows, 128, calibration.memoryBytesPerSecond));
+        matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
@@ -476,18 +466,16 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // step's routes (MoeScratch). The router's float tile follows
 // selectFloatTile by its rows' format.
 //
-// A prefill chunk on the staged passes whose routes average
+// A prefill chunk whose routes average
 // MoeCalibration::wideTileRoutes or more an expert (on the M5 Pro 64 from 20
 // cores and 128 on the 16-core, never elsewhere: KernelCalibration.hpp) runs
 // 64-row tiles, which stream an expert's weights once for up to 64 of its
-// rows, their tiles running 8-, 16-, 32- or 64-row matmuls by their live
-// rows; a row's bits are the same on every tile. From 20 cores Inkling-2-Mini
+// rows. Staged passes run 8-, 16-, 32- or 64-row matmuls by their live
+// rows. INT8 passes reuse their weights across four 16-row fragments. From 20 cores Inkling-2-Mini
 // (8 of 128) takes them from 1024 rows, the 35B and the 122B (8 of 256) at
 // 2048; on the 16-core Inkling-2-Mini at 2048 alone. Flint and Flash-Next
 // never do (a 2048-row chunk averages 48 and 40 routes an expert), and
-// Flint's routing, of two shared slices, has no 64-row passes (MoePlan
-// refuses them). The int8 passes, whose tile holds 32 rows
-// (GGUF_PREFILL_INT8_ROWS), keep 32-row tiles.
+// Flint's routing, of two shared slices, has no staged 64-row passes.
 //
 // A chunk's experts run the int8 passes where its dense projections run the
 // int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
@@ -527,8 +515,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                         rows > GGUF_COLUMN_ROWS && rows <= 16;
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
-                      : (config.matrixPasses || routes <= shape.experts) ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes &&
+                      : routes <= shape.experts ? MoeExpertTile::M8
+                      : step == StepKind::Prefill &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;

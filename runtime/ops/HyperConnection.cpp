@@ -88,7 +88,7 @@ PreparedInput HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalB
     bindings.push_back(scratch.input);
     bindings.push_back(scratch.sums);
     graph.add(hyperNormKernel(false, shape.hidden, combines) + "_int8", std::move(bindings), hyperParams(shape, rows, injects),
-              {rows, 1, 1}, {kThreads / 4, 1, 1});
+              {rows, 1, 1}, {kThreads, 1, 1});
     return {normalized, layout};
   }
   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;

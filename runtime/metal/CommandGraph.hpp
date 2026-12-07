@@ -60,6 +60,15 @@ public:
   CommandGraph(CommandGraph &&) noexcept = default;
   CommandGraph &operator=(CommandGraph &&) noexcept = default;
 
+  // Temporary storage for successive, ordered dispatches of this graph.
+  // Other commands own independent storage. Earlier bindings retain their
+  // allocation if a later operation needs a larger one.
+  MetalBuffer scratch(MetalBackend &backend, uint64_t bytes) {
+    if (bytes > scratch_.sizeBytes())
+      scratch_ = backend.allocateBuffer(bytes, BufferStorage::Private, "command scratch");
+    return scratch_;
+  }
+
   void add(PipelineName pipeline, BufferList buffers, DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
     push(std::move(pipeline), std::move(buffers), groups, threads);
@@ -258,6 +267,7 @@ private:
   }
 
   std::vector<std::unique_ptr<std::byte[]>> payloadChunks_;
+  MetalBuffer scratch_;
   size_t payloadChunkBytes_ = 0;
   size_t payloadUsed_ = 0;
   std::vector<ComputeDispatch> dispatches_;

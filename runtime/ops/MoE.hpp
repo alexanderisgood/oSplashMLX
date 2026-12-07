@@ -394,11 +394,8 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // changing it never changes the physical rows in a command. Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's
-// MoeCalibration::wideTileRoutes (selectMoe), whose passes a routing of one
-// shared slice or none compiles: a plan of two slices (Flint's, whose chunks
-// average at most 48 routes an expert) on M64 tiles throws. A row's bits are
-// the same on every tile: the tiles' 8-, 16-, 32- and 64-row matmuls sum its
-// products in one order (moe_live_rows).
+// MoeCalibration::wideTileRoutes (selectMoe). INT8 M64 supports every shared
+// slice count. The staged M64 passes support up to one shared slice.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // The device's policy for a MoE plan, which the execution plans derive.
@@ -420,7 +417,7 @@ struct MoeConfig final {
   // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
-  // Four K partitions per 16 x 32 register-decoded matrix fragment.
+  // Two K partitions per 16 x 32 register-decoded matrix fragment.
   bool matrixPasses = false;
   bool operator==(const MoeConfig &) const = default;
 };
@@ -435,15 +432,14 @@ public:
     return static_cast<uint32_t>(config_.expertTile);
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
-  // Narrow is a row class. Its staged gate/up reads the step's rows in
-  // place. The matrix pass gathers them into padded, contiguous fragments.
+  // Both narrow gate/up passes read the step's rows in place.
   [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
-  [[nodiscard]] bool inPlaceInput() const noexcept { return narrow() && !config_.matrixPasses; }
+  [[nodiscard]] bool inPlaceInput() const noexcept { return narrow(); }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.
   [[nodiscard]] uint32_t inputRows() const noexcept {
-    return inPlaceInput() ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
+    return narrow() && !config_.matrixPasses ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
   }
   [[nodiscard]] const MoeWorkspace &workspace() const noexcept {
     return workspace_;

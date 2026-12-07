@@ -535,7 +535,7 @@ void hyperLowTest(MetalBackend &backend, bool exact) {
                         std::to_string(runs) + " plans");
 }
 
-void hyperUpMixTest(MetalBackend &backend, bool exact) {
+void hyperUpMixTest(MetalBackend &backend, bool exact, bool timing = false) {
   std::mt19937 rng(0x48f0);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
   constexpr ops::HyperShape shape{2048, 4, 256};
@@ -551,8 +551,10 @@ void hyperUpMixTest(MetalBackend &backend, bool exact) {
   const auto gate = scratch(backend, 16 * shape.width() * 2);
   for (const auto tile : {ops::LinearTile::GgufColumn, ops::LinearTile::GgufMatrix}) {
     if (tile == ops::LinearTile::GgufMatrix && !linear.calibration().projection.matrixSplits) continue;
+    if (timing && tile != ops::LinearTile::GgufMatrix) continue;
     const uint32_t maximum = tile == ops::LinearTile::GgufColumn ? GGUF_COLUMN_ROWS : 16;
     for (uint32_t rows = 1; rows <= maximum; ++rows) {
+      if (timing && rows != 4 && rows != 8 && rows != 16) continue;
       const auto plan = ops::Linear::plan({{shape.width(), shape.rank}, rows}, {.tile = tile}, ops::FloatOutput::BFloat16);
       const auto ref = scratch(backend, rows * shape.hidden * 2), fused = scratch(backend, ref.sizeBytes());
       CommandGraph graph;
@@ -562,8 +564,25 @@ void hyperUpMixTest(MetalBackend &backend, bool exact) {
       check(graph.dispatches().back().threadsPerThreadgroup.x ==
                 (tile == ops::LinearTile::GgufMatrix ? 128 : GGUF_COLUMN_THREADS), "up/mix launch width");
       run(backend, graph);
-      check(sameValues(exact, ref, fused, ref.sizeBytes()), std::string(tile == ops::LinearTile::GgufColumn ? "column" : "matrix") +
+      check(sameValues(tile == ops::LinearTile::GgufColumn && exact, ref, fused, ref.sizeBytes()), std::string(tile == ops::LinearTile::GgufColumn ? "column" : "matrix") +
                 " af8g64 up/mix parity at " + std::to_string(rows) + " rows");
+      if (timing) {
+        const auto passes = graph.dispatches();
+        auto staged = passes.back();
+        staged.pipelineName = "hyper_up_mix_af8g64_staged";
+        static_cast<void>(backend.submitCommandAsync(std::span(&staged, 1)).wait());
+        check(sameValues(false, ref, fused, ref.sizeBytes()), "staged up/mix parity");
+        const auto time = [&](std::span<const splash::metal::ComputeDispatch> mix) {
+          std::vector<splash::metal::ComputeDispatch> batch;
+          for (uint32_t i = 0; i < 81; ++i) batch.insert(batch.end(), mix.begin(), mix.end());
+          std::array<double, 7> ms;
+          for (double &value : ms) value = 1000 * backend.submitCommandAsync(batch).wait().gpuSeconds;
+          std::sort(ms.begin(), ms.end());
+          return ms[ms.size() / 2];
+        };
+        std::cout << "R" << rows << ", median GPU ms for 81 mixes: unfused " << time(passes.first(passes.size() - 1))
+                  << ", direct " << time(passes.last(1)) << ", staged " << time(std::span(&staged, 1)) << '\n';
+      }
     }
   }
 }
@@ -2654,8 +2673,13 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
-      if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
+      const bool timing = argc == 3 && std::string(argv[2]) == "hyper-timing";
+      if (argc != 2 && !bitwise && !timing) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|hyper-timing]");
       MetalBackend backend(argv[1]);
+      if (timing) {
+        hyperUpMixTest(backend, true, true);
+        return failures ? 1 : 0;
+      }
       hyperInt8Test(backend);
       hyperUpMixTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       if (bitwise) {

@@ -189,13 +189,16 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
          shape.sharedGate ? " gated" : "", fmtName(gateUpFormat), fmtName(downFormat), fmtName(sharedFormat), rounds);
   if (matrix) {
     if (backend.capabilities().appleGpuFamily < 10) throw std::invalid_argument("matrix tiles require Apple10");
-    printf("  rows | routing | column tiles | staged ms | matrix ms | staged/matrix\n");
+    printf("  rows | routing | column tiles | M8K2 in-place ms | matrix M16 in-place ms | M8K2/matrix\n");
     for (const uint32_t rows : {3u, 4u, 8u, 9u, 16u}) {
       auto c = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
       for (const auto routing : {Routing::Random, Routing::Pooled}) {
         auto seed = local;
         c.matrixPasses = false;
-        const auto baseline = layers(MoE::plan(shape, rows, c), routing, rows);
+        auto staged = c;
+        staged.expertTile = splash::ops::MoeExpertTile::M8;
+        staged.gateUpPartitions = staged.downPartitions = 2;
+        const auto baseline = layers(MoE::plan(shape, rows, staged), routing, rows);
         local = seed;
         c.matrixPasses = true;
         const auto candidate = layers(MoE::plan(shape, rows, c), routing, rows);
@@ -289,22 +292,27 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     return 0;
   }
   if (int8) {
-    const auto passes = [&](uint32_t rows, bool on) {
+    using splash::ops::MoeExpertTile;
+    const auto passes = [&](uint32_t rows, bool on, MoeExpertTile tile = MoeExpertTile::M32) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.int8Passes = on;
-      if (on) config.expertTile = splash::ops::MoeExpertTile::M32;
+      if (on) config.expertTile = tile;
       return MoE::plan(shape, rows, config);
     };
     // The plan's passes where every block's experts take them (MoeShape::int8Experts).
     MoeShape int8Shape = shape;
     int8Shape.int8Experts = true;
     static_cast<void>(time(layers(passes(2048, false), Routing::Random)));
-    printf("  rows | routes per expert | rows per routed expert | staged ms | int8 ms | int8/staged | tile | plan\n");
+    printf("  rows | routes per expert | rows per routed expert | staged ms | INT8 M32 ms | INT8 M64 ms | plan\n");
     for (const uint32_t rows : {64u, 96u, 128u, 160u, 192u, 256u, 320u, 384u, 512u, 768u, 1024u, 2048u}) {
+      const auto seed = local;
       const Layers staged = layers(passes(rows, false), Routing::Random);
-      const Layers quantized = layers(passes(rows, true), Routing::Random);
-      const double a = time(staged), b = time(quantized), a2 = time(staged), b2 = time(quantized);
-      const double before = (a + a2) / 2, after = (b + b2) / 2;
+      const double before = time(staged);
+      const auto measure = [&](MoeExpertTile tile) {
+        local = seed;
+        return time(layers(passes(rows, true, tile), Routing::Random));
+      };
+      const double m32 = measure(MoeExpertTile::M32), m64 = measure(MoeExpertTile::M64);
       double perExpert = 0.0;
       for (const MoeBuffers &buffers : staged.buffers) {
         const auto *selected = static_cast<const uint32_t *>(buffers.scratch.selectedExperts.contents());
@@ -314,9 +322,9 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
           if (selected[route] < E && !seen[selected[route]]++) ++distinct;
         perExpert += double(rows) * topK / std::max(distinct, 1u) / staged.buffers.size();
       }
-      printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.3f | M%u | %s\n", rows, double(rows) * topK / E, perExpert,
-             before, after, after / before, uint32_t(passes(rows, false).configuration().expertTile),
-             plans.moe(int8Shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().int8Passes ? "int8" : "staged");
+      const auto plan = plans.moe(int8Shape, routerFormat, rows, splash::ops::StepKind::Prefill);
+      printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.4f | %s M%u\n", rows, double(rows) * topK / E, perExpert,
+             before, m32, m64, plan.configuration().int8Passes ? "INT8" : "staged", plan.tileRows());
     }
     return 0;
   }

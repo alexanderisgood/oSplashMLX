@@ -27,6 +27,24 @@ struct GDNPrefillParams {
 static_assert(sizeof(GDNPrefillParams) == 4,
               "GDN prefill parameters are 4 bytes on both sides");
 
+// One record per (chunk, value head). Identity updates pad a final partial
+// chunk. prefix[C-1] is the full chunk decay, including that padding.
+#define SPLASH_GDN_WY_CHUNK 32u
+#define SPLASH_GDN_WY_ROWS 32u
+template<class Coefficient>
+struct GdnWyChunk {
+  Coefficient w[SPLASH_GDN_WY_CHUNK][128], u[SPLASH_GDN_WY_CHUNK][128];
+  Coefficient attention[SPLASH_GDN_WY_CHUNK][SPLASH_GDN_WY_CHUNK];
+  float prefix[SPLASH_GDN_WY_CHUNK], tail[SPLASH_GDN_WY_CHUNK];
+};
+
+// Only a partial last chunk needs padded query/key operands for fixed-extent
+// matmul2d. Preparation writes one copy per key head after the chunk records.
+template<class BFloat>
+struct GdnWyTail {
+  BFloat query[SPLASH_GDN_WY_CHUNK][128], key[SPLASH_GDN_WY_CHUNK][128];
+};
+
 // flags: GDN_TILED_HEADS selects the value-head order of the GDN output, the
 // out_proj input columns: without it a key head's value heads stay adjacent
 // (head h at h); with it, the tiled order of GGUFs puts head h at

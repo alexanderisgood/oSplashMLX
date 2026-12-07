@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -208,13 +209,14 @@ void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
                    splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
   CommandGraph graph;
   GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order, {}, true, scan);
-  require(graph.dispatches().size() == 3,
-          label + "prefill is not three dispatches");
+  require(graph.dispatches().size() == (scan == splash::ops::GdnScan::Sequential ? 3u : 4u),
+          label + "unexpected prefill dispatch count");
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 
 void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
-             bool float32, splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
+             bool float32, splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential,
+             GdnStateFormat format = GdnStateFormat::Float32) {
   const uint32_t keyHeads = shape.keyHeads, valueHeads = shape.valueHeads;
   const uint32_t convDim = shape.convolutionDimension;
   const uint32_t packedWidth = shape.packedWidth;
@@ -224,6 +226,8 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const uint32_t bOffset = convDim + valueWidth, aOffset = bOffset + valueHeads;
   const std::string label = "vh" + std::to_string(valueHeads) + " tokens=" +
                             std::to_string(tokens) +
+                            (scan == splash::ops::GdnScan::Sequential ? " serial" : " WY") +
+                            (format == GdnStateFormat::BFloat16 ? " bf16 state" : " fp32 state") +
                             (float32 ? " f32 norm: " : ": ");
 
   GdnPrefillBuffers buffers = randomPrefill(backend, shape, tokens, float32);
@@ -232,8 +236,18 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const auto *convIn = data<uint16_t>(buffers.convolutionIn);
   const auto *aScale = data<float>(buffers.decayWeights);
   const auto *dtBias = data<uint16_t>(buffers.timeBias);
-  const auto *stateIn = data<float>(buffers.recurrentIn);
-  submitPrefill(backend, buffers, shape, tokens, label, GdnHeadOrder::Grouped, GdnStateFormat::Float32, scan);
+  const MetalBuffer initial = buffers.recurrentIn;
+  auto *stateIn = data<float>(initial);
+  if (format == GdnStateFormat::BFloat16) {
+    buffers.recurrentIn = shared(backend, initial.sizeBytes() / 2, "bf16 reference input");
+    buffers.recurrentOut = shared(backend, initial.sizeBytes() / 2, "bf16 reference output");
+    for (size_t i = 0; i < initial.sizeBytes() / sizeof(float); ++i) {
+      const auto rounded = toBf16(stateIn[i]);
+      data<uint16_t>(buffers.recurrentIn)[i] = rounded;
+      stateIn[i] = static_cast<float>(fromBf16(rounded));
+    }
+  }
+  submitPrefill(backend, buffers, shape, tokens, label, GdnHeadOrder::Grouped, format, scan);
 
   // Prepare pass: convolution + SiLU per channel, q/k RMS normalisation.
   auto convolved = [&](uint32_t token, uint32_t channel) {
@@ -336,9 +350,8 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
     heads = {0, valueHeads / 2, valueHeads - 1};
   }
   const auto *recurrent = data<uint16_t>(buffers.recurrentRows);
-  const auto *stateOut = data<float>(buffers.recurrentOut);
   Worst worstRows, worstState;
-  double rowUlps = 0.0;
+  double rowUlps = 0.0, stateUlps = 0.0;
   std::vector<double> state(uint64_t{kHeadDim} * kHeadDim);
   for (uint32_t head : heads) {
     const uint32_t keyHead = head / headsPerKey;
@@ -370,13 +383,20 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
                                         (bf16Ulp(output) + 1e-5));
       }
     }
-    for (uint64_t i = 0; i < state.size(); ++i)
-      worstState.add(stateOut[uint64_t{head} * kHeadDim * kHeadDim + i],
-                     state[i]);
+    for (uint64_t i = 0; i < state.size(); ++i) {
+      const size_t index = uint64_t{head} * kHeadDim * kHeadDim + i;
+      const double got = format == GdnStateFormat::Float32 ? data<float>(buffers.recurrentOut)[index] :
+                         fromBf16(data<uint16_t>(buffers.recurrentOut)[index]);
+      worstState.add(got, state[i]);
+      const float ref = static_cast<float>(state[i]);
+      const double ulp = format == GdnStateFormat::BFloat16 ? bf16Ulp(ref) + 1e-5 :
+          std::nextafter(std::fabs(ref), std::numeric_limits<float>::infinity()) - std::fabs(ref);
+      stateUlps = std::max(stateUlps, std::fabs(got - state[i]) / ulp);
+    }
   }
   require(rowUlps <= 1.0, label + "recurrent rows are off by " +
                               std::to_string(rowUlps) + " bf16 ulps");
-  require(worstState.error <= 1e-5,
+  require(format == GdnStateFormat::Float32 ? worstState.error <= 1e-5 : stateUlps <= 1.0,
           label + "recurrent state differs from the fp64 reference by " +
               std::to_string(worstState.error));
 
@@ -414,7 +434,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
             << worstPrepare.error << "), beta max|err| " << worstBeta.error
             << ", decay max|err| " << worstDecay.error << ", rows " << rowUlps
             << " ulps (max|err| " << worstRows.error << "), state max|err| "
-            << worstState.error << ", hidden " << hiddenUlps << " ulps ("
+            << worstState.error << " (" << stateUlps << " ulps), hidden " << hiddenUlps << " ulps ("
             << inexact * 100 << "% inexact)\n";
 }
 
@@ -615,7 +635,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
                          captured.convolution[lane], captured.recurrent[lane]),
                     shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane], true, scan);
     const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
-    dispatches += 2 * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + ragged.captures.size();
+    dispatches += (scan == splash::ops::GdnScan::Sequential ? 2 : 3) * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + ragged.captures.size();
     GDN::addPrefill(whole, backend,
                     rows(single, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
                          single.convolution[lane], single.recurrent[lane]),
@@ -824,16 +844,31 @@ void timeScan(MetalBackend &backend) {
   constexpr uint32_t tokens = 2048;
   const GdnShape shape{16, 32, 128, 8192, 12544};
   auto buffers = randomPrefill(backend, shape, tokens);
-  for (const auto scan : {splash::ops::GdnScan::Sequential, splash::ops::GdnScan::ChunkedWY}) {
+  std::vector<uint16_t> serialRows;
+  std::vector<float> serialState;
+  for (const auto scan : {splash::ops::GdnScan::Sequential, splash::ops::GdnScan::ChunkedWY, splash::ops::GdnScan::ChunkedWYCompact}) {
     CommandGraph graph;
     GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32, GdnHeadOrder::Grouped,
                     {}, true, scan);
     (void)backend.submitCommandAsync(graph.dispatches()).wait();
-    const auto &dispatch = graph.dispatches()[1];
+    const auto passes = graph.dispatches().subspan(1, graph.dispatches().size() - 2);
     std::array<double, 7> times;
-    for (auto &ms : times) ms = 1000 * backend.submitCommandAsync(std::span(&dispatch, 1)).wait().gpuSeconds;
+    for (auto &ms : times) ms = 1000 * backend.submitCommandAsync(passes).wait().gpuSeconds;
     std::sort(times.begin(), times.end());
-    std::cout << dispatch.pipelineName << " 2048 tokens, median GPU ms " << times[times.size() / 2] << '\n';
+    std::cout << passes.back().pipelineName << " 2048 tokens, " << passes.size() << " scan dispatch(es), median GPU ms "
+              << times[times.size() / 2];
+    const auto *rows = data<uint16_t>(buffers.recurrentRows);
+    const auto *state = data<float>(buffers.recurrentOut);
+    if (serialRows.empty()) {
+      serialRows.assign(rows, rows + buffers.recurrentRows.sizeBytes() / sizeof(uint16_t));
+      serialState.assign(state, state + buffers.recurrentOut.sizeBytes() / sizeof(float));
+    } else {
+      Worst rowDiff, stateDiff;
+      for (size_t i = 0; i < serialRows.size(); ++i) rowDiff.add(fromBf16(rows[i]), fromBf16(serialRows[i]));
+      for (size_t i = 0; i < serialState.size(); ++i) stateDiff.add(state[i], serialState[i]);
+      std::cout << ", max|diff| from serial: rows " << rowDiff.error << ", state " << stateDiff.error;
+    }
+    std::cout << '\n';
   }
 }
 
@@ -852,6 +887,7 @@ void run(const std::string &metallib) {
     if (backend.capabilities().appleGpuFamily >= 10)
       for (uint32_t tokens : {1u, 15u, 32u, 33u, 64u, 127u, 256u, 2048u}) {
         runCase(backend, shape, tokens, true, splash::ops::GdnScan::ChunkedWY);
+        runCase(backend, shape, tokens, true, splash::ops::GdnScan::ChunkedWY, GdnStateFormat::BFloat16);
         runBfloatStateCase(backend, shape, tokens, splash::ops::GdnScan::ChunkedWY);
       }
     runSplitCase(backend, shape, 2048, 1000);

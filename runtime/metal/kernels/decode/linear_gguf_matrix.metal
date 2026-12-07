@@ -103,8 +103,9 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
 } // namespace gguf_matrix
 
 // Qwen4's unsplit 16-row af8g64 up tile. Reuse the matrix projection's
-// fragment products and K reduction, including rounding each gate to BF16.
-kernel void hyper_up_mix_af8g64(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+// fragment products, rounding each completed gate to BF16.
+template <bool Stage>
+kernel void hyper_up_mix(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
     device uchar *meta [[buffer(2)]], device const bfloat *normalized [[buffer(3)]], device bfloat *mixed [[buffer(4)]],
     constant HyperConnectionParams &p [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
@@ -112,19 +113,17 @@ kernel void hyper_up_mix_af8g64(device const bfloat *low [[buffer(0)]], device u
   constexpr uint streams = 4;
   threadgroup bfloat gates[streams][M][N];
   const uint col = tile * N + sg * p.hidden;
-  // The unfused projection starts one accumulator per group of 32 inputs,
-  // then adds the eight partials in order. Keep that rounding in registers.
-  float totals[16] = {};
-  for (uint g = 0; g < K / 32; ++g) {
-    matrix_sums<FmtAF8G64, 1>(const_cast<device bfloat *>(low), K, w0, meta, meta, col, g, g + 1, 1, nullptr, lane,
-      [&](ushort, auto elements) {
-        uint e = 0;
-        elements([&](uint r, uint c, float v) {
-          totals[e] += v;
-          if (g + 1 == K / 32) gates[sg][r][c] = bfloat(totals[e]);
-          ++e;
-        });
-      });
+  const auto project = [&](auto input) {
+    matrix_sums<FmtAF8G64, 1>(input, K, w0, meta, meta, col, 0, K / 32, 1, nullptr, lane,
+        [&](ushort, auto elements) { elements([&](uint r, uint c, float v) { gates[sg][r][c] = bfloat(v); }); });
+  };
+  if constexpr (Stage) {
+    threadgroup bfloat input[M * K];
+    for (uint i = tid; i < M * K; i += streams * 32) input[i] = i < p.rows * K ? low[i] : bfloat(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    project(input);
+  } else {
+    project(const_cast<device bfloat *>(low));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < p.rows * N; i += streams * 32) {
@@ -137,6 +136,11 @@ kernel void hyper_up_mix_af8g64(device const bfloat *low [[buffer(0)]], device u
     mixed[ulong(r) * p.hidden + tile * N + c] = bfloat(sum / streams);
   }
 }
+
+using HyperUpMix = void(device const bfloat *, device uchar *, device uchar *, device const bfloat *, device bfloat *,
+                        constant HyperConnectionParams &, uint, uint, uint, uint);
+template [[host_name("hyper_up_mix_af8g64")]] kernel HyperUpMix hyper_up_mix<false>;
+template [[host_name("hyper_up_mix_af8g64_staged")]] kernel HyperUpMix hyper_up_mix<true>;
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions, row groups), GGUF_COLUMN_THREADS threads; a row
 // group holds up to 16 F rows (F fragments: _m16, _m32, _m48, _m64), and the input buffer holds as many a row group

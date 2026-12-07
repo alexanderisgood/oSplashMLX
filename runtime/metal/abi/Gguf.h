@@ -123,10 +123,8 @@ static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill p
 // 64-input group of each chunk row as int8 codes and a float2 (scale, scale *
 // sum of the codes); gguf_prefill_int8_<format>_<a|r|g> multiplies them by the
 // weight codes in int8 and folds each group's affine correction (each Q8_0
-// 32-group's d) in fp32. A tile is a column tile of
-// GGUF_PREFILL_INT8_SIMDGROUPS simdgroups of 32 columns by
-// GGUF_PREFILL_INT8_ROWS rows, for every format: af5g64 on 64-row tiles lost
-// to the bf16 tile at 65-96 rows (0.95x, 16-core M5 Pro, measured).
+// 32-group's d) in fp32. Each simdgroup covers 32 columns and either
+// GGUF_PREFILL_INT8_ROWS rows or twice that many in the M64 variants.
 #define GGUF_PREFILL_INT8_GROUP 64u
 #define GGUF_PREFILL_INT8_SIMDGROUPS (GGUF_TILE_COLUMNS / 32u)
 #define GGUF_PREFILL_INT8_ROWS 32u

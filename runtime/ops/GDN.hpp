@@ -162,10 +162,14 @@ struct GdnFoldBuffers final {
   metal::MetalBuffer fold;
 };
 
-enum class GdnScan { Sequential, ChunkedWY };
+// Compact rounds the WY coefficients and matrix operands to BF16. The
+// timing fixture compares its drift with the sequential and FP32 variants.
+enum class GdnScan { Sequential, ChunkedWY, ChunkedWYCompact };
 
 class GDN final {
 public:
+  static uint64_t prefillScratchBytes(GdnShape shape, uint32_t tokens, GdnScan scan) noexcept;
+
   // Each capture inside the rows, ascending, ends one run of the prepare and
   // scan dispatches; every run stores its state in recurrentOut, which the
   // next continues from in place, and the convolution carry of a capture in
@@ -175,13 +179,13 @@ public:
   // so with an fp32 state the runs compute what one run does, and a bf16
   // state is rounded at each capture as a prefill ending there rounds it.
   // Without `codes` a capture holds the state as it is.
-  static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+  static void addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true);
   // The chunked scan reassociates the FP32 recurrence within each run.
   // Select it explicitly when comparing its error and throughput.
-  static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+  static void addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures, bool codes, GdnScan scan);

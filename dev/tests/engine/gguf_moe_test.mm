@@ -963,6 +963,13 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     int8Passes += pass.starts_with("moe_expert_int8_");
     matrixPasses += pass.starts_with("moe_expert_matrix_");
   }
+  if (matrixPasses && plan.narrow()) {
+    require(std::ranges::none_of(graph.dispatches(), [](const auto &d) { return d.pipelineName == "moe_gather_rows"; }),
+            label + ": narrow matrix pass gathered its input");
+    for (const auto &d : graph.dispatches())
+      if (d.pipelineName.starts_with("moe_expert_matrix_"))
+        require(d.threadsPerThreadgroup.x == 128, label + ": matrix launch width");
+  }
   require(matrixPasses == (plan.configuration().matrixPasses ? 2u : 0u), label + ": matrix expert dispatches");
   const bool int8 = int8Passes != 0;
   require(gateUpPasses == 1 && downPasses == 1 && (!int8 || int8Passes == 2),
@@ -1372,6 +1379,12 @@ int int8Experts(MetalBackend &backend) {
           ++failures;
         }
         const MoeRun result = runPlan(backend, m, b, plan, products, stats, label);
+        if (config.int8Passes && kWideTiles && rows == kMaximumRows) {
+          auto wide = config;
+          wide.expertTile = MoeExpertTile::M64;
+          const auto blocked = runPlan(backend, m, b, MoE::plan(kShape, rows, wide), products, stats, label + " M64");
+          require(blocked.output == result.output, label + ": M64 and M32 INT8 outputs differ");
+        }
         if (widest.output.empty()) {
           widest = result;
           continue;
@@ -2096,7 +2109,7 @@ void mixedInt8Selection() {
   device.memoryBytesPerSecond = 290'700'000'000;
   const auto calibration = KernelCalibration::of(device);
   const auto plan = selectMoe(calibration, Int8Activations::On, StepKind::Prefill, shape, GGUF_FMT_AF8G64, 2048);
-  require(plan.int8Passes && plan.expertTile == MoeExpertTile::M32, "mixed affine checkpoint missed the INT8 M32 tile");
+  require(plan.int8Passes && plan.expertTile == MoeExpertTile::M64, "mixed affine checkpoint missed the INT8 M64 tile");
   weights.up.shared.formatId = GGUF_FMT_Q80;
   require(!moeInt8Experts(shape, {&block, 1}), "unsupported shared up projection took the INT8 tile");
   std::cout << "PASS mixed af4g64/af8g128 MoE selection on Apple10\n";

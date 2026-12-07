@@ -35,10 +35,10 @@ inline ushort2 matrix_coord(ushort lane) {
 // ahead took 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding
 // one column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more;
 // four plane addresses a lane rather than one 8% more.
-template <class F, ushort Fragments, class Input, class Fold>
+template <class F, ushort Fragments, bool Indexed = false, class Input, class Fold>
 inline void matrix_sums(Input rows, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
-                        Fold fold) {
+                        Fold fold, uint2 indexedRows = {}) {
   constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
@@ -93,10 +93,27 @@ inline void matrix_sums(Input rows, uint input_size, device uchar *w0, device uc
       }
     }
     each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
-      auto a = step(g * 32, fi);
-      op.run(a, first, sums);
-      auto b = step(g * 32 + kMatrixStep, fi);
-      op.run(b, second, sums);
+      if constexpr (Indexed) {
+        static_assert(Fragments == 1);
+        auto a = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+#pragma unroll
+        for (uint h = 0; h < 2; ++h) {
+#pragma unroll
+          for (uint r = 0; r < 2; ++r) {
+            const ulong offset = ulong(indexedRows[r]) * input_size + g * 32 + h * kMatrixStep + coord.x;
+            const bfloat4 v = *reinterpret_cast<device const bfloat4 *>(rows + offset);
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) a[4 * r + i] = v[i];
+          }
+          if (h == 0) op.run(a, first, sums);
+          else op.run(a, second, sums);
+        }
+      } else {
+        auto a = step(g * 32, fi);
+        op.run(a, first, sums);
+        auto b = step(g * 32 + kMatrixStep, fi);
+        op.run(b, second, sums);
+      }
     });
   }
   each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
