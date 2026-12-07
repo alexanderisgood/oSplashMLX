@@ -452,6 +452,21 @@ inline float moe_combine_value(device const bfloat *expert_output, device const 
   return value;
 }
 
+template <typename RouteRows, typename RoutingWeights>
+inline float4 moe_combine_quad(device const bfloat *expert_output, RouteRows route_rows,
+                               RoutingWeights routing_weights, uint hidden, uint dimension,
+                               uint routes_per_row, float4 value) {
+#pragma clang fp reassociate(off)
+  for (uint slot = 0; slot < routes_per_row; ++slot) {
+    const uint grouped = route_rows[slot];
+    if (grouped == ~0u)
+      continue;
+    const auto expert = reinterpret_cast<device const bfloat4 *>(expert_output + ulong(grouped) * hidden + dimension);
+    value += routing_weights[slot] * float4(*expert);
+  }
+  return value;
+}
+
 kernel void moe_combine(
     device const bfloat *expert_output [[buffer(0)]],
     device const uint *route_rows [[buffer(1)]],
@@ -461,12 +476,41 @@ kernel void moe_combine(
     constant MoeCombineParams &params [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
-  uint row = group.x;
-  uint dimension = group.y * 256 + thread_index;
-  if (row >= params.rows || dimension >= params.hidden_size)
+  constexpr uint ColumnsPerGroup = 256;
+  constexpr uint ColumnsPerThread = 4;
+  constexpr uint CachedRoutes = 32;
+  threadgroup uint cached_rows[CachedRoutes];
+  threadgroup float cached_weights[CachedRoutes];
+  const uint row = group.x;
+  if (row >= params.rows)
     return;
-  output[ulong(row) * params.hidden_size + dimension] =
-      bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
+
+  const ulong route = ulong(row) * params.routes_per_row;
+  const bool cache_routes = params.routes_per_row <= CachedRoutes;
+  if (cache_routes) {
+    if (thread_index < params.routes_per_row) {
+      cached_rows[thread_index] = route_rows[route + thread_index];
+      cached_weights[thread_index] = routing_weights[route + thread_index];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Dispatches using the default 256 threads still cover one 256-column tile.
+  if (thread_index >= ColumnsPerGroup / ColumnsPerThread)
+    return;
+  const uint dimension = group.y * ColumnsPerGroup + thread_index * ColumnsPerThread;
+  const uint hidden = params.hidden_size;
+  if (dimension >= hidden)
+    return;
+  // MoE rows are whole 256-column tiles, so each quad is 8-byte aligned.
+  const ulong offset = ulong(row) * hidden + dimension;
+  const float4 residual_value = float4(*reinterpret_cast<device const bfloat4 *>(residual + offset));
+  const float4 value = cache_routes
+                           ? moe_combine_quad(expert_output, cached_rows, cached_weights, hidden, dimension,
+                                              params.routes_per_row, residual_value)
+                           : moe_combine_quad(expert_output, route_rows + route, routing_weights + route, hidden,
+                                              dimension, params.routes_per_row, residual_value);
+  *reinterpret_cast<device bfloat4 *>(output + offset) = bfloat4(value);
 }
 
 // A verify step's combine and the short convolution of its rows

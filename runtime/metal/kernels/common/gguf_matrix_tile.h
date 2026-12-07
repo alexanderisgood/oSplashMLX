@@ -78,10 +78,11 @@ inline void matrix_sums(Input rows, uint input_size, device uchar *w0, device uc
   for (uint g = g_begin; g < g_end; g += stride) {
     device uchar *g0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0, *g1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1,
                  *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
-#pragma unroll
-    for (ushort j = 0; j < 4; ++j) {
-      const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
-      const typename F::Meta m = F::loadMeta(gm + 8 * j * F::MetaBytes);
+    using Chunk = typename F::Chunk;
+    using Meta = typename F::Meta;
+    const auto loadChunk = [&](ushort j) { return F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk); };
+    const auto loadMeta = [&](ushort j) { return F::loadMeta(gm + 8 * j * F::MetaBytes); };
+    const auto decode = [&](ushort j, Chunk q, Meta m) __attribute__((always_inline)) {
       QuantCoef k;
       if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
       half4 lo, hi;
@@ -91,6 +92,20 @@ inline void matrix_sums(Input rows, uint input_size, device uchar *w0, device uc
         first[4 * j + i] = lo[i];
         second[4 * j + i] = hi[i];
       }
+    };
+    if constexpr (sizeof(Chunk) <= 8 && sizeof(Meta) <= 8) {
+      Chunk qs[4];
+      Meta ms[4];
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        qs[j] = loadChunk(j);
+        ms[j] = loadMeta(j);
+      }
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) decode(j, qs[j], ms[j]);
+    } else {
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) decode(j, loadChunk(j), loadMeta(j));
     }
     each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
       if constexpr (Indexed) {

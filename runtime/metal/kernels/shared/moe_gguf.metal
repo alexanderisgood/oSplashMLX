@@ -14,6 +14,18 @@ constant uint kMoeFormat0 [[function_constant(0)]];
 constant uint kMoeFormat1 [[function_constant(1)]];
 constant uint kMoeFormat2 [[function_constant(2)]];
 constant uint kMoeFormat3 [[function_constant(3)]];
+constexpr bool quant_format_is_codebook(uint format) {
+  return format == GGUF_FMT_IQ4XS || format == GGUF_FMT_IQ4NL || format == GGUF_FMT_MXFP4 ||
+         format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464;
+}
+#define MOE_CHECK_CODEBOOK(F, name) static_assert(quant_format_is_codebook(F::Id) == (F::Kind == QuantCodebook));
+QUANT_FORMATS(MOE_CHECK_CODEBOOK)
+#undef MOE_CHECK_CODEBOOK
+
+constant bool kMoeDownHasCodebook = quant_format_is_codebook(kMoeFormat0) || quant_format_is_codebook(kMoeFormat1);
+constant bool kMoeGateUpHasCodebook =
+    kMoeDownHasCodebook || quant_format_is_codebook(kMoeFormat2) || quant_format_is_codebook(kMoeFormat3);
+
 template <uint Count> struct moe_formats {
   template <class Body> void operator()(uint format, Body body) const {
     if constexpr (Count > 3)
@@ -421,12 +433,12 @@ kernel void moe_expert_matrix_gate_up(device bfloat *input [[buffer(0)]],
   };
   const MoeGgufSegment s = segment(side);
   threadgroup half2 tables[2][kQuantPairTableEntries];
-  // Gate and up may have different codebooks. All lanes of each side
-  // populate its table, then all halves meet outside format-dependent code.
-  moe_formats<4>()(s.format, [&](auto f) {
-    quant_pair_entries<decltype(f)>(tables[side], tid % 64, 64);
-  });
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup half2 *table = kMoeGateUpHasCodebook ? tables[side] : nullptr;
+  if (kMoeGateUpHasCodebook) {
+    // Gate and up may use different codebooks. Both sides meet after filling their own table.
+    moe_formats<4>()(s.format, [&](auto f) { quant_pair_entries<decltype(f)>(table, tid % 64, 64); });
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   threadgroup float parts[2][kMoeFragment];
   // Lanes 0..15 each read one live route once. All K steps reuse those
   // row indices through SIMD shuffles, with no shared index array.
@@ -435,7 +447,7 @@ kernel void moe_expert_matrix_gate_up(device bfloat *input [[buffer(0)]],
   device bfloat *x = input + (p.input_rows ? 0 : ulong(tile.first_row) * p.input_size);
   const auto project = [&](threadgroup half *stage) {
     moe_matrix_parts<4, true>(x, rowIndex, s, p.input_size, origin, tile.rows,
-      !kMoeColumnTiles || moe_column_tile(tiles, t), p.column_partitions, part, simd_lane, tables[side], parts[side],
+      !kMoeColumnTiles || moe_column_tile(tiles, t), p.column_partitions, part, simd_lane, table, parts[side],
       stage);
   };
   if (kMoeColumnTiles) project(nullptr);
@@ -469,8 +481,10 @@ kernel void moe_expert_matrix_down(device bfloat *input [[buffer(0)]], device co
       p.shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
   const uint side = simd_group / kMoeMatrixSplits, part = simd_group % kMoeMatrixSplits;
   const uint origin = group.x * 64 + side * 32;
-  threadgroup half2 table[kQuantPairTableEntries];
-  moe_formats<2>()(s.format, [&](auto f) { quant_pair_table<decltype(f)>(table, simd_group * 32 + simd_lane, 128); });
+  threadgroup half2 entries[kQuantPairTableEntries];
+  threadgroup half2 *table = kMoeDownHasCodebook ? entries : nullptr;
+  if (kMoeDownHasCodebook)
+    moe_formats<2>()(s.format, [&](auto f) { quant_pair_table<decltype(f)>(table, simd_group * 32 + simd_lane, 128); });
   threadgroup float parts[2][kMoeFragment];
   const auto project = [&](threadgroup half *stage) {
     moe_matrix_parts<2, false>(input + ulong(tile.first_row) * p.input_size, 0, s, p.input_size, origin,

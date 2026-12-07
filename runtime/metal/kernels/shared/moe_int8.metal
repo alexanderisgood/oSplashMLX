@@ -48,27 +48,34 @@ kernel void moe_expert_int8_gate_up(device const char *codes [[buffer(0)]], devi
   const MoeGgufSegment s = moe_gguf_segment<2>(tile.expert, p.experts, p.input_size, p.output_size,
       up ? routed1 : routed0, up ? shared1 : shared0, slots, chunks, p.floor_slots, p.chunk_slots, up,
       up ? uw0 : gw0, up ? uw1 : gw1, up ? um : gm);
-  threadgroup bfloat act[GGUF_PREFILL_INT8_ROWS * GGUF_TILE_COLUMNS];
+  // Fragment lanes cover eight rows at four columns spaced two banks apart.
+  // A 72-BF16 stride starts the even rows eight banks apart. Shifting odd
+  // rows by one more bank gives their four columns the other bank parity.
+  constexpr uint act_stride = GGUF_TILE_COLUMNS + 8;
+  threadgroup bfloat act[GGUF_PREFILL_INT8_ROWS * act_stride];
+  const short2 coord = prefill_int8_coord(lane);
+  threadgroup bfloat *act_fragment = act + 2 * (coord.y & 1);
   bfloat values[kInt8RowFrags * kInt8Elements];
-  expert_project(codes, scales, tile, p, s, 2 * column + half_tile, GGUF_TILE_COLUMNS, lane,
+  expert_project(codes, scales, tile, p, s, 2 * column + half_tile, act_stride, lane,
                  moe_expert_scale(expert_scales, tile.expert, p.experts, up),
                  [&](int j, ulong o, float v) {
                    if (up) values[j] = bfloat(v);
-                   else act[o - column * GGUF_TILE_COLUMNS] = bfloat(v);
+                   else act_fragment[o - column * GGUF_TILE_COLUMNS] = bfloat(v);
                  });
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Visit the same live fragment coordinates in the threadgroup-local tile.
-  const PrefillInt8Shape shape{p.input_size, tile.rows, p.routes, GGUF_TILE_COLUMNS, 0, p.input_size};
+  const PrefillInt8Shape shape{p.input_size, tile.rows, p.routes, act_stride, 0, p.input_size};
   if (up)
-    prefill_int8_elements(0, half_tile * kInt8FragN, shape, prefill_int8_coord(lane), [&](int i, int e, ulong o) {
-      act[o] = bfloat(float(values[i * kInt8Elements + e]) * splash_silu(float(act[o])));
+    prefill_int8_elements(0, half_tile * kInt8FragN, shape, coord, [&](int i, int e, ulong o) {
+      act_fragment[o] = bfloat(float(values[i * kInt8Elements + e]) * splash_silu(float(act_fragment[o])));
     });
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device float2 *out_scales =
       reinterpret_cast<device float2 *>(out_codes + moe_int8_scales_offset(p.output_size, p.routes));
   for (uint r = sg; r < tile.rows; r += 4) {
     const uint row = tile.first_row + r;
-    prefill_int8_write(act[r * GGUF_TILE_COLUMNS + lane], act[r * GGUF_TILE_COLUMNS + 32 + lane], lane,
+    threadgroup const bfloat *act_row = act + r * act_stride + 2 * (r & 1);
+    prefill_int8_write(act_row[lane], act_row[32 + lane], lane,
                        out_codes + ulong(row) * p.output_size + column * GGUF_TILE_COLUMNS,
                        out_scales + ulong(column) * p.routes + row);
   }

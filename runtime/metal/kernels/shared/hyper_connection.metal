@@ -157,7 +157,7 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
       float xv[kNormValues], ns[kNormValues], ws[kNormValues];
       for (uint i = 0; i < kNormValues; ++i) {
         const uint c = s * kNormHidden + tid + i * kRowThreads;
-        xv[i] = x[c];
+        xv[i] = s == q ? mine[i] : x[c];
         ns[i] = norm[c];
         ws[i] = w[c];
       }
@@ -221,16 +221,22 @@ kernel void hyper_norm_int8(HYPER_NORM_ARGUMENTS, device char *codes [[buffer(6)
   static_assert(Hidden % kRowThreads == 0);
   if (row >= p.rows) return;
   threadgroup float scratch[kSimdgroups * kStreams];
+  // Keep the loaded norm's lane order for both reductions. The quantizer
+  // reads contiguous 64-value groups from the rounded stream.
   threadgroup bfloat rounded[Hidden];
+  float b[values];
+  if constexpr (Combines)
+    for (uint i = 0; i < values; ++i) b[i] = float(branch[ulong(row) * Hidden + tid + i * kRowThreads]);
   float dots[kStreams] = {};
   for (uint s = 0; s < kStreams; ++s) {
     const ulong base = ulong(row) * width + s * Hidden;
+    const float w = Combines ? weights[row * kStreams + s] : 0.0f;
     float xs[values], sum = 0;
     for (uint i = 0; i < values; ++i) {
       const uint c = tid + i * kRowThreads;
       xs[i] = streams[base + c];
       if constexpr (Combines) {
-        xs[i] = hyper_combined(xs[i], float(branch[ulong(row) * Hidden + c]), weights[row * kStreams + s]);
+        xs[i] = hyper_combined(xs[i], b[i], w);
         streams[base + c] = xs[i];
       }
       sum += xs[i] * xs[i];
@@ -242,12 +248,14 @@ kernel void hyper_norm_int8(HYPER_NORM_ARGUMENTS, device char *codes [[buffer(6)
     float total = 0;
     for (uint g = 0; g < kSimdgroups; ++g) total += scratch[g];
     const float scale = rsqrt(total / Hidden + kRmsEpsilon);
+    device const float *norm_s = norm + s * Hidden;
+    device const float *inject_s = inject + s * Hidden;
     for (uint i = 0; i < values; ++i) {
-      const uint c = tid + i * kRowThreads, n = s * Hidden + c;
-      const float v = xs[i] * scale * norm[n];
+      const uint c = tid + i * kRowThreads;
+      const float v = xs[i] * scale * norm_s[c];
       normalized[base + c] = rounded[c] = bfloat(v);
       if (p.inject)
-        for (uint j = 0; j < kStreams; ++j) dots[j] += inject[ulong(j) * width + n] * v;
+        for (uint j = 0; j < kStreams; ++j) dots[j] += inject_s[j * width + c] * v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint g = sg; g < Hidden / 64; g += kSimdgroups)
@@ -285,8 +293,8 @@ kernel void hyper_connection_low(device bfloat *low [[buffer(0)]],
 kernel void hyper_connection_low_int8(device bfloat *low [[buffer(0)]], device char *codes [[buffer(1)]],
     device float2 *scales [[buffer(2)]], constant HyperConnectionParams &p [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-  for (uint g = sg; g < p.rank / 64; g += kSimdgroups) {
+    uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+  for (uint g = sg; g < p.rank / GGUF_PREFILL_INT8_GROUP; g += sgs) {
     const ulong at = ulong(row) * p.rank + g * 64;
     const bfloat a = bfloat(splash_silu(float(low[at + lane]) / p.streams));
     const bfloat b = bfloat(splash_silu(float(low[at + 32 + lane]) / p.streams));

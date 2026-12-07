@@ -3,6 +3,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -103,8 +104,9 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
   }
   if (layout == LinearInput::PrefillInt8) {
     requirePrefillInt8Scratch(scratch, shape.rank, gguf_prefill_storage_rows(rows));
+    const uint32_t threads = std::clamp((shape.rank / GGUF_PREFILL_INT8_GROUP) * 32u, 32u, kThreads);
     graph.add("hyper_connection_low_int8", {low, scratch.input, scratch.sums}, hyperParams(shape, rows),
-              {rows, 1, 1}, {kThreads, 1, 1});
+              {rows, 1, 1}, {threads, 1, 1});
     return {low, layout};
   }
   requireTableScratch(scratch, layout, shape.rank, rows);
@@ -149,9 +151,11 @@ bool HyperConnection::addUpMix(metal::CommandGraph &graph, metal::MetalBuffer lo
   const auto workload = plan.workload();
   const auto tile = plan.configuration().tile;
   const bool column = tile == LinearTile::GgufColumn;
+  const bool m32 = workload.rows > kMatrixFragmentRows;
+  const uint32_t matrixRows = m32 ? 2 * kMatrixFragmentRows : kMatrixFragmentRows;
   if (shape.streams != 4 || shape.hidden != 2048 || shape.rank != 256 || !workload.rows ||
-      workload.rows > (column ? GGUF_COLUMN_ROWS : kMatrixFragmentRows) ||
-      (!column && tile != LinearTile::GgufMatrix) || plan.configuration().splits != 1 ||
+      workload.rows > (column ? GGUF_COLUMN_ROWS : matrixRows) ||
+      (!column && (tile != LinearTile::GgufMatrix || plan.storageRows() < matrixRows)) || plan.configuration().splits != 1 ||
       workload.epilogue != LinearEpilogue::None || plan.destination() != FloatOutput::BFloat16 ||
       up.rotation || up.planeInputs() || segments.size() != 1 || segments.front().isFloat() ||
       segments.front().outputSize != shape.width() ||
@@ -162,7 +166,8 @@ bool HyperConnection::addUpMix(metal::CommandGraph &graph, metal::MetalBuffer lo
   requireBytes(low, bfloat16Bytes(plan.storageRows(), shape.rank), "hyper up input");
   requireBytes(normalized, bfloat16Bytes(workload.rows, shape.width()), "hyper up normalized");
   requireBytes(mixed, bfloat16Bytes(workload.rows, shape.hidden), "hyper up mix");
-  const auto kernel = std::string(column ? "hyper_up_mix_column_" : "hyper_up_mix_") + w.name();
+  const auto prefix = column ? "hyper_up_mix_column_" : m32 ? "hyper_up_mix_m32_" : "hyper_up_mix_";
+  const auto kernel = std::string(prefix) + w.name();
   graph.add(kernel, {low, w.plane0, w.plane1Slot(), w.meta, normalized, mixed}, hyperParams(shape, workload.rows),
             {shape.hidden / GGUF_COLUMN_COLUMNS, 1, 1},
             {column ? GGUF_COLUMN_THREADS : shape.streams * 32, 1, 1});

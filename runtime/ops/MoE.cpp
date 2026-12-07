@@ -312,7 +312,7 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
   graph.add("moe_combine",
             {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
              buffers.residual, buffers.output},
-            params, {plan.rows(), shape.hiddenSize / 256, 1});
+            params, {plan.rows(), shape.hiddenSize / 256, 1}, {64, 1, 1});
 }
 
 } // namespace

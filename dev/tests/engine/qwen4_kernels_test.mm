@@ -9,7 +9,8 @@
 //   the combine and the norm apart, bit for bit, at 1 to 512 rows; a down
 //   projection that applies the low step against the low step apart, bit for
 //   bit, at 1 to 128 rows. The af6g64 and af8g64 up/mix tiles match the
-//   separate projection and stream mix at the supported row counts through 16;
+//   separate projection and stream mix through 32 rows. The 32-row tiles
+//   also match two applications of the 16-row tile bit for bit;
 // - the PLE gate, its dilated convolution over a history, the history after
 //   a sequence's rows and after a verify step's retained rows, and a decode
 //   capture's fold of a path's first rows;
@@ -540,7 +541,7 @@ void hyperUpMixTest(MetalBackend &backend, bool exact, bool timing = false) {
   std::mt19937 rng(0x48f0);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
   constexpr ops::HyperShape shape{2048, 4, 256};
-  constexpr uint32_t maxRows = 16;
+  constexpr uint32_t maxRows = 32;
   const auto low = upload(backend, bf16s(randoms(rng, maxRows * shape.rank, 1.0F)));
   const auto normalized = upload(backend, bf16s(randoms(rng, maxRows * shape.width(), 1.0F)));
   const auto gate = scratch(backend, maxRows * shape.width() * 2);
@@ -558,10 +559,12 @@ void hyperUpMixTest(MetalBackend &backend, bool exact, bool timing = false) {
       if (!column && !linear.calibration().projection.matrixSplits) continue;
       if (timing && column) continue;
       const uint32_t maximum = column ? GGUF_COLUMN_ROWS : maxRows;
-      const std::string kernel =
-          std::string(column ? "hyper_up_mix_column_" : "hyper_up_mix_") + kQuantFormats[format].name;
       for (uint32_t rows = 1; rows <= maximum; ++rows) {
+        const bool m32 = rows > ops::kMatrixFragmentRows;
+        if (m32 && rows != 17 && rows != 24 && rows != 32) continue;
         if (timing && rows != 4 && rows != 8 && rows != 16) continue;
+        const auto prefix = column ? "hyper_up_mix_column_" : m32 ? "hyper_up_mix_m32_" : "hyper_up_mix_";
+        const auto kernel = std::string(prefix) + kQuantFormats[format].name;
         const auto plan =
             ops::Linear::plan({{shape.width(), shape.rank}, rows}, {.tile = tile}, ops::FloatOutput::BFloat16);
         const auto input = backend.view(low, 0, plan.storageRows() * shape.rank * 2);
@@ -589,11 +592,31 @@ void hyperUpMixTest(MetalBackend &backend, bool exact, bool timing = false) {
         run(backend, graph);
         check(sameValues(column && exact, ref, fused, ref.sizeBytes()), label + " BF16 parity");
         if (column) continue;
-        if (rows == maxRows - 1) {
+        if (rows == 15 || rows == 17) {
           splash::test::requireExtent(backend, input, input.sizeBytes(), sizeof(uint16_t), "hyper up input",
               [&](CommandGraph &g, const MetalBuffer &view) {
                 ops::HyperConnection::addUpMix(g, view, up, plan, live, fused, shape);
               });
+        }
+
+        if (m32) {
+          const auto fromFragments = output();
+          CommandGraph fragments;
+          for (uint32_t first = 0; first < rows; first += ops::kMatrixFragmentRows) {
+            const auto count = std::min(rows - first, ops::kMatrixFragmentRows);
+            const auto fragmentPlan =
+                ops::Linear::plan({{shape.width(), shape.rank}, count}, {.tile = tile}, ops::FloatOutput::BFloat16);
+            const auto rowView = [&](const MetalBuffer &buffer, uint32_t width, uint32_t height) {
+              return backend.view(buffer, first * width * 2, height * width * 2);
+            };
+            splash::test::require(ops::HyperConnection::addUpMix(fragments,
+                rowView(input, shape.rank, fragmentPlan.storageRows()), up, fragmentPlan,
+                rowView(live, shape.width(), count), rowView(fromFragments, shape.hidden, count), shape),
+                label + " 16-row reference refused");
+          }
+          run(backend, fragments);
+          check(sameValues(true, fromFragments, fused, fused.sizeBytes()), label + " bitwise 16-row parity");
+          continue;
         }
 
         auto staged = direct;

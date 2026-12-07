@@ -103,19 +103,21 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
 
 } // namespace gguf_matrix
 
-// An unsplit 16-row up tile for all four streams, rounding each gate to BF16 before mixing.
-template <class F, bool Stage>
+// Each stream decodes its weights once for all row fragments and rounds each gate to BF16 before mixing.
+template <class F, ushort Fragments, bool Stage>
 kernel void hyper_up_mix(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
     device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]], device const bfloat *normalized [[buffer(4)]],
     device bfloat *mixed [[buffer(5)]], constant HyperConnectionParams &p [[buffer(6)]], uint tile [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint K = 256, N = GGUF_COLUMN_COLUMNS, M = kMatrixFragmentRows;
+  constexpr uint K = 256, N = GGUF_COLUMN_COLUMNS, M = Fragments * kMatrixFragmentRows;
   constexpr uint streams = 4;
   threadgroup bfloat gates[streams][M][N];
   const uint col = tile * N + sg * p.hidden;
   const auto project = [&](auto input) {
-    matrix_sums<F, 1>(input, K, w0, w1, meta, col, 0, K / 32, 1, nullptr, lane,
-        [&](ushort, auto elements) { elements([&](uint r, uint c, float v) { gates[sg][r][c] = bfloat(v); }); });
+    matrix_sums<F, Fragments>(input, K, w0, w1, meta, col, 0, K / 32, 1, nullptr, lane,
+        [&](ushort fi, auto elements) {
+          elements([&](uint r, uint c, float v) { gates[sg][fi * kMatrixFragmentRows + r][c] = bfloat(v); });
+        });
   };
   if constexpr (Stage) {
     threadgroup bfloat input[M * K];
@@ -136,10 +138,12 @@ kernel void hyper_up_mix(device const bfloat *low [[buffer(0)]], device uchar *w
 
 using HyperUpMix = void(device const bfloat *, device uchar *, device uchar *, device uchar *, device const bfloat *,
                         device bfloat *, constant HyperConnectionParams &, uint, uint, uint, uint);
-template [[host_name("hyper_up_mix_af8g64")]] kernel HyperUpMix hyper_up_mix<FmtAF8G64, false>;
-template [[host_name("hyper_up_mix_af8g64_staged")]] kernel HyperUpMix hyper_up_mix<FmtAF8G64, true>;
-template [[host_name("hyper_up_mix_af6g64")]] kernel HyperUpMix hyper_up_mix<FmtAF6G64, false>;
-template [[host_name("hyper_up_mix_af6g64_staged")]] kernel HyperUpMix hyper_up_mix<FmtAF6G64, true>;
+template [[host_name("hyper_up_mix_af8g64")]] kernel HyperUpMix hyper_up_mix<FmtAF8G64, 1, false>;
+template [[host_name("hyper_up_mix_af8g64_staged")]] kernel HyperUpMix hyper_up_mix<FmtAF8G64, 1, true>;
+template [[host_name("hyper_up_mix_af6g64")]] kernel HyperUpMix hyper_up_mix<FmtAF6G64, 1, false>;
+template [[host_name("hyper_up_mix_af6g64_staged")]] kernel HyperUpMix hyper_up_mix<FmtAF6G64, 1, true>;
+template [[host_name("hyper_up_mix_m32_af8g64")]] kernel HyperUpMix hyper_up_mix<FmtAF8G64, 2, false>;
+template [[host_name("hyper_up_mix_m32_af6g64")]] kernel HyperUpMix hyper_up_mix<FmtAF6G64, 2, false>;
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions, row groups), GGUF_COLUMN_THREADS threads; a row
 // group holds up to 16 F rows (F fragments: _m16, _m32, _m48, _m64), and the input buffer holds as many a row group

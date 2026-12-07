@@ -107,6 +107,20 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
   const uint n_run = uint(col_base + coord.x);
   device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * plane_units * T + n_run % T;
   const int m_base = row_base + coord.y;
+  int m_idx[kInt8RowFrags][2];
+  // Load one lane's consecutive fragment steps together. Scratch views have
+  // the alignment of the original scalar code words.
+  using CodeWords __attribute__((aligned(alignof(uint)))) = conditional_t<BITS == 8, uint2, uint4>;
+  constexpr uint group_words = GGUF_PREFILL_INT8_GROUP / sizeof(uint);
+  device const uint *row_ptr[kInt8RowFrags][2];
+#pragma unroll
+  for (int i = 0; i < kInt8RowFrags; ++i)
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      m_idx[i][r] = min(m_base + i * kInt8FragM + r * 8, M - 1);
+      device const uint *row = reinterpret_cast<device const uint *>(codes + ulong(m_idx[i][r]) * K);
+      row_ptr[i][r] = row + cx * (BITS == 8 ? 2 : 4);
+    }
   // An affine format's fold of group g: its int32 sums times s and the scales of the lane's four rows, plus z times
   // their scales times their codes' sums, with the s, z of the lane's two runs of four columns. The tile multiplies
   // 8-bit codes q as q - 128, so theirs take z + 128 s: s q + z = s (q - 128) + (z + 128 s).
@@ -118,7 +132,7 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
     for (int i = 0; i < kInt8RowFrags; ++i)
 #pragma unroll
       for (int r = 0; r < 2; ++r)
-        sa[i][r] = scales[ulong(g) * p.storage_rows + min(m_base + i * kInt8FragM + r * 8, M - 1)];
+        sa[i][r] = scales[ulong(g) * p.storage_rows + m_idx[i][r]];
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) {
       const int r = (e & 7) >> 2;
@@ -147,11 +161,17 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
         for (int i = 0; i < kInt8RowFrags; ++i)
 #pragma unroll
           for (int r = 0; r < 2; ++r)
-            sa[i][r] = scales[ulong(g) * p.storage_rows + min(m_base + i * kInt8FragM + r * 8, M - 1)].x;
+            sa[i][r] = scales[ulong(g) * p.storage_rows + m_idx[i][r]].x;
       }
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const ulong g32 = ulong(2 * g + h) * T;
+        uint2 av[kInt8RowFrags][2];
+#pragma unroll
+        for (int i = 0; i < kInt8RowFrags; ++i)
+#pragma unroll
+          for (int r = 0; r < 2; ++r)
+            av[i][r] = *reinterpret_cast<device const CodeWords *>(row_ptr[i][r] + g * group_words + h * 8);
         uint2 wv[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q)
@@ -169,9 +189,7 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
           for (int hf = 0; hf < kInt8RowFrags; ++hf) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
-              const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
-              const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + 32 * h + cx * 8 + t * 4;
-              const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
+              const char4 quad = as_type<char4>(av[hf][r][t]);
               ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
             }
             // A fold's first step sets its sums: each Q8_0 32-group's, an affine group's first.
@@ -199,6 +217,12 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
   } else {
     for (int g = 0; g < groups; ++g) {
       const ulong g32 = ulong(2 * g + h32) * T;
+      uint4 av[kInt8RowFrags][2];
+#pragma unroll
+      for (int i = 0; i < kInt8RowFrags; ++i)
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+          av[i][r] = *reinterpret_cast<device const CodeWords *>(row_ptr[i][r] + g * group_words);
       uint2 wv[4];
       uint hb[4];
 #pragma unroll
@@ -223,9 +247,7 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
         for (int hf = 0; hf < kInt8RowFrags; ++hf) {
 #pragma unroll
           for (int r = 0; r < 2; ++r) {
-            const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
-            const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4;
-            const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
+            const char4 quad = as_type<char4>(av[hf][r][t]);
             ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
           }
           if (t == 0) { if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
