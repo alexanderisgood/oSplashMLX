@@ -270,6 +270,9 @@ public:
   // Whether the host admits an allocation of the class, as its last sample
   // found: the paths that ask take no sample of their own.
   [[nodiscard]] bool admits(ClaimClass cls) const noexcept;
+  // A durable reply state uses room the next rolling capture could reuse.
+  // Waiting claims and pools below their growth targets have first use of it.
+  [[nodiscard]] bool admitsReplyCheckpoint(uint64_t residentBytes) const;
   // Whether a temporary tier's copies ahead pay (MemoryLedger::copyDemand).
   [[nodiscard]] bool copyDemand() const noexcept;
   // Whether a claim waits for memory on its way back, which copies ahead

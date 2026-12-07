@@ -1596,7 +1596,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   return true;
 }
 
-bool Engine::keepReplyCheckpoint(Request &active, uint64_t block, uint32_t tokens, double now) {
+bool Engine::keepReplyCheckpoint(Request &active, uint64_t block, uint32_t tokens, uint64_t residentBytes, double now) {
   if (!config_.replyCheckpointTokens || tokens - active.promptTokens < KvCache::pageTokens)
     return false;
 
@@ -1606,8 +1606,9 @@ bool Engine::keepReplyCheckpoint(Request &active, uint64_t block, uint32_t token
   const uint32_t close = active.request.thinkingBudget ? active.request.thinkingBudget->end.back() : 248069;
   const auto begin = active.exactTokens.begin() + active.checkedReplyTokens;
   const auto end = active.exactTokens.begin() + tokens;
-  if (tokens - active.lastDurableReplyCheckpointTokens < config_.replyCheckpointTokens &&
-      std::find(begin, end, close) == end) {
+  const bool due = tokens - active.lastDurableReplyCheckpointTokens >= config_.replyCheckpointTokens ||
+                   std::find(begin, end, close) != end;
+  if (!due || !governor().admitsReplyCheckpoint(residentBytes) || drainingForRecovery()) {
     active.checkedReplyTokens = tokens;
     return false;
   }
@@ -2037,10 +2038,11 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
         const uint32_t tokens = reached.front().tokens;
         const uint64_t block = cache_.blockAt(active.request.id, tokens);
         const bool fresh = !cache_.checkpointState(block);
+        const auto &state = result.capturedStates.front();
         // Only mark a fresh disposable publication as an opportunistic reply.
         if (publishStateBoundary(active, {.tokens = tokens, .disposable = true},
-                                 result.capturedStates.front(), false, false, now) &&
-            !keepReplyCheckpoint(active, block, tokens, now) && fresh)
+                                 state, false, false, now) &&
+            !keepReplyCheckpoint(active, block, tokens, state ? state->residentBytes() : 0, now) && fresh)
           cache_.markReply(active.latestCheckpoint);
       }
     }

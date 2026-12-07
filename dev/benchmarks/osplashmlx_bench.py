@@ -4,9 +4,12 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
+import sys
 import threading
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -67,45 +70,94 @@ def prompt(scenario, target):
     return REQUESTS[scenario] + "\n\n" + "".join(record(scenario, i) for i in range(count))
 
 
-class RssSampler:
-    """Sample in a separate thread, including while the socket waits for prefill."""
+def _rss_gib(pid):
+    try:
+        rss_kib = subprocess.check_output(
+            ["ps", "-o", "rss=", "-p", str(pid)], text=True, stderr=subprocess.PIPE
+        )
+    except (FileNotFoundError, PermissionError):
+        return None
+    return int(rss_kib) / 1024**2
 
-    def __init__(self, pid):
+
+def _physical_footprint_gib(pid, base_url):
+    if base_url:
+        root = base_url.rstrip("/").removesuffix("/chat/completions").removesuffix("/v1")
+        try:
+            with urlopen(root + "/status", timeout=1) as response:
+                status = json.load(response)
+            size = status["memory_governor"]["host_telemetry"]["phys_footprint_bytes"]
+            if type(size) is int and size > 0 and not status.get("transport", {}).get("status_stale"):
+                return size / 1024**3
+        except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError):
+            pass
+
+    if sys.platform == "darwin":
+        try:
+            report = subprocess.check_output(
+                ["footprint", "-p", str(pid), "--noCategories", "-f", "bytes"],
+                text=True, stderr=subprocess.DEVNULL, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        # -f bytes prints the kernel ledger in bytes. Some versions show
+        # only the per-process Footprint header, followed by the page size.
+        for label in ("phys_footprint", "Footprint"):
+            match = re.search(rf"^[ \t]*{label}:[ \t]*([0-9][0-9,]*)[ \t]*(?:bytes?|B)?[ \t]*(?:\(|$)",
+                              report, re.IGNORECASE | re.MULTILINE)
+            if match:
+                return int(match[1].replace(",", "")) / 1024**3
+    return None
+
+
+def sample_server_memory_gib(pid, base_url=None):
+    """Sample the native inference process serving base_url, in GiB for each available measurement."""
+    footprint = _physical_footprint_gib(pid, base_url)
+    return {"rss_gib": _rss_gib(pid), "phys_footprint_gib": footprint}
+
+
+class MemorySampler:
+    """Keep peaks during prefill and decode. Slow footprint probes run independently of the 100 ms RSS poll."""
+
+    def __init__(self, pid, base_url):
         self.pid = pid
-        self.peak = None
+        self.base_url = base_url
+        self.peaks = dict(rss_gib=None, phys_footprint_gib=None)
         self.stop = threading.Event()
-        self.thread = None
+        self.threads = []
         self.error = None
 
-    def sample(self):
-        rss_kib = int(subprocess.check_output(
-            ["ps", "-o", "rss=", "-p", str(self.pid)], text=True, stderr=subprocess.PIPE
-        ).strip())
-        self.peak = max(self.peak or 0, rss_kib / 1024**2)
+    def record(self, key, value):
+        if value is not None:
+            self.peaks[key] = max(self.peaks[key] or 0, value)
 
-    def poll(self):
-        while not self.stop.wait(0.1):
+    def poll(self, key, interval, read, args):
+        while not self.stop.wait(interval):
             try:
-                self.sample()
+                self.record(key, read(*args))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 self.error = error
                 return
 
     def __enter__(self):
         if self.pid:
-            self.sample()
-            self.thread = threading.Thread(target=self.poll, daemon=True)
-            self.thread.start()
+            self.peaks = sample_server_memory_gib(self.pid, self.base_url)
+            for probe in (("rss_gib", 0.1, _rss_gib, (self.pid,)),
+                          ("phys_footprint_gib", 1, _physical_footprint_gib, (self.pid, self.base_url))):
+                thread = threading.Thread(target=self.poll, args=probe, daemon=True)
+                thread.start()
+                self.threads.append(thread)
         return self
 
     def __exit__(self, exc_type, exc, traceback):
         self.stop.set()
-        if self.thread:
-            self.thread.join()
-            if exc_type is None:
-                if self.error:
-                    raise RuntimeError(f"RSS sampling failed for PID {self.pid}") from self.error
-                self.sample()
+        for thread in self.threads:
+            thread.join()
+        if self.pid and exc_type is None:
+            if self.error:
+                raise RuntimeError(f"Memory sampling failed for PID {self.pid}") from self.error
+            for key, value in sample_server_memory_gib(self.pid, self.base_url).items():
+                self.record(key, value)
 
 
 def events(response):
@@ -134,7 +186,7 @@ def stream(args, name, messages, limit, warm=False):
     req = Request(args.url, data=payload, headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
     first = end = usage = finish_reason = None
     reasoning, content = [], []
-    with RssSampler(args.pid) as rss:
+    with MemorySampler(args.pid, args.url) as memory:
         start = time.perf_counter()
         with urlopen(req, timeout=args.timeout) as response:
             for data in events(response):
@@ -167,7 +219,7 @@ def stream(args, name, messages, limit, warm=False):
     result = dict(scenario=name, max_tokens=limit, prompt_tokens=inputs, completion_tokens=outputs,
                   ttft_s=ttft, elapsed_s=end-start, decode_tok_s=(outputs-1)/(end-first) if end > first else None,
                   cold_prefill_tok_s=None if warm or details.get("cached_tokens") else inputs/ttft,
-                  peak_rss_gib=rss.peak, usage=usage, finish_reason=finish_reason,
+                  peak_rss_gib=memory.peaks["rss_gib"], **memory.peaks, usage=usage, finish_reason=finish_reason,
                   messages_sha256=hashlib.sha256(json.dumps(messages, ensure_ascii=False).encode()).hexdigest())
     return result, "".join(reasoning), "".join(content)
 
@@ -203,7 +255,8 @@ def run(args):
 
 METRICS = (("prompt_tokens", "Prompt tokens"), ("completion_tokens", "Output tokens"),
            ("ttft_s", "TTFT (s)"), ("cold_prefill_tok_s", "Cold prefill (tok/s)"),
-           ("decode_tok_s", "Decode (tok/s)"), ("peak_rss_gib", "Sampled peak RSS (GiB)"))
+           ("decode_tok_s", "Decode (tok/s)"), ("peak_rss_gib", "Sampled peak RSS (GiB)"),
+           ("phys_footprint_gib", "Sampled peak physical footprint (GiB)"))
 
 
 def table(runs):
@@ -224,7 +277,8 @@ def main():
     parser.add_argument("--url", default="http://127.0.0.1:18080", help="base URL, /v1 or full chat endpoint")
     parser.add_argument("--model")
     parser.add_argument("--label", default="oSplashMLX")
-    parser.add_argument("--pid", type=int, help="native inference process to sample every 100 ms")
+    parser.add_argument("--pid", type=int,
+                        help="native inference process serving --url (RSS every 100 ms, footprint every second)")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--timeout", type=float, default=900, help="socket timeout in seconds")
     parser.add_argument("--long-tokens", type=int, default=16384)

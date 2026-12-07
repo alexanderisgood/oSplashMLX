@@ -425,6 +425,11 @@ uint64_t MemoryGovernor::available(const ClaimSpec &spec, const Need &need, cons
 
 bool MemoryGovernor::admits(ClaimClass cls) const noexcept { return hostRule_.admits(cls, 0, false); }
 
+bool MemoryGovernor::admitsReplyCheckpoint(uint64_t residentBytes) const {
+  return systemPressure_ == MemoryPressure::Normal && hostRule_.admits(ClaimClass::Growth, residentBytes, false) &&
+         !claimWaiting() && !ledger_.largestGrowthUnit() && residentBytes <= roomBytes();
+}
+
 bool MemoryGovernor::copyDemand() const noexcept { return ledger_.copyDemand(); }
 
 bool MemoryGovernor::claimWaiting() const noexcept { return ledger_.claimWaiting(); }

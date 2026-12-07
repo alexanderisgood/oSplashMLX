@@ -515,6 +515,14 @@ extension LaunchOption {
                                         parse: { ContextLength.parse($0).flatMap { $0 >= HistorySpacing.floor ? ContextLength.text($0) : nil } })),
             requires: [ssdCache]),
         LaunchOption(
+            flag: "--reply-checkpoint-tokens", title: "Reply checkpoints",
+            help: "When memory allows, keep points within a reply and at the end of thinking so an edited answer can resume nearby.",
+            section: .cache,
+            kind: .choice(standard: "Every 1K tokens",
+                          choices: [("0", "Off"), ("512", "Every 512 tokens"), ("2048", "Every 2K tokens")],
+                          custom: Value(prompt: "1536", message: "A whole number of tokens in multiples of 32, or 0 for Off.",
+                                        parse: { UInt32($0).flatMap { $0.isMultiple(of: 32) ? String($0) : nil } }))),
+        LaunchOption(
             flag: "--persistent-cache", title: "Keep after stopping",
             help: "The next start of the model goes on from the prompts it kept.",
             section: .cache, kind: .toggle(on: true), requires: [ssdCache]),

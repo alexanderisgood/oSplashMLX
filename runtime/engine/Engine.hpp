@@ -25,8 +25,8 @@
 namespace splash::engine {
 
 // Prefill checkpoints sit at multiples of this many tokens
-// (plannedCheckpoints), one draft window by default.
-inline constexpr uint32_t kPrefillCheckpointTokens = model::ExecutionLimits::draftContextTokens;
+// (plannedCheckpoints), two draft windows by default.
+inline constexpr uint32_t kPrefillCheckpointTokens = 2 * model::ExecutionLimits::draftContextTokens;
 inline constexpr uint32_t kReplyCheckpointTokens = 1024;
 static_assert(kReplyCheckpointTokens % KvCache::pageTokens == 0);
 static_assert(kPrefillCheckpointTokens >= model::ExecutionLimits::draftContextTokens &&
@@ -891,7 +891,7 @@ private:
                             bool fromLane, double nowMilliseconds);
   // Promote a periodic or structural reply capture in place. False leaves
   // the page under the rolling checkpoint policy.
-  bool keepReplyCheckpoint(Request &request, uint64_t block, uint32_t tokens, double nowMilliseconds);
+  bool keepReplyCheckpoint(Request &request, uint64_t block, uint32_t tokens, uint64_t residentBytes, double nowMilliseconds);
   // Takes what the plan's lanes need to run it as planned, and returns
   // Runnable with its items and captures; or, when that changed what the
   // plan was made from, Replan, the lanes refused added to `excluded`, a
