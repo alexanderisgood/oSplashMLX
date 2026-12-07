@@ -109,30 +109,32 @@ kernel void hyper_up_mix_af8g64(device const bfloat *low [[buffer(0)]], device u
     constant HyperConnectionParams &p [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint K = 256, N = GGUF_COLUMN_COLUMNS, M = kMatrixFragmentRows;
-  threadgroup bfloat input[M * K];
-  threadgroup float parts[GGUF_COLUMN_SPLITS][M][N];
-  for (uint i = tid; i < M * K; i += GGUF_COLUMN_THREADS) input[i] = low[i];
-  float sums[gguf_matrix::kOutputs] = {};
-  for (uint stream = 0; stream < p.streams; ++stream) {
-    const uint col = tile * N + stream * p.hidden;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    matrix_sums<FmtAF8G64, 1>(input, K, w0, meta, meta, col, sg, K / 32, GGUF_COLUMN_SPLITS, nullptr, lane,
+  constexpr uint streams = 4;
+  threadgroup bfloat gates[streams][M][N];
+  const uint col = tile * N + sg * p.hidden;
+  // The unfused projection starts one accumulator per group of 32 inputs,
+  // then adds the eight partials in order. Keep that rounding in registers.
+  float totals[16] = {};
+  for (uint g = 0; g < K / 32; ++g) {
+    matrix_sums<FmtAF8G64, 1>(const_cast<device bfloat *>(low), K, w0, meta, meta, col, g, g + 1, 1, nullptr, lane,
       [&](ushort, auto elements) {
-        elements([&](uint r, uint c, float v) { parts[sg][r][c] = v; });
+        uint e = 0;
+        elements([&](uint r, uint c, float v) {
+          totals[e] += v;
+          if (g + 1 == K / 32) gates[sg][r][c] = bfloat(totals[e]);
+          ++e;
+        });
       });
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint o = 0; o < gguf_matrix::kOutputs; ++o) {
-      const uint i = tid + o * GGUF_COLUMN_THREADS, r = i / N, c = i % N;
-      if (r >= p.rows) continue;
-      float total = 0.0f;
-      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += parts[s][r][c];
-      const ulong at = ulong(r) * p.streams * p.hidden + col + c;
-      sums[o] += float(normalized[at]) * splash_sigmoid(float(bfloat(total)));
-    }
   }
-  for (uint o = 0; o < gguf_matrix::kOutputs; ++o) {
-    const uint i = tid + o * GGUF_COLUMN_THREADS, r = i / N;
-    if (r < p.rows) mixed[ulong(r) * p.hidden + tile * N + i % N] = bfloat(sums[o] / p.streams);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = tid; i < p.rows * N; i += streams * 32) {
+    const uint r = i / N, c = i % N;
+    float sum = 0;
+    for (uint s = 0; s < streams; ++s) {
+      const ulong at = (ulong(r) * streams + s) * p.hidden + tile * N + c;
+      sum += float(normalized[at]) * splash_sigmoid(float(gates[s][r][c]));
+    }
+    mixed[ulong(r) * p.hidden + tile * N + c] = bfloat(sum / streams);
   }
 }
 

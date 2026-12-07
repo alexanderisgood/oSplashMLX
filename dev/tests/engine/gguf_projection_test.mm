@@ -393,6 +393,22 @@ struct Outcome {
   std::vector<std::string> pipelines;
 };
 
+// Remap just the 8-bit GEMM dispatches. Quantization and the two
+// candidates' buffers, epilogues, and live rows are identical.
+bool wideInt8Dispatches(std::vector<ComputeDispatch> &dispatches) {
+  bool changed = false;
+  for (auto &d : dispatches) {
+    if (!d.pipelineName.starts_with("gguf_prefill_int8_af8g")) continue;
+    const auto &p = *static_cast<const GgufPrefillInt8Params *>(d.bytes.front().data);
+    const uint32_t tiles = p.column_tiles * ((p.rows + 63) / 64);
+    d.pipelineName += "_m64";
+    d.threadgroups.y = (tiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK;
+    d.threadsPerThreadgroup.x = 2 * GGUF_PREFILL_INT8_THREADS;
+    changed = true;
+  }
+  return changed;
+}
+
 // Runs one projection with `plan` over `x` (and `aux`), its split partials first set to `poison`; checks that a spread
 // plan's tiles bind the spread walk, and what every run must leave as it was: guards, counters and the padding columns
 // past `covered`.
@@ -422,6 +438,18 @@ Outcome run(MetalBackend &backend, const Linear &linear, const LinearPlan &plan,
     fail(label + ": a counter is not reset or a write past a buffer");
   Outcome out{o.output.halves(),
               plan.workload().epilogue == LinearEpilogue::GateUp ? o.gate.halves() : std::vector<uint16_t>{}, {}};
+  // Replay large affine 8-bit chunks with four SIMD groups per tile. The
+  // second pair uses the same weights on the next 32 rows. Compare every
+  // byte including the partial last tile and the destination's padding.
+  if (plan.configuration().tile == LinearTile::GgufPrefillInt8 && plan.workload().rows >= 256) {
+    const auto &dispatches = graph.dispatches();
+    std::vector<ComputeDispatch> wide(dispatches.begin(), dispatches.end());
+    if (wideInt8Dispatches(wide)) {
+      std::fill_n(static_cast<uint16_t *>(o.output.view.contents()), o.output.bytes / 2, kUnwritten);
+      static_cast<void>(backend.submitCommandAsync(wide).wait());
+      if (o.output.halves() != out.output || !o.output.intact()) fail(label + ": 64-row INT8 tile differs");
+    }
+  }
   for (const ComputeDispatch &dispatch : graph.dispatches()) out.pipelines.push_back(dispatch.pipelineName);
   const uint32_t columns = plan.workload().matrix.outputSize;
   for (const std::vector<uint16_t> *rows : {&out.output, &out.gate})
@@ -2251,6 +2279,34 @@ void gatherExtents(MetalBackend &backend) {
           "extent and refused one element short");
 }
 
+void timeInt8Tiles(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t n = 12544, k = 2048, rows = 2048;
+  const Tensor weights = tensor(backend, fmtNamed("af8g64"), n, k);
+  const Projection p = projection({&weights}, n);
+  const auto plan = Linear::plan({{n, k}, rows}, {.tile = LinearTile::GgufPrefillInt8}, FloatOutput::BFloat16);
+  const auto x = activations(Inputs::Dense, rows, k);
+  const Operands o(backend, plan, storageRows(x, k, rows, rows), {});
+  const Scratch scratch(backend, plan.scratchSize());
+  CommandGraph graph;
+  static_cast<void>(linear.add(graph, o.bindings(plan, scratch), p, plan));
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto reference = o.output.halves();
+  const auto &gemm = graph.dispatches().back();
+  std::vector<ComputeDispatch> wide{gemm};
+  if (!wideInt8Dispatches(wide)) throw std::logic_error("expected an af8g64 INT8 tile");
+  std::fill_n(static_cast<uint16_t *>(o.output.view.contents()), o.output.bytes / 2, kUnwritten);
+  static_cast<void>(backend.submitCommandAsync(wide).wait());
+  if (o.output.halves() != reference || !o.output.intact()) throw std::runtime_error("64-row tile differs at 2048 rows");
+  std::array<double, 7> smallMs, wideMs;
+  for (size_t i = 0; i < smallMs.size(); ++i) {
+    smallMs[i] = 1000 * backend.submitCommandAsync(std::span(&gemm, 1)).wait().gpuSeconds;
+    wideMs[i] = 1000 * backend.submitCommandAsync(wide).wait().gpuSeconds;
+  }
+  std::ranges::sort(smallMs);
+  std::ranges::sort(wideMs);
+  std::cout << "af8g64 12544x2048 R2048 median GPU ms, M32 " << smallMs[3] << ", M64 " << wideMs[3] << '\n';
+}
+
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
 // column, side-by-side, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
 // gather): a long suite in calls of its own.
@@ -2265,13 +2321,18 @@ bool wants(const char *name) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: gguf-projection <production-and-test.metallib>\n";
+    const bool timing = argc == 3 && std::string(argv[2]) == "int8-timing";
+    if (argc != 2 && !timing) {
+      std::cerr << "usage: gguf-projection <production-and-test.metallib> [int8-timing]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+      if (timing) {
+        timeInt8Tiles(backend, linear);
+        return 0;
+      }
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;
         decodeTile(backend, linear, tile, false, decodeInputs(false), tileFormats(tile));

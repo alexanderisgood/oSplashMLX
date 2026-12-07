@@ -130,6 +130,16 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
                 .residual = step.scratch.zeros,
                 .output = step.decode ? step.scratch.branch : step.buffers.hidden[0],
                 .scratch = step.buffers.moe};
+    // All chunks route before any chunk runs its experts. In a group their
+    // MoE scratch aliases, while hidden[1] belongs to this chunk and is
+    // unused until its final mix. The compact codes and scales fit in it.
+    if (steps.size() > 1 && step.moe->configuration().int8Passes) {
+      const auto hidden = step.buffers.hidden[1];
+      const auto codes = gguf_prefill_int8_table_bytes(geometry_.hiddenSize, step.rows);
+      const auto scales = gguf_prefill_int8_scale_bytes(geometry_.hiddenSize, step.rows);
+      step.ffn.scratch.inputCodes = backend_.view(hidden, 0, codes);
+      step.ffn.scratch.inputScales = backend_.view(hidden, codes, scales);
+    }
     // Hidden0 belongs to the chunk. After addInit it can carry its pending branch
     // through the other chunks' expert passes. Every command starts with materialized streams.
     step.scratch.branch = {};
@@ -148,37 +158,50 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
   return outputs;
 }
 
-ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
-                                          metal::MetalBuffer output, bool combines,
-                                          const ops::Projection *next) const {
+namespace {
+
+ops::PreparedInput addHyperMix(auto &step, const ops::Linear &linear, ops::HyperShape hs,
+                               const Qwen4HyperWeights &hyper, metal::MetalBuffer output, bool combines,
+                               ops::LinearInput outputLayout, const ops::LinearScratch &mixScratch,
+                               uint32_t scaleRows = 0) {
+  auto &graph = step.graph;
   const Qwen4Scratch &h = step.scratch;
-  const ops::LinearScratch scratch = step.buffers.linearScratch;
-  const ops::Linear &linear = this->linear(step);
-  const ops::HyperShape hs = hyperShape(geometry_);
+  const auto &scratch = step.buffers.linearScratch;
+  const uint32_t rows = step.rows;
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
-  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  const ops::LinearPlan downPlan = linear.plan(hyper.down, rows), upPlan = linear.plan(hyper.up, rows);
   const ops::PreparedInput normalized = ops::HyperConnection::addNorm(
-      step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows,
+      graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, rows,
       combines ? h.branch : metal::MetalBuffer{}, scratch, downPlan.preparedLayout());
   const bool lowInDown =
       upPlan.preparedLayout() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-  linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = normalized}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+  linear.add(graph, {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = normalized}, hyper.down,
+             lowInDown ? linear.plan(hyper.down, rows, ops::LinearEpilogue::HyperLow) : downPlan);
   ops::PreparedInput prepared =
       lowInDown ? ops::PreparedInput{}
-                : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.preparedLayout());
-  const auto outputLayout = next ? linear.plan(*next, step.rows).preparedLayout() : ops::LinearInput::Plain;
+                : ops::HyperConnection::addLow(graph, h.low, hs, rows, scratch, upPlan.preparedLayout());
   if (step.decode && outputLayout == ops::LinearInput::Plain &&
-      ops::HyperConnection::addUpMix(step.graph, h.low, hyper.up, upPlan, h.normalized, output, hs))
+      ops::HyperConnection::addUpMix(graph, h.low, hyper.up, upPlan, h.normalized, output, hs))
     return {};
-  linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
+  linear.add(graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
-  return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
-                                      outputLayout);
+  return ops::HyperConnection::addMix(graph, h.normalized, h.gate, std::move(output), hs, rows, mixScratch,
+                                      outputLayout, scaleRows);
+}
+
+} // namespace
+
+ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
+                                          metal::MetalBuffer output, bool combines,
+                                          const ops::Projection *next) const {
+  const auto &linear = this->linear(step);
+  const auto layout = next ? linear.plan(*next, step.rows).preparedLayout() : ops::LinearInput::Plain;
+  return addHyperMix(step, linear, hyperShape(geometry_), hyper, std::move(output), combines, layout,
+                     step.buffers.linearScratch);
 }
 
 void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
@@ -258,7 +281,14 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
-  addMix(step, layer.ffnHyper, b.normalized, true);
+  step.ffn.inputQuantized = step.moe->configuration().int8Passes && !layer.ffn.stream;
+  if (step.ffn.inputQuantized) {
+    const ops::LinearScratch table{step.ffn.scratch.inputCodes, step.ffn.scratch.inputScales, {}, {}};
+    addHyperMix(step, linear(step), hyperShape(geometry_), layer.ffnHyper, b.normalized, true,
+                ops::LinearInput::PrefillInt8, table, step.rows);
+  } else {
+    addMix(step, layer.ffnHyper, b.normalized, true);
+  }
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 

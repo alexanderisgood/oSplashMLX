@@ -133,6 +133,13 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
                      GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                      GdnStateFormat state, GdnHeadOrder order,
                      std::span<const GdnPrefillCapture> captures, bool codes) {
+  addPrefill(graph, backend, std::move(buffers), shape, tokens, state, order, captures, codes, GdnScan::Sequential);
+}
+
+void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+                     GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
+                     GdnStateFormat state, GdnHeadOrder order,
+                     std::span<const GdnPrefillCapture> captures, bool codes, GdnScan method) {
   if (!tokens || !validFormat(state))
     throw std::invalid_argument("invalid GDN prefill geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
@@ -174,8 +181,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   const bool endCapture = !captures.empty() && captures.back().tokens == tokens;
   const size_t runs = captures.size() - (endCapture ? 1 : 0) + 1;
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
-  const std::string scan =
-      stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
+  const bool chunked = method == GdnScan::ChunkedWY && backend.capabilities().gpuClass() != GpuClass::Apple9;
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
@@ -202,7 +208,8 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
               params, {uint64_t{end - begin} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
     // A threadgroup loads the rows it carries before it stores them, and no
     // other one reads or writes those rows, so a run continues in place.
-    graph.add(scan,
+    const auto scan = chunked && params.tokens >= 64 ? "prefill_gdn_wy" : "prefill_gdn_scan";
+    graph.add(stateKernel(scan + std::string(kernel.scanSuffix), state),
               {queries, keys, values, decay, beta, recurrent, recurrentOut,
                rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2)},
               params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},

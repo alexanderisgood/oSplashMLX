@@ -106,6 +106,8 @@ struct MatrixLaw final {
   uint32_t latencyNanoseconds;
   uint32_t partitionInputs;
   uint32_t maximumSplits;
+  // Measured in-flight window for 8-bit projections on the 20-core M5 Pro.
+  uint32_t eightBitWindowNanoseconds = 0;
 };
 
 struct ProjectionCalibration final {
@@ -729,12 +731,13 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
-  if (gpu != GpuClass::Apple9)
-    return {cores,
-            gpu == GpuClass::Apple11            ? kApple11Projection
-            : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
-                                              : kApple10Projection,
-            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
+  if (gpu != GpuClass::Apple9) {
+    auto projection = gpu == GpuClass::Apple11 ? kApple11Projection
+                      : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
+                                                       : kApple10Projection;
+    if (gpu == GpuClass::Apple10 && cores == 20) projection.matrixSplits->eightBitWindowNanoseconds = 16'000;
+    return {cores, projection, kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
+  }
   return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
           device.memoryBytesPerSecond};
 }

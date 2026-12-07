@@ -420,6 +420,8 @@ struct MoeConfig final {
   // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // Four K partitions per 16 x 32 register-decoded matrix fragment.
+  bool matrixPasses = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -433,20 +435,15 @@ public:
     return static_cast<uint32_t>(config_.expertTile);
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
-  // Whether the step is narrow, of at most MoeConfig::narrowRows rows (a
-  // verify block on Apple10 and Apple11): its gate/up pass reads its input
-  // rows in place, a column tile each route's row through the grouped routes,
-  // a staged tile all of the step's rows in one 8- or 16-row matmul
-  // (inputRows) whose routes' rows it stores, the bits of the gathered rows'
-  // (a row's sums are the same bits on every tile's matmul), so the step runs
-  // no gather: one dependent dispatch and the copy of its routed rows fewer
-  // (MoE::addRouted).
+  // Narrow is a row class. Its staged gate/up reads the step's rows in
+  // place. The matrix pass gathers them into padded, contiguous fragments.
   [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
+  [[nodiscard]] bool inPlaceInput() const noexcept { return narrow() && !config_.matrixPasses; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.
   [[nodiscard]] uint32_t inputRows() const noexcept {
-    return narrow() ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
+    return inPlaceInput() ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
   }
   [[nodiscard]] const MoeWorkspace &workspace() const noexcept {
     return workspace_;
@@ -476,6 +473,8 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // inputCodes and inputScales already describe input, with scale stride rows.
+  bool inputQuantized = false;
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):

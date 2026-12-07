@@ -559,6 +559,8 @@ void hyperUpMixTest(MetalBackend &backend, bool exact) {
       linear.add(graph, {.input = low, .output = gate}, up, plan);
       ops::HyperConnection::addMix(graph, normalized, gate, ref, shape, rows);
       check(ops::HyperConnection::addUpMix(graph, low, up, plan, normalized, fused, shape), "af8g64 up/mix selected");
+      check(graph.dispatches().back().threadsPerThreadgroup.x ==
+                (tile == ops::LinearTile::GgufMatrix ? 128 : GGUF_COLUMN_THREADS), "up/mix launch width");
       run(backend, graph);
       check(sameValues(exact, ref, fused, ref.sizeBytes()), std::string(tile == ops::LinearTile::GgufColumn ? "column" : "matrix") +
                 " af8g64 up/mix parity at " + std::to_string(rows) + " rows");
@@ -582,11 +584,12 @@ void hyperInt8Test(MetalBackend &backend) {
   const auto injection = upload(backend, randoms(rng, shape.streams * shape.width(), 0.01F));
   const auto gate = upload(backend, bf16s(randoms(rng, rows * shape.width(), 1.0F)));
   const bool exact = !std::getenv("MTL_SHADER_VALIDATION");
-  for (uint32_t pass = 0; pass < 4; ++pass) {
+  for (uint32_t pass = 0; pass < 5; ++pass) {
+    const uint32_t stride = pass == 4 ? rows : storage; // MoE gathers compact scale rows.
     const bool normalizes = pass == 0 || pass == 3;
     const uint32_t width = normalizes ? shape.width() : pass == 1 ? shape.rank : shape.hidden;
-    const auto table = [&] { return ops::LinearScratch{zero(gguf_prefill_int8_table_bytes(width, storage)),
-                                                       zero(gguf_prefill_int8_scale_bytes(width, storage)), {}, {}}; };
+    const auto table = [&] { return ops::LinearScratch{zero(gguf_prefill_int8_table_bytes(width, stride)),
+                                                       zero(gguf_prefill_int8_scale_bytes(width, stride)), {}, {}}; };
     const auto ref = table(), fused = table();
     const auto input = bf16s(randoms(rng, rows * width, 1.0F));
     const auto a = upload(backend, input), b = upload(backend, input);
@@ -603,13 +606,13 @@ void hyperInt8Test(MetalBackend &backend) {
                                              combines ? branches : MetalBuffer{}, t, layout);
       }
       if (pass == 1) return ops::HyperConnection::addLow(graph, out, shape, rows, t, layout);
-      return ops::HyperConnection::addMix(graph, gate, gate, out, shape, rows, t, layout);
+      return ops::HyperConnection::addMix(graph, gate, gate, out, shape, rows, t, layout, stride);
     };
     produce(stateA, a, wa, {}, ops::LinearInput::Plain);
     const auto prepared = produce(stateB, b, wb, fused, ops::LinearInput::PrefillInt8);
     check(prepared.source.sameView(b) && prepared.layout == ops::LinearInput::PrefillInt8, "hyper INT8 producer view");
     // Quantize the fused BF16 output apart as well: compare codes and scales exactly even under shader instrumentation.
-    ops::addGgufPrefillInt8Quantize(graph, b, ref.input, ref.sums, width, rows, storage);
+    ops::addGgufPrefillInt8Quantize(graph, b, ref.input, ref.sums, width, rows, stride);
     run(backend, graph);
     check(sameValues(exact, stateA, stateB, stateA.sizeBytes(), true) &&
               sameValues(exact, a, b, a.sizeBytes()) && sameValues(exact, wa, wb, wa.sizeBytes(), true) &&
