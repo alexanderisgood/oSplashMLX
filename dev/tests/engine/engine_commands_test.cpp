@@ -1101,20 +1101,21 @@ void testACaptureCutReplansWithARowCap() {
   test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 1, true)(model);
   RanRows commands;
   recordPrefills(model, commands);
-  model.denyReservationAt = engine::kPrefillCheckpointTokens;
+  constexpr uint32_t checkpoint = 4096;
+  model.denyReservationAt = checkpoint;
   Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
+  engine::Engine engine(test::engineConfig({.maxContext = 102400, .prefillCheckpointTokens = checkpoint}), cache, model, events);
   guardReleases(storage, engine);
   model.time(test::passingTarget());
   engine.submit(request(1, std::vector<uint32_t>(7000, 7)));
   runUntilIdle(engine);
   const EngineSnapshot counts = engine.snapshot();
   require(events.completedCount == 1 && !commands.empty() &&
-              commands.front() == std::vector<std::pair<uint64_t, uint32_t>>{{1, engine::kPrefillCheckpointTokens}},
+              commands.front() == std::vector<std::pair<uint64_t, uint32_t>>{{1, checkpoint}},
           "the command did not end at the boundary whose capture was refused");
   require(counts.captureCuts == 1 && counts.replans >= 1,
           "the capture cut was not planned again with the lane's rows capped");
-  require(commands.size() >= 2 && commands[1].front() == std::pair<uint64_t, uint32_t>{1, 7000 - 4096},
+  require(commands.size() >= 2 && commands[1].front() == std::pair<uint64_t, uint32_t>{1, 7000 - checkpoint},
           "the next command did not go on from the boundary");
 }
 
@@ -1129,15 +1130,16 @@ void testARowCapEndsWithItsTick() {
   test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 1, true)(model);
   RanRows commands;
   recordPrefills(model, commands);
-  model.denyReservationAt = engine::kPrefillCheckpointTokens;
+  constexpr uint32_t checkpoint = 4096;
+  model.denyReservationAt = checkpoint;
   Events events;
-  engine::Engine engine(test::engineConfig({.maxContext = 102400}), cache, model, events);
+  engine::Engine engine(test::engineConfig({.maxContext = 102400, .prefillCheckpointTokens = checkpoint}), cache, model, events);
   guardReleases(storage, engine);
   model.time(test::kM6FlashNextQ2);
   engine.submit(request(1, std::vector<uint32_t>(18'096, 7)));
   double now = 1;
   static_cast<void>(engine.tick(now++));
-  require(commands == RanRows{{{1, engine::kPrefillCheckpointTokens}}} && engine.snapshot().captureCuts == 1,
+  require(commands == RanRows{{{1, checkpoint}}} && engine.snapshot().captureCuts == 1,
           "the prompt's first group did not end at the boundary whose capture was refused");
   engine.submit(request(2, std::vector<uint32_t>(24'600, 8)));
   tickUntil(engine, now, [&] { return commands.size() == 2; }, "the prompt's next command did not run");

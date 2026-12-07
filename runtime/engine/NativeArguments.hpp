@@ -48,6 +48,8 @@ struct NativeArguments final {
   // --cache-history-spacing TOKENS: how far apart sparse history writes a
   // conversation's earlier turns, from Cache::kSparseHistoryFloorTokens.
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
+  // Zero disables durable reply checkpoints.
+  uint32_t replyCheckpointTokens = kReplyCheckpointTokens;
   // --persistent-cache on|off: whether the cache tier keeps its files for the
   // next process, instead of temporary ones.
   bool persistentCache = false;

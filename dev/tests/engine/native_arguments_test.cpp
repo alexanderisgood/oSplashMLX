@@ -3,7 +3,6 @@
 
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
-#include "engine/Bootstrap.hpp"
 #include "engine/NativeArguments.hpp"
 
 #include <cstdlib>
@@ -23,7 +22,6 @@ namespace {
 
 using namespace splash;
 using engine::NativeArguments;
-using engine::RuntimeBootstrapConfig;
 using engine::StreamedSetting;
 using splash::test::rejects;
 using splash::test::require;
@@ -217,6 +215,7 @@ void testServerCommandLines(const char *path) {
            read.maxCacheDisk.bytes == meant.maxCacheDisk.bytes &&
            read.maxCacheDiskWritesBytes == meant.maxCacheDiskWritesBytes &&
            read.cacheHistorySpacingTokens == meant.cacheHistorySpacingTokens &&
+           read.replyCheckpointTokens == meant.replyCheckpointTokens &&
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
@@ -245,22 +244,29 @@ void testServerCommandLines(const char *path) {
   }
 }
 
-// The public serve option is carried separately from the native argv.
 void testReplyCheckpointSetting() {
+  const ModelDirectory model;
   constexpr const char *key = "OSPLASHMLX_REPLY_CHECKPOINT_TOKENS";
+  const auto interval = [&] { return parse(model, {"auto", "auto"}).replyCheckpointTokens; };
+  const auto explicitInterval = [&](const char *value) {
+    return parse(model, {"auto", "auto", "--reply-checkpoint-tokens", value}).replyCheckpointTokens;
+  };
   unsetenv(key);
-  require(RuntimeBootstrapConfig{}.nativeLoop.engine.replyCheckpointTokens == 1024, "wrong reply interval default");
-  for (const char *value : {"0", "32", "2048"}) {
+  require(interval() == 1024, "wrong reply interval default");
+  for (const char *value : {"0", "32", "2048", "4294967264"}) {
     setenv(key, value, 1);
-    require(RuntimeBootstrapConfig{}.nativeLoop.engine.replyCheckpointTokens == std::stoul(value),
-            "bootstrap lost the launcher's reply checkpoint interval");
+    require(interval() == std::stoul(value), "lost the launcher's reply checkpoint interval");
+    setenv(key, "invalid", 1);
+    require(explicitInterval(value) == std::stoul(value), "the native flag did not override the launcher setting");
   }
-  for (const char *value : {"", "-32", "33", "32x", "4294967296"}) {
+  for (const char *value : {"", "-32", "33", "32x", "abc", "1.5", "4294967296"}) {
     setenv(key, value, 1);
-    rejects([] { static_cast<void>(RuntimeBootstrapConfig{}); }, "--reply-checkpoint-tokens",
-            "bootstrap accepted an invalid reply interval");
+    rejects(interval, "--reply-checkpoint-tokens requires", "accepted an invalid launcher reply interval");
+    unsetenv(key);
+    rejects([&] { explicitInterval(value); }, "--reply-checkpoint-tokens requires", "accepted an invalid native flag");
   }
-  unsetenv(key);
+  rejects([&] { parse(model, {"auto", "auto", "--reply-checkpoint-tokens"}); },
+          "--reply-checkpoint-tokens requires", "accepted a missing reply interval");
 }
 
 // The Neural Engine split is on unless --ane off turns it off; --ane on, which
@@ -455,8 +461,8 @@ int main(int argc, char **argv) {
   }
   modelConfigs = argv[2];
   try {
-    testServerCommandLines(argv[1]);
     testReplyCheckpointSetting();
+    testServerCommandLines(argv[1]);
     testNeuralEngine();
     testInt8Activations();
     testVerifyRows();

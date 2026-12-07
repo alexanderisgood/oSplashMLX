@@ -14,12 +14,12 @@ from unittest import mock
 import transformers
 from cryptography.fernet import Fernet
 
+from dev.tests.server.main_args import main_args
 from dev.tests.server_fixtures import (
     FakeRuntime,
     Harness,
     Plan,
     console_written,
-    main_args,
 )
 from install import paths
 from server import server as api

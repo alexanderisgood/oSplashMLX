@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -229,6 +230,11 @@ OPTIONS = {
             ["--cache-history-spacing=2M"],
             ["--cache-history-spacing=auto"],
         ],
+    ),
+    "--reply-checkpoint-tokens": values(
+        "--reply-checkpoint-tokens",
+        {"0": 0, "32": 32, "1024": 1024, "4294967264": 4294967264, "2048": 2048},
+        ("", "33", "-32", "abc", "1.5", "4294967296"),
     ),
     "--persistent-cache": (
         [
@@ -580,6 +586,33 @@ class ServeOptionsTests(unittest.TestCase):
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
+
+    def test_serve_native_reads_the_reply_checkpoint_flag(self):
+        # An empty model root stops startup after the native options have been parsed.
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        for value, code, error in (
+            ("0", os.EX_DATAERR, "MODEL_DIRECTORY must hold"),
+            ("2048", os.EX_DATAERR, "MODEL_DIRECTORY must hold"),
+            ("33", os.EX_USAGE, "--reply-checkpoint-tokens requires"),
+        ):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [
+                        ROOT / "build/splash",
+                        "serve-native",
+                        root,
+                        "auto",
+                        "auto",
+                        "--reply-checkpoint-tokens",
+                        value,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                )
+                report = result.stderr.decode()
+                self.assertEqual(result.returncode, code, report)
+                self.assertIn(error, report)
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
         """A relaunch after --max-context asks for the first engine's context

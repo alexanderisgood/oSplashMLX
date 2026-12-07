@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -31,6 +32,16 @@ uint64_t parseMaxMemory(std::string_view value) {
 // holds.
 bool parseContext(std::string_view value, uint32_t most, uint32_t &result) {
   return parsePositive(value, result) && result <= most;
+}
+
+uint32_t parseReplyCheckpointTokens(std::string_view value) {
+  uint32_t tokens = 0;
+  const char *end = value.data() + value.size();
+  const auto parsed = std::from_chars(value.data(), end, tokens);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || tokens % KvCache::pageTokens)
+    throw UsageError("--reply-checkpoint-tokens requires zero or a multiple of " +
+                     std::to_string(KvCache::pageTokens));
+  return tokens;
 }
 
 // MAX_CONTEXT, zero for auto; the model bounds it (model::servedFor).
@@ -122,6 +133,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  // The Python server supplies this fallback on first launch and on relaunch.
+  const char *launcherReplyInterval = std::getenv("OSPLASHMLX_REPLY_CHECKPOINT_TOKENS");
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -162,6 +175,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           result.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
         throw UsageError("--cache-history-spacing requires a token count of at least " +
                          std::to_string(Cache::kSparseHistoryFloorTokens));
+    } else if (option == "--reply-checkpoint-tokens") {
+      result.replyCheckpointTokens = parseReplyCheckpointTokens(value);
+      launcherReplyInterval = nullptr;
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -217,6 +233,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("unexpected argument " + std::string(option));
     }
   }
+  if (launcherReplyInterval)
+    result.replyCheckpointTokens = parseReplyCheckpointTokens(launcherReplyInterval);
   if (result.persistentCache && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
