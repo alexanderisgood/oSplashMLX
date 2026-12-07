@@ -150,8 +150,8 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                      std::span<const GdnPrefillCapture> captures, bool codes) {
   const char *setting = std::getenv("OSPLASH_GDN_WY");
   const std::string_view value(setting ? setting : "");
-  GdnScan scan = GdnScan::Sequential;
-  if (value == "compact") scan = GdnScan::ChunkedWYCompact;
+  GdnScan scan = GdnScan::ChunkedWYCompact;
+  if (value == "0" || value == "serial") scan = GdnScan::Sequential;
   else if (value == "compact64") scan = GdnScan::ChunkedWYCompactR64;
   else if (value == "1" || value == "fp32") scan = GdnScan::ChunkedWY;
   addPrefill(graph, backend, std::move(buffers), shape, tokens, state, order, captures, codes, scan);

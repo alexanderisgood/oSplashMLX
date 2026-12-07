@@ -175,16 +175,17 @@ public:
   // next continues from in place, and the convolution carry of a capture in
   // its buffer; the gate then runs once over every row. A capture's codes
   // follow the run that ends at it, and a capture at the rows' end, after
-  // every capture inside them, follows the last run. OSPLASH_GDN_WY selects
-  // the scan for each run. The default sequential scan with fp32 state gives
-  // the same result across splits. A bf16 state is rounded at each capture.
+  // every capture inside them, follows the last run. Runs of at least 64 tokens
+  // default to compact WY on Apple10+, and other runs default to sequential.
+  // OSPLASH_GDN_WY accepts 0 or serial, compact, compact64, and 1 or fp32.
+  // The sequential scan with fp32 state gives the same result across splits.
+  // A bf16 state is rounded at each capture.
   // Without `codes` a capture holds the state as it is.
   static void addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true);
   // The chunked scan reassociates the FP32 recurrence within each run.
-  // Select it explicitly when comparing its error and throughput.
   static void addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,

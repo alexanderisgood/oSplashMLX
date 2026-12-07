@@ -474,12 +474,9 @@ void requireSameBytes(const MetalBuffer &got, const MetalBuffer &want,
           message);
 }
 
-// The scan is exactly sequential, so a chunk split at any token, with the
-// fp32 state and the convolution carry handed from the first part to the
-// second, reproduces the single-pass outputs byte for byte. Decode continues
-// a prefill state on that basis; a reassociated or deferred-decay scan would
-// break it, so the invariant is checked rather than assumed. The split points
-// are not multiples of the sixteen-token scan block.
+// The sequential scan carries fp32 state and convolution rows across a split
+// at any token and reproduces the single-pass outputs byte for byte. These
+// split points fall inside a sixteen-token scan block.
 void runSplitCase(MetalBackend &backend, const GdnShape &shape,
                   uint32_t tokens, uint32_t split) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) +
@@ -491,18 +488,21 @@ void runSplitCase(MetalBackend &backend, const GdnShape &shape,
   const uint32_t rest = tokens - split;
 
   GdnPrefillBuffers whole = randomPrefill(backend, shape, tokens);
-  submitPrefill(backend, whole, shape, tokens, label);
+  submitPrefill(backend, whole, shape, tokens, label, GdnHeadOrder::Grouped,
+                GdnStateFormat::Float32, GdnScan::Sequential);
   GdnPrefillBuffers first = prefillBuffers(
       backend, shape, split, backend.view(whole.packed, 0, split * rowBytes),
       whole.convolutionIn, whole.recurrentIn, whole.convolutionWeights,
       whole.decayWeights, whole.timeBias, whole.mixerNorm);
-  submitPrefill(backend, first, shape, split, label);
+  submitPrefill(backend, first, shape, split, label, GdnHeadOrder::Grouped,
+                GdnStateFormat::Float32, GdnScan::Sequential);
   GdnPrefillBuffers second = prefillBuffers(
       backend, shape, rest,
       backend.view(whole.packed, split * rowBytes, rest * rowBytes),
       first.convolutionOut, first.recurrentOut, whole.convolutionWeights,
       whole.decayWeights, whole.timeBias, whole.mixerNorm);
-  submitPrefill(backend, second, shape, rest, label);
+  submitPrefill(backend, second, shape, rest, label, GdnHeadOrder::Grouped,
+                GdnStateFormat::Float32, GdnScan::Sequential);
 
   requireSameBytes(second.queries, whole.queries, split * keyBytes,
                    rest * keyBytes, label + "queries differ after the carry");
@@ -590,10 +590,10 @@ struct RaggedRun final {
 // scan block, with segments of one and two rows, one also at its rows' end.
 // Each cached state is the state a prefill split there stores, convolution
 // carry byte for byte and its recurrent state's codes as the CPU makes them
-// of the split's state, and the whole command equals the split; with an fp32
-// state, whose segments are invisible, it also equals the single pass.
+// of the split's state. The whole command equals the split. The sequential
+// scan with fp32 state also equals the single pass.
 void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format,
-                           splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
+                           GdnScan scan) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) + " " +
                             std::string(splash::ops::formatName(format)) + " captured states: ";
   const std::vector<RaggedLane> lanes{
@@ -866,6 +866,37 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                                 });
 }
 
+void checkDefaultScan(MetalBackend &backend) {
+  constexpr GdnShape shape{16, 32, 128, 8192, 12544};
+  const auto buffers = randomPrefill(backend, shape, 64);
+  constexpr const char *key = "OSPLASH_GDN_WY";
+  const char *initial = std::getenv(key);
+  const bool wasSet = initial != nullptr;
+  const std::string saved = initial ? initial : "";
+  constexpr const char *serial = "prefill_gdn_scan_vh32";
+  constexpr const char *compact = "prefill_gdn_wy_scan_vh32_compact";
+  const auto check = [&](const char *setting, uint32_t tokens, const char *apple10Scan) {
+    require((setting ? setenv(key, setting, 1) : unsetenv(key)) == 0, "could not set GDN scan environment");
+    CommandGraph graph;
+    GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32, GdnHeadOrder::Grouped, {}, true);
+    const std::string expected = backend.capabilities().appleGpuFamily >= 10 ? apple10Scan : serial;
+    const auto passes = graph.dispatches();
+    const size_t scanIndex = expected == serial ? 1 : 2;
+    require(passes.size() == scanIndex + 2 && passes[scanIndex].pipelineName == expected,
+            std::string(key) + "=" + (setting ? setting : "<unset>") + " at " + std::to_string(tokens) +
+                " tokens expected " + expected);
+  };
+  check(nullptr, 63, serial);
+  check(nullptr, 64, compact);
+  check("0", 64, serial);
+  check("serial", 64, serial);
+  check("compact", 64, compact);
+  check("compact64", 64, "prefill_gdn_wy_scan_vh32_compact_r64");
+  check("1", 64, "prefill_gdn_wy_scan_vh32");
+  check("fp32", 64, "prefill_gdn_wy_scan_vh32");
+  require((wasSet ? setenv(key, saved.c_str(), 1) : unsetenv(key)) == 0, "could not restore GDN scan environment");
+}
+
 void timeScan(MetalBackend &backend) {
   require(backend.capabilities().appleGpuFamily >= 10, "WY timing requires Apple10 or later");
   constexpr uint32_t tokens = 2048;
@@ -903,6 +934,7 @@ void timeScan(MetalBackend &backend) {
 
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
+  checkDefaultScan(backend);
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
     // The reference cases and the fp32 state's extents run norms of each
     // type the shape's families store; the other cases draw F32 ones.
@@ -926,7 +958,7 @@ void run(const std::string &metallib) {
     for (uint32_t tokens : {1u, 37u, 1000u})
       runBfloatStateCase(backend, shape, tokens);
     for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16}) {
-      runCapturedStatesCase(backend, shape, format);
+      runCapturedStatesCase(backend, shape, format, GdnScan::Sequential);
       if (backend.capabilities().appleGpuFamily >= 10)
         runCapturedStatesCase(backend, shape, format, splash::ops::GdnScan::ChunkedWY);
       if (backend.capabilities().appleGpuFamily >= 10 && shape.valueHeads == 32) {
