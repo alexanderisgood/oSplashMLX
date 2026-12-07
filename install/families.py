@@ -173,6 +173,8 @@ def option_report(engine_facts):
                 "top_k": family.sampling.top_k,
             },
         }
+        if family.name == "Qwen4-35B-A3B":
+            report[family.name]["mlx_affine_activations"] = "auto"
     return report
 
 

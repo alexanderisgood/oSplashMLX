@@ -116,6 +116,14 @@ def parse_max_context(value):
     return tokens
 
 
+def parse_reply_checkpoint_tokens(value):
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        tokens = int(value)
+        if tokens <= 0xFFFFFFFF and tokens % 32 == 0:
+            return tokens
+    raise argparse.ArgumentTypeError("must be zero or a multiple of 32 within uint32 range")
+
+
 def parse_cache_history_spacing(value):
     """A token count with an optional _CONTEXT_UNITS suffix, from
     MIN_CACHE_HISTORY_SPACING up to MAX_CONTEXT_TOKENS."""
@@ -757,6 +765,17 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--max-cache-disk-writes"),
     ),
     ServeOption(
+        "--reply-checkpoint-tokens",
+        "cache",
+        dict(
+            type=parse_reply_checkpoint_tokens,
+            default=1024,
+            metavar="TOKENS",
+            help="retain an evictable reply state at this interval and after thinking closes "
+            "(multiple of 32, default: 1024; 0 disables both)",
+        ),
+    ),
+    ServeOption(
         "--cache-history-spacing",
         "cache",
         dict(
@@ -1029,8 +1048,7 @@ SERVE_OPTIONS = (
             "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
             "and attention over the INT8 KV cache; bf16 keeps every activation "
             "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2, whose prompts gain little from auto, and auto for "
-            "every other model)",
+            "for Inkling-2 and non-affine Qwen4-35B-A3B checkpoints, auto otherwise)",
         ),
         engine=EngineArgument("--activations"),
     ),

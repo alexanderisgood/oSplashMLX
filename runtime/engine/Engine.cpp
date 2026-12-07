@@ -73,6 +73,8 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
   if (!config_.maxContext || !config_.vocabularySize) {
     throw std::invalid_argument("context and vocabulary sizes must be positive");
   }
+  if (config_.replyCheckpointTokens % KvCache::pageTokens)
+    throw std::invalid_argument("reply checkpoint interval must be a multiple of the KV page size");
   if (!config_.governor)
     throw std::invalid_argument("the engine needs its memory governor");
   if (!std::isfinite(config_.decodeShare) || config_.decodeShare < 0.0)
@@ -147,6 +149,8 @@ void Engine::submit(EngineRequest value) {
   Request requestState;
   requestState.exactTokens = std::move(value.prompt);
   requestState.promptTokens = static_cast<uint32_t>(requestState.exactTokens.size());
+  requestState.lastDurableReplyCheckpointTokens = requestState.promptTokens;
+  requestState.checkedReplyTokens = requestState.promptTokens;
   requestState.replayTokens = requestState.promptTokens;
   requestState.outputLimit = value.maxNewTokens;
   requestState.request = std::move(value);
@@ -1592,6 +1596,32 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   return true;
 }
 
+bool Engine::keepReplyCheckpoint(Request &active, uint64_t block, uint32_t tokens, double now) {
+  if (!config_.replyCheckpointTokens || tokens - active.promptTokens < KvCache::pageTokens)
+    return false;
+
+  // Inspect only text through this capture, including pages refused since
+  // the last one. A close later in the same verify cycle belongs to the next
+  // page. Qwen's </think> is outside Flint's and Inkling's vocabularies.
+  const uint32_t close = active.request.thinkingBudget ? active.request.thinkingBudget->end.back() : 248069;
+  const auto begin = active.exactTokens.begin() + active.checkedReplyTokens;
+  const auto end = active.exactTokens.begin() + tokens;
+  if (tokens - active.lastDurableReplyCheckpointTokens < config_.replyCheckpointTokens &&
+      std::find(begin, end, close) == end) {
+    active.checkedReplyTokens = tokens;
+    return false;
+  }
+  // The rolling capture already owns its buffers. Promotion clears its
+  // disposable handle and puts the same state on the ordinary eviction list.
+  if (!cache_.reuseStoredState(block))
+    return false;
+  active.latestCheckpoint = {};
+  active.checkedReplyTokens = tokens;
+  active.lastDurableReplyCheckpointTokens = tokens;
+  writeBehind_.published(block, tokens, now);
+  return true;
+}
+
 Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchItem> &items,
                                  std::vector<std::vector<LaneCapture>> &captures, std::vector<uint64_t> &excluded,
                                  bool supersedes, double now) {
@@ -2000,24 +2030,17 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
           static_cast<uint32_t>(active.exactTokens.size()) -
           result.outputTokensWithoutKv;
       publishCommittedBlocks(active, storedTokens);
-      // The state of the page the cycle's retained rows reached, if it
-      // captured one: a rolling checkpoint of the reply, which retires the
-      // one before it, and an opportunistic one (Cache::markReply), which
-      // frees first and is never written. The lane's next one replaces it a
-      // page on, and the last one serves only a next prompt that renders the
-      // reply back token for token (Engine::finish).
       const std::vector<LaneCapture> &reached = captures[index];
       if (result.capturedStates.size() > reached.size())
         throw std::logic_error("model returned mismatched captured states");
       if (!result.capturedStates.empty()) {
-        // A capture at a page that holds a checkpoint already, a peer's or
-        // one an identical earlier turn kept, reuses it as it is: only a
-        // fresh publication is the reply's.
-        const bool fresh =
-            !cache_.checkpointState(cache_.blockAt(active.request.id, reached.front().tokens));
-        if (publishStateBoundary(active, {.tokens = reached.front().tokens, .disposable = true},
+        const uint32_t tokens = reached.front().tokens;
+        const uint64_t block = cache_.blockAt(active.request.id, tokens);
+        const bool fresh = !cache_.checkpointState(block);
+        // Only mark a fresh disposable publication as an opportunistic reply.
+        if (publishStateBoundary(active, {.tokens = tokens, .disposable = true},
                                  result.capturedStates.front(), false, false, now) &&
-            fresh)
+            !keepReplyCheckpoint(active, block, tokens, now) && fresh)
           cache_.markReply(active.latestCheckpoint);
       }
     }

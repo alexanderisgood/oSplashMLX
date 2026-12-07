@@ -606,7 +606,7 @@ uint32_t ggufRoutedExperts(NSDictionary *text, const QwenHybridLayout &target) {
 // unquantized, names nothing to check: the images load such a projection as
 // Q8_0 (as stored under --weights original, gguf::float16Planes) and any
 // other module as they read it unquantized.
-void requireMlxQuantization(NSDictionary *quantization) {
+bool requireMlxQuantization(NSDictionary *quantization) {
   const auto require = [](NSDictionary *entry, const std::string &label, bool module) {
     NSString *mode = entry[@"mode"] ?: @"affine";
     if (![mode isKindOfClass:[NSString class]]) throw std::invalid_argument(label + " mode must be a string");
@@ -621,12 +621,14 @@ void requireMlxQuantization(NSDictionary *quantization) {
                                   "-bit in groups of " + std::to_string(group) + "; MLX weights load as " +
                                   std::string(safetensors::kMlxAffineFormats) + ", or as " +
                                   std::string(safetensors::kMlxFloatFormats));
+    return affine;
   };
-  require(quantization, "quantization", false);
+  bool affine = require(quantization, "quantization", false);
   // A module's entry is an object; the object's other values are its own.
   for (NSString *module in quantization)
     if ([quantization[module] isKindOfClass:[NSDictionary class]])
-      require(quantization[module], "quantization " + std::string(module.UTF8String ?: ""), true);
+      affine |= require(quantization[module], "quantization " + std::string(module.UTF8String ?: ""), true);
+  return affine;
 }
 
 // A Model Optimizer target's quantization, its config.json's
@@ -706,14 +708,19 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
 // quantization_config of Model Optimizer or compressed-tensors. A checkpoint
 // with none of them holds BF16 weights, or another method's that a
 // transformers quantization_config states (GPTQ, AWQ, ...).
-void requireQuantization(NSDictionary *config) {
+bool requireQuantization(NSDictionary *config) {
   NSDictionary *mlxQuantization = config[@"quantization"];
   if ([mlxQuantization isKindOfClass:[NSDictionary class]]) return requireMlxQuantization(mlxQuantization);
   NSDictionary *quantization = config[@"quantization_config"];
   if ([quantization isKindOfClass:[NSDictionary class]]) {
-    if ([quantization[@"quant_method"] isEqual:@"modelopt"]) return requireModelOptimizerQuantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
-      return requireCompressedTensorsQuantization(quantization);
+    if ([quantization[@"quant_method"] isEqual:@"modelopt"]) {
+      requireModelOptimizerQuantization(quantization);
+      return false;
+    }
+    if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"]) {
+      requireCompressedTensorsQuantization(quantization);
+      return false;
+    }
   }
   throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
                               ", " + std::string(safetensors::kMlxFloatFormats) +
@@ -734,7 +741,7 @@ void requireQuantization(NSDictionary *config) {
 // as Inkling-2-Mini-DFlash2's release leaves three of them to its serving
 // adapter: a config without one takes its target's, and one that states
 // another is refused.
-DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
+DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenHybridLayout &target) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
   if (architectures.count != 1 ||
@@ -754,6 +761,14 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
       .kv = requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
       .causal = requireBoolean(draft, @"is_causal", "draft config is_causal")};
+  const bool causal = target.draftReadsNextMix;
+  if (heads.causal != causal || heads.query != (causal ? 16u : 32u) || heads.kv != (causal ? 2u : 8u)) {
+    const std::string expected = causal ? "a causal DFlash2 draft with 16Q/2KV (RadixArk/Qwen4-35B-A3B-Dflash2)"
+                                        : "a non-causal DFlash2 draft with 32Q/8KV trained for this family";
+    throw std::invalid_argument(std::string(target.family) + " requires " + expected + ", got " +
+                                (heads.causal ? "causal " : "non-causal ") + std::to_string(heads.query) +
+                                "Q/" + std::to_string(heads.kv) + "KV");
+  }
   requireBooleans(draft, "draft config",
                   {{"attention_bias", false},
                    {"tie_word_embeddings", false}});
@@ -1016,9 +1031,10 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // (inspectSourceConfiguration), and is not valid; a model root always
   // holds its draft's.
   DFlashDraftLayout dflashLayout;
+  bool mlxAffine = false;
   std::visit([&](auto &layout) {
     validateTextConfig(text, layout, targetSource);
-    if (targetSource == TargetSource::Safetensors) requireQuantization(config);
+    if (targetSource == TargetSource::Safetensors) mlxAffine = requireQuantization(config);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
@@ -1029,6 +1045,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
   ModelDescriptor result =
       makeModelDescriptor(std::move(name), *target, dflashLayout, vision, targetSource, visionSource);
+  result.mlxAffine = mlxAffine;
   if (result.hasVision())
     validateVisionConfig(requireObject(config, @"vision_config", "vision config"), result.vision,
                          result.targetSource);

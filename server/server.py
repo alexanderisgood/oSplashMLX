@@ -1502,6 +1502,7 @@ def main():
             relaunch_command=lambda first: _native_command(
                 args, model_root, first.max_context_tokens
             ),
+            engine_environment={"OSPLASHMLX_REPLY_CHECKPOINT_TOKENS": str(args.reply_checkpoint_tokens)},
             pending_limit=args.queue_size,
         )
         runtime.on_warming = warming

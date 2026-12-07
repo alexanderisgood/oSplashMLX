@@ -183,6 +183,8 @@ void testFamilies(const std::filesystem::path &fixtures) {
     const model::ModelDescriptor descriptor = inspect(qwen4);
     const auto *layout = std::get_if<model::Qwen4ExpLayout>(&descriptor.target);
     require(layout && *layout == model::kQwen4_35BLayout && descriptor.targetSource == source &&
+                descriptor.activations() == (std::string_view(file) == "mlx-config.json" ? ops::Int8Activations::On
+                                                                                        : ops::Int8Activations::Off) &&
                 descriptor.draft == test::qwen4_35bDraft() && layout->hyperConnected() &&
                 descriptor.targetKvLayout.reads == kv::Reads::SelectedBlocks &&
                 descriptor.targetKvLayout.indexDimension == layout->indexerHeadDimension &&
@@ -309,8 +311,7 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
            {&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": -1)",
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
-            "a DFlash2 draft's attention has 16 query heads over 8 KV heads; the draft kernels are built for 32 "
-            "over 8 and 16 over 2"},
+            "Qwen3.8-27B requires a non-causal DFlash2 draft with 32Q/8KV"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",
@@ -1215,11 +1216,18 @@ void testInkling2(const std::filesystem::path &fixtures) {
 // Qwen3.6-35B-A3B's width, vocabulary and mask token, which Qwen4-35B-A3B
 // shares. The incoai drafts keep 32 over 8, the whole block seen.
 void testDraftHeads(const std::filesystem::path &fixtures) {
-  SourceModel source = mlxModel(fixtures, "qwen3.6-35b-a3b");
-  const model::ModelDescriptor incoai = inspect(source);
+  const SourceModel qwen3 = mlxModel(fixtures, "qwen3.6-35b-a3b");
+  const model::ModelDescriptor incoai = inspect(qwen3);
   require(incoai.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, false},
           "the incoai Qwen3.6-35B-A3B draft changed its attention");
-  source.draft = text(fixtures / "qwen4-35b-a3b" / "draft" / "config.json");
+  SourceModel source = mlxModel(fixtures, "qwen4-35b-a3b");
+  source.config = text(fixtures / "qwen4-35b-a3b" / "mlx-config.json");
+  refuses({qwen3.record, qwen3.config, source.draft},
+          "Qwen3.6-35B-A3B requires a non-causal DFlash2 draft with 32Q/8KV",
+          "Qwen3.6 accepted RadixArk's Qwen4 draft");
+  refuses({source.record, source.config, qwen3.draft},
+          "Qwen4-35B-A3B requires a causal DFlash2 draft with 16Q/2KV (RadixArk/Qwen4-35B-A3B-Dflash2)",
+          "Qwen4 accepted the non-causal Qwen3.6 draft");
   const model::ModelDescriptor radix = inspect(source);
   require(radix.draft == test::qwen4_35bDraft() &&
               radix.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true} &&
@@ -1230,7 +1238,8 @@ void testDraftHeads(const std::filesystem::path &fixtures) {
   };
   for (const Refused &refused : std::initializer_list<Refused>{
            {R"("num_key_value_heads": 2)", R"("num_key_value_heads": 8)",
-            "a DFlash2 draft's attention has 16 query heads over 8 KV heads"},
+            "got causal 16Q/8KV"},
+           {R"("is_causal": true)", R"("is_causal": false)", "got non-causal 16Q/2KV"},
            {R"("is_causal": true)", R"("is_causal": "yes")", "draft config is_causal must be true or false"},
            {R"("num_target_layers": null)", R"("num_target_layers": 48)",
             "draft config num_target_layers mismatch: checkpoint 48, runtime 40"},
