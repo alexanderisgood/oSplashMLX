@@ -62,7 +62,7 @@ KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
 MACOS_MIN_VERSION := 26.4
 MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
-	$(MACOS_TARGET_FLAG)
+	-fmodules-cache-path=$(METAL_BUILD)/module-cache $(MACOS_TARGET_FLAG)
 ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
 	$(MACOS_TARGET_FLAG)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
@@ -78,6 +78,15 @@ HOST_STEP_LIB := $(BUILD)/host-step.metallib
 	platform-check model-selection preflight
 
 all: $(TARGET)
+
+.PHONY: osplashmlx
+osplashmlx: $(BUILD)/osplashmlx $(BUILD)/osplashmlx.metallib
+
+$(BUILD)/osplashmlx: $(TARGET)
+	ln -sf $(notdir $<) $@
+
+$(BUILD)/osplashmlx.metallib: $(LIB)
+	ln -sf $(notdir $<) $@
 
 # The installer checks a model's configuration with the engine (build/splash
 # model-check) before it downloads any weight. It takes the models' own lock

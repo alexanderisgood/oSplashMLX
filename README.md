@@ -1,45 +1,77 @@
-# Splash
+# oSplashMLX
 
-[![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
+oSplashMLX runs agentic coding workloads locally on Apple Silicon. It builds on
+Splash 1.7.7's C++/Metal engine and DFlash2 decoder, with MLX mixed-quantization
+and serving insights from oMLX 0.8.5. The primary target is
+`Qwen4-35B-A3B-oQ4e-mtp` on a 20-core M5 Pro with 48 GiB of unified memory.
 
-**A local inference engine for Apple silicon, built around the model.**
+- **Draft selection.** The installer and engine match the draft's attention
+  geometry and causal mask to the target family. Qwen4-35B-A3B takes the causal
+  16Q/2KV RadixArk DFlash2 draft.
+- **Conversation reuse.** Prefill recovery points are spaced at 2,048 tokens.
+  During decode, the cache retains an ordinary state every 1,024 reply tokens
+  and at the first eligible captured page through a thinking close. A client
+  that edits an earlier reply can resume from that page. The governor can evict
+  these states. Set `--reply-checkpoint-tokens` to a multiple of 32 to change
+  the reply interval, or to zero to keep only the rolling policy.
+- **Qwen4 prefill.** MLX affine checkpoints select `--activations auto` by
+  default, enabling eligible INT8 prefill kernels. Qwen4 GGUFs keep their
+  BF16 activation default. An explicit activation setting takes precedence.
 
-Splash runs coding agents and OpenAI or Anthropic compatible applications on
-one Mac. It combines [DFlash 2](https://inco.ai/blog/dflash2/) speculative
-decoding, specialized Metal kernels, and automatic memory planning, with
-vision, tool calling, and a built-in chat page.
-It reuses cached prefixes and batches concurrent requests automatically.
+## Build and serve
 
-## Quick start
+Use an Apple Silicon Mac on macOS 26.4 or later, Xcode with the Metal toolchain,
+and Python 3.12–3.14 for the server. From this checkout, run
 
-[Download the Splash desktop app](https://github.com/incoai/splash/releases/latest/download/Splash.dmg)
-for an Apple M3 or newer on macOS 26.4 or later, open the disk image and drag
-Splash into Applications.
-
-The command line needs the same Mac and [Homebrew](https://brew.sh):
-
-```bash
-brew install incoai/tap/splash
-splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+make -j10 osplashmlx
+./splash serve --model mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
+  --model-dir /models/Qwen4-35B-A3B-oQ4e-mtp \
+  --draft-model /models/RadixArk--Qwen4-35B-A3B-Dflash2 \
+  --served-model-name qwen4 --port 18080
 ```
 
-The first run downloads the model and its matching draft and starts serving
-on `127.0.0.1:8000`. Later starts reuse the downloads; leave room on disk for
-them ([storage requirements](docs/server.md#model-storage)).
+Substitute the two local model paths. The launcher starts the server and
+prepares its Python environment. The build produces `build/osplashmlx` and
+`build/osplashmlx.metallib` alongside the original `build/splash` and
+`build/splash.metallib` paths. For upstream setup and the desktop app, see the
+[Splash documentation](docs/README.md).
 
-Once it prints `Ready`, leave this terminal open. Open <http://127.0.0.1:8000>
-in your browser, or run an installed coding agent from another terminal:
+## Compare live servers
 
-```bash
-splash opencode    # or: splash claude / splash codex / splash hermes / splash pi
+Use the same Mac, target weights, tokenizer, chat template, context limit,
+sampling settings and idle machine conditions for each backend. Record the
+backend version, draft and precision settings with the results. Start each
+server with an empty prefix cache and wait until it reports ready. Keep it
+running for both turns of the multiturn scenario.
+
+```sh
+python3 dev/benchmarks/osplashmlx_bench.py --url http://127.0.0.1:18080 \
+  --model qwen4 --label oSplashMLX --seed 42 --scenarios all --output runs/osplashmlx.json
 ```
 
-For a server started with another `--port`, pass the same `--port` to the agent.
+Repeat against the Splash 1.7.7 and oMLX 0.8.5 endpoints with their own labels
+and output paths. Pass `--pid` with the native inference PID to sample peak RSS
+every 100 ms. Use `--scenarios reasoning,multiturn,code,longctx` to select
+workloads and `--long-tokens 65536` for a larger journal. Each run writes JSON
+and a sibling Markdown table. Compare the JSON files with
 
-Press Ctrl+C in the server terminal to stop Splash.
-For LM Studio Bionic, follow its [Splash setup guide](https://lmstudio.ai/blog/splash-engine).
+```sh
+python3 dev/benchmarks/osplashmlx_bench.py --compare runs/osplashmlx.json \
+  runs/splash-1.7.7.json runs/omlx-0.8.5.json --output runs/comparison.md
+```
+
+Every request streams at temperature 1.0, top-p 0.95, top-k 20 and xhigh
+reasoning effort. TTFT runs from sending the request to the first nonempty
+content or reasoning delta. Cold prefill divides reported prompt tokens by
+TTFT and includes HTTP and scheduler time. A reported cache hit or a warm
+turn leaves that cell blank. Decode divides completion tokens after the first
+by elapsed time from that first delta to stream completion. The second agent
+turn replays 70% of the first reply by character count, preserving its reasoning
+field, then changes the tail. The JSON records actual usage and available
+cache-reuse details so differences in generated lengths or history rendering
+are visible.
 
 ## Use the API
 
@@ -47,10 +79,10 @@ OpenAI Chat Completions, Responses and Completions, and Anthropic Messages,
 with streaming, tool calls, JSON Schema output, and base64 images and PDFs:
 
 ```bash
-curl http://127.0.0.1:8000/v1/chat/completions \
+curl http://127.0.0.1:18080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M",
+    "model": "qwen4",
     "messages": [{"role": "user", "content": "Explain speculative decoding in one sentence."}]
   }'
 ```
@@ -145,7 +177,7 @@ access, authentication, browser apps on other origins, and other options, see
 [SSD cache](docs/server.md#ssd-cache) ·
 [Advanced memory settings](docs/server.md#memory-and-context)
 
-## Performance
+## Upstream Splash measurements
 
 Measured with Splash 1.0 on an M5 Pro (16-core GPU, 48 GB), using its model
 packages and selected SPEED-Bench coding prompts over HTTP. Ratios compare
@@ -196,7 +228,7 @@ Splash uses BF16 KV and `--disable-ane` in this comparison.
 Each supported model pairs a trained DFlash2 draft with Metal kernels for its
 shapes. The runtime, scheduler, cache, and API are shared. Weights are
 converted to the kernels' layouts as they load, with no copy on disk; kernels
-ship precompiled, with no Xcode or local tuning required.
+ship precompiled in the upstream distribution.
 [How Splash works](https://inco.ai/blog/splash/)
 
 ## More
