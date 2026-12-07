@@ -1,12 +1,7 @@
 name: Splash runtime CI
 
 on:
-  # A draft pull request runs no job: its CI starts when it is marked ready
-  # for review, and again on each push after that.
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
+  # Upstream blacksmith-6vcpu-macos-27 runners are unavailable on standard GitHub-hosted forks.
   workflow_dispatch:
     inputs:
       release_gate:

@@ -4,7 +4,9 @@ Splash 1.7.7 (https://github.com/incoai/splash)
 
 Splash supplies the base C++ and Metal inference engine, the speculative
 DFlash2 runtime, Q8 KV, GDN, QSA and PLE kernels, the paged cache, and the
-memory governor. oSplashMLX modifies model selection and checkpoint policy.
+memory governor. oSplashMLX modifies Metal kernels (including Apple10+ NAX
+GDN/MoE/hyper/prefill paths), speculative decoding/scheduling, draft validation,
+reply checkpointing, and serving defaults.
 Splash is licensed under the Apache License, Version 2.0 (LICENSE).
 
 The SemIf code in server/dialects/scoring.py carries its MIT notice in that file.

@@ -1,22 +1,41 @@
 # oSplashMLX
 
-oSplashMLX runs agentic coding workloads locally on Apple Silicon. It builds on
-Splash 1.7.7's C++/Metal engine and DFlash2 decoder, with MLX mixed-quantization
-and serving insights from oMLX 0.8.5. The primary target is
-`Qwen4-35B-A3B-oQ4e-mtp` on a 20-core M5 Pro with 48 GiB of unified memory.
+oSplashMLX is an open-source Apache-2.0 inference engine for local agentic coding
+workloads on Apple Silicon (M1–M5), with dedicated Metal 4 NAX kernels for Apple10
+(M5). It builds on the C++/Metal engine in [Splash 1.7.7](https://github.com/incoai/splash),
+with serving and mixed-quantization techniques inspired by [oMLX](https://github.com/jundot/omlx).
 
-- **Draft selection.** The installer and engine match the draft's attention
-  geometry and causal mask to the target family. Qwen4-35B-A3B takes the causal
-  16Q/2KV RadixArk DFlash2 draft.
-- **Conversation reuse.** Prefill recovery points are spaced at 2,048 tokens.
-  During decode, the cache retains an ordinary state every 1,024 reply tokens
-  and at the first eligible captured page through a thinking close. A client
-  that edits an earlier reply can resume from that page. The governor can evict
-  these states. Set `--reply-checkpoint-tokens` to a multiple of 32 to change
-  the reply interval, or to zero to keep only the rolling policy.
-- **Qwen4 prefill.** MLX affine checkpoints select `--activations auto` by
-  default, enabling eligible INT8 prefill kernels. Qwen4 GGUFs keep their
-  BF16 activation default. An explicit activation setting takes precedence.
+## What's New in oSplashMLX
+
+- **Apple10+ (M5) Metal 4 NAX kernels.** The two-barrier register-response
+  compact WY GDN path (`ChunkedWYCompact`) runs by default for chunks of 64
+  tokens or more. Other changes include a lean M32 INT8 prefill tile for dense
+  and MoE projections, one-pass fused `hyper_up_mix_af8g64`, a four-simdgroup
+  in-place MoE expert matrix kernel, and a 256-thread, 4 KiB `hyper_norm_int8`.
+- **Speculative decoding and scheduling.** Nucleus-aligned DFlash2 verification
+  and EWMA-adaptive `StepCosts` guide decoding and scheduling. Draft selection
+  checks attention geometry and the causal mask, pairing Qwen4-35B-A3B with the
+  causal 16Q/2KV RadixArk DFlash2 draft.
+- **Durable mid-reply caching and memory governor.** The cache keeps evictable
+  checkpoints every 1,024 reply tokens and after thinking closes, letting
+  clients resume after a mid-reply edit. The memory governor manages these
+  checkpoints according to memory pressure. Set
+  `--reply-checkpoint-tokens` to a multiple of 32 to change the interval or to
+  zero to keep only the rolling policy. Prefill recovery points are spaced every
+  2,048 tokens. Qwen4 MLX affine checkpoints default to `--activations auto` for
+  eligible INT8 prefill, and Qwen4 GGUFs default to BF16 activations.
+
+## Apple Silicon Compatibility (M1–M5)
+
+oSplashMLX runs on macOS 26.4 or later across the M1, M2, M3, M4, and M5
+families. The `kernel-selection --library` test validated pipeline lookup for
+15 Apple Silicon GPU configurations.
+
+- **M1–M4 (Apple7–Apple9)** automatically select non-NAX Metal kernel plans and
+  support reply checkpoints, geometry-checked draft selection, nucleus-aligned
+  DFlash2, EWMA `StepCosts`, and `--activations auto`.
+- **M5, M5 Pro, M5 Max, and M5 Ultra (Apple10+)** also enable the Metal 4 NAX
+  paths, including compact two-barrier WY GDN and fused Qwen4 hyper/MoE kernels.
 
 ## Build and serve
 
@@ -37,6 +56,36 @@ prepares its Python environment. The build produces `build/osplashmlx` and
 `build/osplashmlx.metallib` alongside the original `build/splash` and
 `build/splash.metallib` paths. For upstream setup and the desktop app, see the
 [Splash documentation](docs/README.md).
+
+## Verified Benchmarks (Apple M5 Pro · 20-core GPU · 48 GiB)
+
+Round 4 measurements used `Qwen4-35B-A3B-oQ4e-mtp` on an idle M5 Pro with the
+official lossless Qwen4 sampling settings (`temp=1.0`, `top_p=0.95`,
+`top_k=20`, and `xhigh` reasoning effort) and `--seed 42`. Dashes mark
+unrecorded measurements.
+
+| Scenario | Metric | oSplashMLX | Splash 1.7.7 | oMLX 0.8.5 |
+| --- | --- | ---: | ---: | ---: |
+| **Reasoning (4K)** | TTFT | **1.374 s** | 1.684 s | 3.635 s |
+| | Cold prefill | **2,973 tok/s** | 2,427 tok/s | — |
+| | Decode | **123.4 tok/s** | 113.7 tok/s | 67.0 tok/s |
+| **Multiturn 1 (2K → 2,304)** | Cold prefill | **3,184 tok/s** | — | — |
+| | Decode | **210.8 tok/s** | 126.8 tok/s | 79.3 tok/s |
+| **Multiturn 2 (mid-reply edit)** | TTFT | **0.265 s** | 0.721 s | 1.146 s |
+| | Decode | **109.0 tok/s** | — | — |
+| **Code (8K)** | Cold prefill | **2,863 tok/s** | — | — |
+| | Decode | **100.0 tok/s** | — | — |
+| **Long context (16K)** | Cold prefill | **2,817 tok/s** | — | — |
+| | Decode | **178.9 tok/s** | — | 57.3 tok/s |
+| **Long context (Cold 64K · 67.4K → 384)** | TTFT | **27.072 s** | 32.046 s | 36.820 s |
+| | Cold prefill | **2,490.2 tok/s** | 2,103.5 tok/s | 1,831.0 tok/s |
+| | Decode | **150.0 tok/s** | 133.6 tok/s | 55.7 tok/s |
+| | Physical footprint | **24.04 GiB** | — | 27.61 GiB |
+
+With batched concurrency (`--max-concurrent-requests 4`), M5 Pro warmup steps
+took 24.52 ms at one lane, 29.85 ms at two, 40.49 ms at three, and 45.66 ms at
+four. The multi-lane timings imply about 1.65×–2.15× the aggregate decode
+throughput of one lane for parallel agent workloads.
 
 ## Compare live servers
 
@@ -231,9 +280,19 @@ converted to the kernels' layouts as they load, with no copy on disk; kernels
 ship precompiled in the upstream distribution.
 [How Splash works](https://inco.ai/blog/splash/)
 
+## Verification
+
+Round 4 passed the Metal GPU kernel tests in normal and bitwise modes, the C++
+engine suite (530/530 in normal, ASan/UBSan, and TSan runs), the engine simulator
+(9/9 plus sanitizer runs), and the Python server tests (177/177).
+
 ## More
 
-- [Documentation](docs/README.md): configuration, API, internals, building, and testing.
-- [Issues and feedback](https://github.com/incoai/splash/issues)
-- [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
-  llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.
+- [Documentation](docs/README.md) covers configuration, the API, internals,
+  building, and testing.
+- [Issues and feedback](https://github.com/alexanderisgood/oSplashMLX/issues)
+- Upstream projects include [Splash](https://github.com/incoai/splash)
+  (Apache-2.0) and [oMLX](https://github.com/jundot/omlx).
+- oSplashMLX uses Apache-2.0. GGUF kernels include MIT-licensed material from
+  llama.cpp, and model weights carry their own licenses.
+  [LICENSE](LICENSE) · [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)
