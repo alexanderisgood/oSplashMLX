@@ -64,6 +64,10 @@ DRAFT_MASK_EMBEDDING = "mask_embedding.safetensors"
 UPDATED, UP_TO_DATE, UNREACHABLE, KEPT = "updated", "up_to_date", "unreachable", "kept"
 
 
+class IncompatibleLocalDraft(models.ModelError):
+    """The target rejected the draft the user explicitly selected."""
+
+
 @dataclass(frozen=True)
 class Target:
     """What the target repository supplies, known before any weight download."""
@@ -944,6 +948,8 @@ def _start_installed(selection, target, installed):
             try:
                 _install(selection, listed, installed, draft)
                 return UPDATED if answered else UNREACHABLE
+            except IncompatibleLocalDraft:
+                raise
             except (models.ModelError, OSError) as error:
                 # A projector that cannot download, say: it serves text, and
                 # what else changed is assembled from the snapshots it links.
@@ -1051,6 +1057,8 @@ def _keeping_installation(selection, installed, attempt, install):
     that failed."""
     try:
         install()
+    except IncompatibleLocalDraft:
+        raise
     except (models.ModelError, OSError) as error:
         commit = installed["sources"]["target"]["revision"]
         models.warn(
@@ -1376,6 +1384,8 @@ def _resolve_draft(family, selection, installed, target):
     target's reason and class."""
     name = selection.draft_model or family.draft_repo
     recorded = installed and installed["sources"]["draft"]
+    if models.local_draft(name):
+        return hub.Repository.local_directory(name)
     asked = _answered(target)
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
@@ -1410,6 +1420,8 @@ def _draft(target, installed, draft, following=0):
     downloads after it (Repository.download's reserve)."""
     family = target.family
     recorded = installed and installed["sources"]["draft"]
+    if models.local_draft(draft.name):
+        return draft, draft_files(draft, target, following)
     if draft.identity() != recorded:
         try:
             with hub.as_model_errors(f"cannot fetch the {family.name} draft"):
@@ -1463,7 +1475,8 @@ def draft_files(repo, target, following=0):
             draft=config,
         )
     except models.ModelError as error:
-        raise models.ModelError(
+        refusal = IncompatibleLocalDraft if models.local_draft(repo.name) else models.ModelError
+        raise refusal(
             f"{repo.name}'s draft configuration is incompatible with {family.name}: "
             f"{error}"
         ) from error

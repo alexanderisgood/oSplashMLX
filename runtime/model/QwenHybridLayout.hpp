@@ -188,6 +188,7 @@ struct QwenTargetDimensions {
   // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
   // bf16 because those paths gain it little.
   ops::Int8Activations activations = ops::Int8Activations::On;
+  ops::Int8Activations mlxAffineActivations = activations;
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {

@@ -59,6 +59,8 @@ struct ModelDescriptor final {
   // Container selection belongs to loading; runtime dispatch follows each weight.
   TargetSource targetSource{};
   VisionSource visionSource{};
+  // At least one MLX quantization entry declares affine weights.
+  bool mlxAffine = false;
   // The SHA-256 of the record that names the digest of every source file,
   // an assembly's model.json, which the installer verifies at every start
   // (inspectModelRoot): what every image is written from
@@ -82,7 +84,8 @@ struct ModelDescriptor final {
   // The activations its plans take where a start gives no --activations: its family's default
   // (QwenTargetDimensions::activations).
   [[nodiscard]] ops::Int8Activations activations() const noexcept {
-    return std::visit([](const auto &layout) { return layout.activations; }, target);
+    return std::visit([&](const auto &layout) { return mlxAffine ? layout.mlxAffineActivations : layout.activations; },
+                      target);
   }
   [[nodiscard]] bool valid() const noexcept;
 };

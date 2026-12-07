@@ -210,9 +210,9 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       .pleHeadsPerNgram = 8,
                       .pleHeadDimension = 128,
                       .pleConvolutionTaps = 4,
-                      // Its int8-activation paths gain its GGUFs nothing, and move
-                      // its logits most of any precision option.
-                      .activations = ops::Int8Activations::Off},
+                      // MLX affine projections can take the INT8 prefill paths.
+                      .activations = ops::Int8Activations::Off,
+                      .mlxAffineActivations = ops::Int8Activations::On},
                      "Qwen4-35B-A3B"}};
 
 // The families' kernels are compiled for their shapes: the hyper-connection
