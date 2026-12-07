@@ -960,7 +960,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     const std::string_view pass = withoutSlices(dispatch.pipelineName);
     gateUpPasses += pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed");
     downPasses += pass.ends_with("_down");
-    int8Passes += pass.starts_with("moe_expert_int8_");
+    int8Passes += pass == "moe_expert_int8_gate_up" || pass == "moe_expert_int8_down";
     matrixPasses += pass.starts_with("moe_expert_matrix_");
   }
   if (matrixPasses && plan.narrow()) {
@@ -972,6 +972,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   }
   require(matrixPasses == (plan.configuration().matrixPasses ? 2u : 0u), label + ": matrix expert dispatches");
   const bool int8 = int8Passes != 0;
+  require(int8 == plan.configuration().int8Passes, label + ": expected the plan's M32 INT8 passes");
   require(gateUpPasses == 1 && downPasses == 1 && (!int8 || int8Passes == 2),
           label + ": expected a fused gate/up pass and a down pass");
   for (uint32_t r = 0; r < rows; ++r) {
@@ -1379,11 +1380,11 @@ int int8Experts(MetalBackend &backend) {
           ++failures;
         }
         const MoeRun result = runPlan(backend, m, b, plan, products, stats, label);
-        if (config.int8Passes && kWideTiles && rows == kMaximumRows) {
+        if (config.int8Passes && rows == kMaximumRows) {
           auto wide = config;
           wide.expertTile = MoeExpertTile::M64;
           const auto blocked = runPlan(backend, m, b, MoE::plan(kShape, rows, wide), products, stats, label + " M64");
-          require(blocked.output == result.output, label + ": M64 and M32 INT8 outputs differ");
+          require(blocked.output == result.output, label + ": M32 INT8 outputs differ by route group size");
         }
         if (widest.output.empty()) {
           widest = result;
@@ -2109,7 +2110,7 @@ void mixedInt8Selection() {
   device.memoryBytesPerSecond = 290'700'000'000;
   const auto calibration = KernelCalibration::of(device);
   const auto plan = selectMoe(calibration, Int8Activations::On, StepKind::Prefill, shape, GGUF_FMT_AF8G64, 2048);
-  require(plan.int8Passes && plan.expertTile == MoeExpertTile::M64, "mixed affine checkpoint missed the INT8 M64 tile");
+  require(plan.int8Passes && plan.expertTile == MoeExpertTile::M64, "mixed affine checkpoint missed 64-row INT8 grouping");
   weights.up.shared.formatId = GGUF_FMT_Q80;
   require(!moeInt8Experts(shape, {&block, 1}), "unsupported shared up projection took the INT8 tile");
   std::cout << "PASS mixed af4g64/af8g128 MoE selection on Apple10\n";

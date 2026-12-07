@@ -39,6 +39,7 @@ using splash::ops::GDN;
 using splash::ops::GdnHeadOrder;
 using splash::ops::GdnPrefillBuffers;
 using splash::ops::GdnPrefillCapture;
+using splash::ops::GdnScan;
 using splash::ops::GdnShape;
 using splash::ops::GdnStateFormat;
 using splash::ops::NormWeights;
@@ -106,9 +107,11 @@ template <class T> T *data(const MetalBuffer &buffer) {
 struct Worst final {
   double error = 0.0;
   double reference = 0.0;
+  double peak = 0.0;
   void add(double got, double ref) {
     // NaN compares false against every tolerance, so reject it here.
     require(std::isfinite(got), "GPU output is not finite");
+    peak = std::max(peak, std::fabs(ref));
     const double e = std::fabs(got - ref);
     if (e > error) {
       error = e;
@@ -201,6 +204,14 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
   return buffers;
 }
 
+bool compactScan(GdnScan scan) {
+  return scan == GdnScan::ChunkedWYCompact || scan == GdnScan::ChunkedWYCompactR64;
+}
+
+bool expectWy(GdnScan scan, uint32_t tokens) {
+  return scan == GdnScan::ChunkedWY || (compactScan(scan) && tokens >= 64);
+}
+
 void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
                    const GdnShape &shape, uint32_t tokens,
                    const std::string &label,
@@ -209,8 +220,17 @@ void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
                    splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
   CommandGraph graph;
   GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order, {}, true, scan);
-  require(graph.dispatches().size() == (scan == splash::ops::GdnScan::Sequential ? 3u : 4u),
+  require(graph.dispatches().size() == (expectWy(scan, tokens) ? 4u : 3u),
           label + "unexpected prefill dispatch count");
+  if (compactScan(scan) && expectWy(scan, tokens)) {
+    const bool wide = scan == GdnScan::ChunkedWYCompactR64;
+    const auto &pass = graph.dispatches()[2];
+    const std::string suffix = std::string(wide ? "_compact_r64" : "_compact") +
+                               (state == GdnStateFormat::BFloat16 ? "_bf16_state" : "");
+    require(graph.dispatches()[1].pipelineName.ends_with("_compact") && pass.pipelineName.ends_with(suffix) &&
+                pass.threadgroups.x == shape.valueHeads && pass.threadgroups.y == (wide ? 2u : 4u) &&
+                pass.threadsPerThreadgroup.x == 128, label + "wrong compact WY launch");
+  }
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 
@@ -226,7 +246,8 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const uint32_t bOffset = convDim + valueWidth, aOffset = bOffset + valueHeads;
   const std::string label = "vh" + std::to_string(valueHeads) + " tokens=" +
                             std::to_string(tokens) +
-                            (scan == splash::ops::GdnScan::Sequential ? " serial" : " WY") +
+                            (scan == GdnScan::Sequential ? " serial" : scan == GdnScan::ChunkedWY ? " WY" :
+                             scan == GdnScan::ChunkedWYCompact ? " compact R32" : " compact R64") +
                             (format == GdnStateFormat::BFloat16 ? " bf16 state" : " fp32 state") +
                             (float32 ? " f32 norm: " : ": ");
 
@@ -394,11 +415,16 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
       stateUlps = std::max(stateUlps, std::fabs(got - state[i]) / ulp);
     }
   }
-  require(rowUlps <= 1.0, label + "recurrent rows are off by " +
-                              std::to_string(rowUlps) + " bf16 ulps");
-  require(format == GdnStateFormat::Float32 ? worstState.error <= 1e-5 : stateUlps <= 1.0,
-          label + "recurrent state differs from the fp64 reference by " +
-              std::to_string(worstState.error));
+  if (compactScan(scan) && expectWy(scan, tokens)) {
+    // Compact rounds several operands before accumulation. Bound even rows
+    // near cancellation against two BF16 ulps at the peak reference magnitude.
+    require(worstRows.error <= 2 * bf16Ulp(worstRows.peak), label + "compact row error " + std::to_string(worstRows.error));
+    require(worstState.error <= 2 * bf16Ulp(worstState.peak), label + "compact state error " + std::to_string(worstState.error));
+  } else {
+    require(rowUlps <= 1.0, label + "recurrent rows are off by " + std::to_string(rowUlps) + " bf16 ulps");
+    require(format == GdnStateFormat::Float32 ? worstState.error <= 1e-5 : stateUlps <= 1.0,
+            label + "recurrent state differs from the fp64 reference by " + std::to_string(worstState.error));
+  }
 
   // Gated output norm from the GPU's recurrent rows. Almost every output is
   // the reference's own double rounding; the rest are rounding ties the
@@ -635,7 +661,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
                          captured.convolution[lane], captured.recurrent[lane]),
                     shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane], true, scan);
     const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
-    dispatches += (scan == splash::ops::GdnScan::Sequential ? 2 : 3) * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + ragged.captures.size();
+    dispatches += 1 + ragged.captures.size(); // final gate and one codec pass per capture
     GDN::addPrefill(whole, backend,
                     rows(single, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
                          single.convolution[lane], single.recurrent[lane]),
@@ -646,6 +672,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     for (size_t part = 0; part < splitParts; ++part) {
       const bool last = part + 1 == splitParts;
       const uint32_t end = last ? ragged.tokens : ragged.captures[part];
+      dispatches += expectWy(scan, end - begin) ? 3 : 2;
       const MetalBuffer convolutionOut = last ? split.convolution[lane] : split.captures[lane][part].convolution;
       const MetalBuffer recurrentOut = last ? split.recurrent[lane] : split.captures[lane][part].recurrent;
       GDN::addPrefill(parts, backend,
@@ -846,10 +873,12 @@ void timeScan(MetalBackend &backend) {
   auto buffers = randomPrefill(backend, shape, tokens);
   std::vector<uint16_t> serialRows;
   std::vector<float> serialState;
-  for (const auto scan : {splash::ops::GdnScan::Sequential, splash::ops::GdnScan::ChunkedWY, splash::ops::GdnScan::ChunkedWYCompact}) {
+  for (const auto scan : {GdnScan::Sequential, GdnScan::ChunkedWY, GdnScan::ChunkedWYCompact, GdnScan::ChunkedWYCompactR64}) {
     CommandGraph graph;
     GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32, GdnHeadOrder::Grouped,
                     {}, true, scan);
+    std::memset(buffers.recurrentRows.contents(), 0xff, buffers.recurrentRows.sizeBytes());
+    std::memset(buffers.recurrentOut.contents(), 0xff, buffers.recurrentOut.sizeBytes());
     (void)backend.submitCommandAsync(graph.dispatches()).wait();
     const auto passes = graph.dispatches().subspan(1, graph.dispatches().size() - 2);
     std::array<double, 7> times;
@@ -900,6 +929,13 @@ void run(const std::string &metallib) {
       runCapturedStatesCase(backend, shape, format);
       if (backend.capabilities().appleGpuFamily >= 10)
         runCapturedStatesCase(backend, shape, format, splash::ops::GdnScan::ChunkedWY);
+      if (backend.capabilities().appleGpuFamily >= 10 && shape.valueHeads == 32) {
+        for (GdnScan scan : {GdnScan::ChunkedWYCompact, GdnScan::ChunkedWYCompactR64}) {
+          for (uint32_t tokens : {63u, 64u, 97u})
+            runCase(backend, shape, tokens, true, scan, format);
+          runCapturedStatesCase(backend, shape, format, scan);
+        }
+      }
     }
   }
   std::cout << "gdn_metal_test passed\n";

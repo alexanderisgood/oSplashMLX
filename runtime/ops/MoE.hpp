@@ -394,8 +394,8 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // changing it never changes the physical rows in a command. Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's
-// MoeCalibration::wideTileRoutes (selectMoe). INT8 M64 supports every shared
-// slice count. The staged M64 passes support up to one shared slice.
+// MoeCalibration::wideTileRoutes (selectMoe). INT8 covers each 64-row group
+// with two M32 tiles. The staged M64 passes support up to one shared slice.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // The device's policy for a MoE plan, which the execution plans derive.

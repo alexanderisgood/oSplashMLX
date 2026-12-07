@@ -31,6 +31,7 @@ static_assert(sizeof(GDNPrefillParams) == 4,
 // chunk. prefix[C-1] is the full chunk decay, including that padding.
 #define SPLASH_GDN_WY_CHUNK 32u
 #define SPLASH_GDN_WY_ROWS 32u
+#define SPLASH_GDN_WY_ROWS_R64 64u
 template<class Coefficient>
 struct GdnWyChunk {
   Coefficient w[SPLASH_GDN_WY_CHUNK][128], u[SPLASH_GDN_WY_CHUNK][128];

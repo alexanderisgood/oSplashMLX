@@ -164,7 +164,7 @@ struct GdnFoldBuffers final {
 
 // Compact rounds the WY coefficients and matrix operands to BF16. The
 // timing fixture compares its drift with the sequential and FP32 variants.
-enum class GdnScan { Sequential, ChunkedWY, ChunkedWYCompact };
+enum class GdnScan { Sequential, ChunkedWY, ChunkedWYCompact, ChunkedWYCompactR64 };
 
 class GDN final {
 public:
@@ -175,9 +175,9 @@ public:
   // next continues from in place, and the convolution carry of a capture in
   // its buffer; the gate then runs once over every row. A capture's codes
   // follow the run that ends at it, and a capture at the rows' end, after
-  // every capture inside them, follows the last run. The scan is sequential,
-  // so with an fp32 state the runs compute what one run does, and a bf16
-  // state is rounded at each capture as a prefill ending there rounds it.
+  // every capture inside them, follows the last run. OSPLASH_GDN_WY selects
+  // the scan for each run. The default sequential scan with fp32 state gives
+  // the same result across splits. A bf16 state is rounded at each capture.
   // Without `codes` a capture holds the state as it is.
   static void addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,

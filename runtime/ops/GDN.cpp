@@ -81,6 +81,12 @@ std::string stateKernel(std::string name, GdnStateFormat format) {
   return name;
 }
 
+bool useWy(GdnScan scan, uint32_t tokens) {
+  // Compact needs at least two 32-token chunks to amortize preparation.
+  return tokens && (scan == GdnScan::ChunkedWY ||
+                    (scan != GdnScan::Sequential && tokens >= 2 * SPLASH_GDN_WY_CHUNK));
+}
+
 // The values of a row of the packed projection the kernels read: its q, k
 // and v convolution inputs, z, then beta and alpha per value head.
 uint64_t packedValues(const GdnShape &shape) {
@@ -131,9 +137,9 @@ void requireStates(const GdnShape &shape, GdnStateStrides strides, uint32_t laye
 } // namespace
 
 uint64_t GDN::prefillScratchBytes(GdnShape shape, uint32_t tokens, GdnScan scan) noexcept {
-  if (scan == GdnScan::Sequential) return 0;
+  if (!useWy(scan, tokens)) return 0;
   const uint64_t chunks = (uint64_t{tokens} + SPLASH_GDN_WY_CHUNK - 1) / SPLASH_GDN_WY_CHUNK;
-  const uint64_t chunkBytes = scan == GdnScan::ChunkedWYCompact ? sizeof(GdnWyChunk<uint16_t>) : sizeof(GdnWyChunk<float>);
+  const uint64_t chunkBytes = scan == GdnScan::ChunkedWY ? sizeof(GdnWyChunk<float>) : sizeof(GdnWyChunk<uint16_t>);
   const uint64_t tail = tokens % SPLASH_GDN_WY_CHUNK ? shape.keyHeads * sizeof(GdnWyTail<uint16_t>) : 0;
   return chunks * shape.valueHeads * chunkBytes + tail;
 }
@@ -143,7 +149,11 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                      GdnStateFormat state, GdnHeadOrder order,
                      std::span<const GdnPrefillCapture> captures, bool codes) {
   const char *setting = std::getenv("OSPLASH_GDN_WY");
-  const GdnScan scan = setting && std::string_view(setting) == "1" ? GdnScan::ChunkedWY : GdnScan::Sequential;
+  const std::string_view value(setting ? setting : "");
+  GdnScan scan = GdnScan::Sequential;
+  if (value == "compact") scan = GdnScan::ChunkedWYCompact;
+  else if (value == "compact64") scan = GdnScan::ChunkedWYCompactR64;
+  else if (value == "1" || value == "fp32") scan = GdnScan::ChunkedWY;
   addPrefill(graph, backend, std::move(buffers), shape, tokens, state, order, captures, codes, scan);
 }
 
@@ -196,7 +206,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
   const bool chunked = method != GdnScan::Sequential && backend.capabilities().gpuClass() != GpuClass::Apple9;
   scratchBytes = std::max(scratchBytes, prefillScratchBytes(shape, tokens - previous, method));
-  const auto scratch = chunked ? graph.scratch(backend, scratchBytes) : metal::MetalBuffer{};
+  const auto scratch = chunked && scratchBytes ? graph.scratch(backend, scratchBytes) : metal::MetalBuffer{};
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
@@ -224,13 +234,16 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
     // A threadgroup loads the rows it carries before it stores them, and no
     // other one reads or writes those rows, so a run continues in place.
     const auto output = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
-    if (chunked) {
-      const std::string suffix = std::string(kernel.scanSuffix) + (method == GdnScan::ChunkedWYCompact ? "_compact" : "");
+    if (chunked && useWy(method, params.tokens)) {
+      const std::string suffix = std::string(kernel.scanSuffix) + (method == GdnScan::ChunkedWY ? "" : "_compact");
+      const bool wide = method == GdnScan::ChunkedWYCompactR64;
+      const uint32_t rowsPerGroup = wide ? SPLASH_GDN_WY_ROWS_R64 : SPLASH_GDN_WY_ROWS;
       graph.add("prefill_gdn_wy_prep" + suffix, {queries, keys, values, decay, beta, scratch}, params,
                 {shape.valueHeads, (uint64_t{params.tokens} + SPLASH_GDN_WY_CHUNK - 1) / SPLASH_GDN_WY_CHUNK, 1},
                 {128, 1, 1});
-      graph.add(stateKernel("prefill_gdn_wy_scan" + suffix, state), {queries, keys, scratch, recurrent, recurrentOut, output},
-                params, {shape.valueHeads, shape.headDimension / SPLASH_GDN_WY_ROWS, 1}, {128, 1, 1});
+      graph.add(stateKernel("prefill_gdn_wy_scan" + suffix + (wide ? "_r64" : ""), state),
+                {queries, keys, scratch, recurrent, recurrentOut, output},
+                params, {shape.valueHeads, shape.headDimension / rowsPerGroup, 1}, {128, 1, 1});
     } else {
       graph.add(stateKernel("prefill_gdn_scan" + std::string(kernel.scanSuffix), state),
                 {queries, keys, values, decay, beta, recurrent, recurrentOut, output}, params,

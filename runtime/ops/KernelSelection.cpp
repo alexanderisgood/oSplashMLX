@@ -471,7 +471,7 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // cores and 128 on the 16-core, never elsewhere: KernelCalibration.hpp) runs
 // 64-row tiles, which stream an expert's weights once for up to 64 of its
 // rows. Staged passes run 8-, 16-, 32- or 64-row matmuls by their live
-// rows. INT8 passes reuse their weights across four 16-row fragments. From 20 cores Inkling-2-Mini
+// rows. INT8 passes cover a 64-row group with two M32 threadgroups per column tile. From 20 cores Inkling-2-Mini
 // (8 of 128) takes them from 1024 rows, the 35B and the 122B (8 of 256) at
 // 2048; on the 16-core Inkling-2-Mini at 2048 alone. Flint and Flash-Next
 // never do (a 2048-row chunk averages 48 and 40 routes an expert), and

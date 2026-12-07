@@ -7,7 +7,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 namespace gdn_wy {
-constant constexpr uint C = SPLASH_GDN_WY_CHUNK, R = SPLASH_GDN_WY_ROWS, D = 128, KeyHeads = 16;
+constant constexpr uint C = SPLASH_GDN_WY_CHUNK, D = 128, KeyHeads = 16;
 
 template <int X, int Y, class Ptr>
 inline auto tile(Ptr data, int stride) {
@@ -102,21 +102,21 @@ kernel void prep(device const bfloat *q [[buffer(0)]], device const bfloat *k [[
       [&](uint i, uint c, float x) { block.u[i][col + c] = Coef(x); });
 }
 
-template <uint Heads, class State, class Coef>
+template <uint Heads, class State, class Coef, uint R>
 kernel void scan(device const bfloat *q [[buffer(0)]], device const bfloat *k [[buffer(1)]],
                  device GdnWyChunk<Coef> *chunks [[buffer(2)]], device const State *stateIn [[buffer(3)]],
                  device State *stateOut [[buffer(4)]], device bfloat *out [[buffer(5)]],
                  constant GDNPrefillParams &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
-                 uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+                 uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint vh = group.x, kh = vh / (Heads / KeyHeads), row0 = group.y * R;
   const ulong state0 = (ulong(vh) * D + row0) * D;
-  threadgroup Coef stateTile[R][D], delta[C][R];
-  threadgroup float response[C][R];
+  // Value rows of delta are contiguous in time for the attention product.
+  threadgroup Coef stateTile[R][D], delta[R][C], deltaTail[C][R];
   // Each SIMD group owns 32 columns of the carried FP32 state. Hold these
   // in the update product's destination layout, including between chunks.
   constexpr auto updateDesc = matmul2d_descriptor(R, 32, C, true, false, false);
   matmul2d<updateDesc, execution_simdgroup> update;
-  auto lhs = tile<R, C>(delta[0], R);
+  auto lhs = tile<R, C>(deltaTail[0], R);
   using Keys = decltype(tile<32, C>(const_cast<device bfloat *>(k), D));
   auto state = update.template get_destination_cooperative_tensor<decltype(lhs), Keys, float>();
   auto upd = update.template get_destination_cooperative_tensor<decltype(lhs), Keys, float>();
@@ -128,7 +128,12 @@ kernel void scan(device const bfloat *q [[buffer(0)]], device const bfloat *k [[
     }
   };
   each([&](ushort e, uint r, uint c) { state[e] = float(stateIn[state0 + r * D + c]); });
-  const uint i0 = (sg / 2) * 16, j0 = (sg % 2) * 16;
+  constexpr uint N = R / 2;
+  const uint i0 = (sg / 2) * 16, j0 = (sg % 2) * N;
+  // Both output products are A @ B^T. Static operand extents supply their
+  // respective K (D or C), while a common descriptor fixes the register layout.
+  constexpr auto outDesc = matmul2d_descriptor(16, N, int(dynamic_extent), false, true, false);
+  matmul2d<outDesc, execution_simdgroup> outputProduct;
   for (uint begin = 0; begin < p.tokens; begin += C) {
     device auto &block = chunks[ulong(begin / C) * Heads + vh];
     each([&](ushort e, uint r, uint c) { stateTile[r][c] = Coef(state[e]); });
@@ -145,28 +150,46 @@ kernel void scan(device const bfloat *q [[buffer(0)]], device const bfloat *k [[
       keys = tail->key[0];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    product<16, 16, D, true>(tile<D, 16>(block.w[i0], D), tile<D, 16>(stateTile[j0], D),
+    auto carried = tile<D, N>(stateTile[j0], D);
+    product<16, N, D, true>(tile<D, 16>(block.w[i0], D), carried,
         [&](uint i, uint j, float dot) {
-          delta[i0 + i][j0 + j] = Coef(float(block.u[i0 + i][row0 + j0 + j]) - dot);
+          const float d = float(block.u[i0 + i][row0 + j0 + j]) - dot;
+          delta[j0 + j][i0 + i] = Coef(d);
+          deltaTail[i0 + i][j0 + j] = Coef(d * block.tail[i0 + i]);
         });
-    // Index both results by coordinates, independent of operand layouts.
-    product<16, 16, D, true>(tile<D, 16>(queries + i0 * stride, stride), tile<D, 16>(stateTile[j0], D),
-        [&](uint i, uint j, float dot) { response[i0 + i][j0 + j] = dot; });
+    auto query = tile<D, 16>(queries + i0 * stride, stride);
+    auto response = outputProduct.template get_destination_cooperative_tensor<decltype(query), decltype(carried), float>();
+    outputProduct.run(query, carried, response);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    product<16, 16, C, false>(tile<C, 16>(block.attention[i0], C), tile<16, C>(delta[0] + j0, R),
-        [&](uint r, uint c, float dot) {
-          const uint i = i0 + r, j = j0 + c;
-          if (begin + i < p.tokens)
-            out[(ulong(begin + i) * Heads + vh) * D + row0 + j] = bfloat(fma(block.prefix[i], response[i][j], dot));
-        });
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint n = tid; n < C * R; n += D)
-      delta[n / R][n % R] = Coef(float(delta[n / R][n % R]) * block.tail[n / R]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto attention = tile<C, 16>(block.attention[i0], C);
+    auto rhsDelta = tile<C, N>(delta[j0], C);
+    auto scores = outputProduct.template get_destination_cooperative_tensor<decltype(attention), decltype(rhsDelta), float>();
+    constexpr bool compact = is_same_v<Coef, bfloat>;
+    static_assert(!compact || is_same_v<decltype(response), decltype(scores)>);
+    if constexpr (!compact) {
+      // Mixed BF16/FP32 and pure FP32 products may distribute elements
+      // differently. Reuse this SIMD group's part of the consumed state tile.
+      response.store(tile<N, 16>(stateTile[i0] + j0, D));
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    outputProduct.run(attention, rhsDelta, scores);
+    for (ushort e = 0; e < scores.get_capacity(); ++e) {
+      if (!scores.is_valid_element(e)) continue;
+      const auto xy = scores.get_multidimensional_index(e);
+      const uint i = i0 + xy[1], j = j0 + xy[0];
+      if (begin + i < p.tokens) {
+        float qState;
+        if constexpr (compact) qState = response[e];
+        else qState = stateTile[i][j];
+        out[(ulong(begin + i) * Heads + vh) * D + row0 + j] = bfloat(fma(block.prefix[i], qState, scores[e]));
+      }
+    }
     auto rhs = tile<32, C>(keys + sg * 32, stride);
     update.run(lhs, rhs, upd);
     each([&](ushort e, uint, uint) { state[e] = fma(block.prefix[C - 1], state[e], upd[e]); });
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Only FP32 still reads stateTile after the delta barrier. For compact
+    // the next chunk's first barrier already fences reuse of both deltas.
+    if constexpr (!compact) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   each([&](ushort e, uint r, uint c) { stateOut[state0 + r * D + c] = State(state[e]); });
 }
@@ -174,16 +197,20 @@ kernel void scan(device const bfloat *q [[buffer(0)]], device const bfloat *k [[
 template <class T> using Prep = void(device const bfloat *, device const bfloat *, device const bfloat *,
     device const float *, device const bfloat *, device GdnWyChunk<T> *, constant GDNPrefillParams &, uint2, uint, uint, uint);
 template <class State, class T> using Scan = void(device const bfloat *, device const bfloat *, device GdnWyChunk<T> *,
-    device const State *, device State *, device bfloat *, constant GDNPrefillParams &, uint2, uint, uint);
+    device const State *, device State *, device bfloat *, constant GDNPrefillParams &, uint2, uint);
 
-#define WY_KERNELS(heads, suffix, T, precision) \
-  template [[host_name("prefill_gdn_wy_prep" suffix precision)]] kernel Prep<T> prep<heads, T>; \
-  template [[host_name("prefill_gdn_wy_scan" suffix precision)]] kernel Scan<float, T> scan<heads, float, T>; \
-  template [[host_name("prefill_gdn_wy_scan" suffix precision "_bf16_state")]] kernel Scan<bfloat, T> scan<heads, bfloat, T>;
-#define WY_HEADS(heads, suffix) WY_KERNELS(heads, suffix, float, "") WY_KERNELS(heads, suffix, bfloat, "_compact")
+#define WY_SCAN(heads, suffix, T, R) \
+  template [[host_name("prefill_gdn_wy_scan" suffix)]] kernel Scan<float, T> scan<heads, float, T, R>; \
+  template [[host_name("prefill_gdn_wy_scan" suffix "_bf16_state")]] kernel Scan<bfloat, T> scan<heads, bfloat, T, R>;
+#define WY_HEADS(heads, suffix) \
+  template [[host_name("prefill_gdn_wy_prep" suffix)]] kernel Prep<float> prep<heads, float>; \
+  template [[host_name("prefill_gdn_wy_prep" suffix "_compact")]] kernel Prep<bfloat> prep<heads, bfloat>; \
+  WY_SCAN(heads, suffix, float, SPLASH_GDN_WY_ROWS) \
+  WY_SCAN(heads, suffix "_compact", bfloat, SPLASH_GDN_WY_ROWS) \
+  WY_SCAN(heads, suffix "_compact_r64", bfloat, SPLASH_GDN_WY_ROWS_R64)
 WY_HEADS(32, "_vh32")
 WY_HEADS(48, "")
 WY_HEADS(64, "_vh64")
 #undef WY_HEADS
-#undef WY_KERNELS
+#undef WY_SCAN
 } // namespace gdn_wy

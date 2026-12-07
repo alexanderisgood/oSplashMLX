@@ -393,15 +393,20 @@ struct Outcome {
   std::vector<std::string> pipelines;
 };
 
-// Replay the same bindings and quantized input on another row geometry.
-ComputeDispatch int8Tile(ComputeDispatch pass, std::string_view suffix) {
-  if (pass.pipelineName.ends_with("_m64")) pass.pipelineName.resize(pass.pipelineName.size() - 4);
-  pass.pipelineName += suffix;
-  const auto &p = *static_cast<const GgufPrefillInt8Params *>(pass.bytes.front().data);
-  const uint32_t height = suffix.empty() ? 32 : 64;
-  const uint32_t tiles = p.column_tiles * ((p.rows + height - 1) / height);
-  pass.threadgroups.y = (tiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK;
-  return pass;
+// Remap just the 8-bit GEMM dispatches. Quantization and the two
+// candidates' buffers, epilogues, and live rows are identical.
+bool wideInt8Dispatches(std::vector<ComputeDispatch> &dispatches) {
+  bool changed = false;
+  for (auto &d : dispatches) {
+    if (!d.pipelineName.starts_with("gguf_prefill_int8_af8g")) continue;
+    const auto &p = *static_cast<const GgufPrefillInt8Params *>(d.bytes.front().data);
+    const uint32_t tiles = p.column_tiles * ((p.rows + 63) / 64);
+    d.pipelineName += "_m64";
+    d.threadgroups.y = (tiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK;
+    d.threadsPerThreadgroup.x = 2 * GGUF_PREFILL_INT8_THREADS;
+    changed = true;
+  }
+  return changed;
 }
 
 // Runs one projection with `plan` over `x` (and `aux`), its split partials first set to `poison`; checks that a spread
@@ -433,16 +438,17 @@ Outcome run(MetalBackend &backend, const Linear &linear, const LinearPlan &plan,
     fail(label + ": a counter is not reset or a write past a buffer");
   Outcome out{o.output.halves(),
               plan.workload().epilogue == LinearEpilogue::GateUp ? o.gate.halves() : std::vector<uint16_t>{}, {}};
-  const auto passes = graph.dispatches();
-  if (std::ranges::any_of(passes, [](const auto &d) {
-        return d.pipelineName.starts_with("gguf_prefill_int8_") && d.pipelineName.ends_with("_m64");
-      })) {
-    std::vector<ComputeDispatch> small(passes.begin(), passes.end());
-    for (auto &d : small)
-      if (d.pipelineName.ends_with("_m64") && d.pipelineName.starts_with("gguf_prefill_int8_")) d = int8Tile(d, "");
-    std::fill_n(static_cast<uint16_t *>(o.output.view.contents()), o.output.bytes / 2, kUnwritten);
-    static_cast<void>(backend.submitCommandAsync(small).wait());
-    if (o.output.halves() != out.output || !o.output.intact()) fail(label + ": M32 and M64 INT8 tiles differ");
+  // Replay large affine 8-bit chunks with four SIMD groups per tile. The
+  // second pair uses the same weights on the next 32 rows. Compare every
+  // byte including the partial last tile and the destination's padding.
+  if (plan.configuration().tile == LinearTile::GgufPrefillInt8 && plan.workload().rows >= 256) {
+    const auto &dispatches = graph.dispatches();
+    std::vector<ComputeDispatch> wide(dispatches.begin(), dispatches.end());
+    if (wideInt8Dispatches(wide)) {
+      std::fill_n(static_cast<uint16_t *>(o.output.view.contents()), o.output.bytes / 2, kUnwritten);
+      static_cast<void>(backend.submitCommandAsync(wide).wait());
+      if (o.output.halves() != out.output || !o.output.intact()) fail(label + ": 64-row INT8 tile differs");
+    }
   }
   for (const ComputeDispatch &dispatch : graph.dispatches()) out.pipelines.push_back(dispatch.pipelineName);
   const uint32_t columns = plan.workload().matrix.outputSize;
@@ -2273,37 +2279,34 @@ void gatherExtents(MetalBackend &backend) {
           "extent and refused one element short");
 }
 
-void compareInt8Tiles(MetalBackend &backend, const Linear &linear, Fmt f, uint32_t n, uint32_t k, uint32_t rows,
-                      bool timing) {
-  const Tensor weights = tensor(backend, f, n, k);
+void timeInt8Tiles(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t n = 12544, k = 2048, rows = 2048;
+  const Tensor weights = tensor(backend, fmtNamed("af8g64"), n, k);
   const Projection p = projection({&weights}, n);
   const auto plan = Linear::plan({{n, k}, rows}, {.tile = LinearTile::GgufPrefillInt8}, FloatOutput::BFloat16);
   const auto x = activations(Inputs::Dense, rows, k);
-  const Operands o(backend, plan, storageRows(x, k, rows, plan.storageRows()), {});
+  const Operands o(backend, plan, storageRows(x, k, rows, rows), {});
   const Scratch scratch(backend, plan.scratchSize());
   CommandGraph graph;
   static_cast<void>(linear.add(graph, o.bindings(plan, scratch), p, plan));
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  const auto &gemm = graph.dispatches().back();
-  const bool wide = f == GGUF_FMT_AF8G64 || f == GGUF_FMT_AF8G128;
-  if (gemm.pipelineName.ends_with("_m64") != wide) fail("wrong production INT8 tile");
   const auto reference = o.output.halves();
-  if (timing) std::cout << fmtName(f) << " " << n << "x" << k << " R" << rows << ", median GPU ms";
-  for (const std::string_view suffix : {"", "_m64", "_m64_4acc"}) {
-    if (!timing && suffix == "_m64_4acc") continue;
-    auto pass = int8Tile(gemm, suffix);
-    std::fill_n(static_cast<uint16_t *>(o.output.view.contents()), o.output.bytes / 2, kUnwritten);
-    static_cast<void>(backend.submitCommandAsync(std::span(&pass, 1)).wait());
-    if (o.output.halves() != reference || !o.output.intact())
-      throw std::runtime_error(pass.pipelineName + " differs at " + std::to_string(rows) + " rows");
-    if (timing) {
-      std::array<double, 7> ms;
-      for (auto &v : ms) v = 1000 * backend.submitCommandAsync(std::span(&pass, 1)).wait().gpuSeconds;
-      std::ranges::sort(ms);
-      std::cout << ", " << (suffix.empty() ? "M32" : suffix == "_m64" ? "M64 (2 acc)" : "M64 (4 acc)") << " " << ms[3];
-    }
+  const auto &gemm = graph.dispatches().back();
+  if (gemm.pipelineName != "gguf_prefill_int8_af8g64_a" || gemm.threadsPerThreadgroup.x != GGUF_PREFILL_INT8_THREADS)
+    throw std::logic_error("expected the production M32 af8g64 tile");
+  std::vector<ComputeDispatch> wide{gemm};
+  if (!wideInt8Dispatches(wide)) throw std::logic_error("expected an af8g64 INT8 tile");
+  std::fill_n(static_cast<uint16_t *>(o.output.view.contents()), o.output.bytes / 2, kUnwritten);
+  static_cast<void>(backend.submitCommandAsync(wide).wait());
+  if (o.output.halves() != reference || !o.output.intact()) throw std::runtime_error("64-row tile differs at 2048 rows");
+  std::array<double, 7> smallMs, wideMs;
+  for (size_t i = 0; i < smallMs.size(); ++i) {
+    smallMs[i] = 1000 * backend.submitCommandAsync(std::span(&gemm, 1)).wait().gpuSeconds;
+    wideMs[i] = 1000 * backend.submitCommandAsync(wide).wait().gpuSeconds;
   }
-  if (timing) std::cout << '\n';
+  std::ranges::sort(smallMs);
+  std::ranges::sort(wideMs);
+  std::cout << "af8g64 12544x2048 R2048 median GPU ms, M32 " << smallMs[3] << ", M64 " << wideMs[3] << '\n';
 }
 
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
@@ -2329,9 +2332,8 @@ int main(int argc, char **argv) {
       MetalBackend backend(argv[1]);
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
       if (timing) {
-        compareInt8Tiles(backend, linear, fmtNamed("af8g64"), 12544, 2048, 2048, true);
-        compareInt8Tiles(backend, linear, fmtNamed("af4g64"), 512, 2048, 2048, true);
-        return failures ? 1 : 0;
+        timeInt8Tiles(backend, linear);
+        return 0;
       }
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;
@@ -2362,10 +2364,6 @@ int main(int argc, char **argv) {
         decodeInt8(backend, linear);
         prefillInt8(backend, linear);
         prefillInt8Edges(backend, linear);
-        if (linear.calibration().projection.prefillInt8)
-          for (const Fmt f : {fmtNamed("af8g64"), fmtNamed("af8g128")})
-            for (const uint32_t rows : {129u, 191u, 256u, 2048u})
-              compareInt8Tiles(backend, linear, f, 128, 256, rows, false);
       }
       if (wants("leading")) leadingInputs(backend, linear);
       if (wants("row-views")) rowViews(backend, linear);

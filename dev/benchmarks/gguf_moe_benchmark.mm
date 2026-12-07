@@ -303,7 +303,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     MoeShape int8Shape = shape;
     int8Shape.int8Experts = true;
     static_cast<void>(time(layers(passes(2048, false), Routing::Random)));
-    printf("  rows | routes per expert | rows per routed expert | staged ms | INT8 M32 ms | INT8 M64 ms | plan\n");
+    printf("  rows | routes per expert | rows per routed expert | staged ms | M32 INT8 (32-row groups) ms | M32 INT8 (64-row groups) ms | plan\n");
     for (const uint32_t rows : {64u, 96u, 128u, 160u, 192u, 256u, 320u, 384u, 512u, 768u, 1024u, 2048u}) {
       const auto seed = local;
       const Layers staged = layers(passes(rows, false), Routing::Random);
@@ -323,7 +323,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
         perExpert += double(rows) * topK / std::max(distinct, 1u) / staged.buffers.size();
       }
       const auto plan = plans.moe(int8Shape, routerFormat, rows, splash::ops::StepKind::Prefill);
-      printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.4f | %s M%u\n", rows, double(rows) * topK / E, perExpert,
+      printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.4f | %s %u-row groups\n", rows, double(rows) * topK / E, perExpert,
              before, m32, m64, plan.configuration().int8Passes ? "INT8" : "staged", plan.tileRows());
     }
     return 0;
