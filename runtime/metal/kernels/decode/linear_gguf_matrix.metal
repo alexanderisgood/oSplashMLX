@@ -16,6 +16,7 @@
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
+#include "metal/kernels/common/hyper_streams.h"
 #include "metal/kernels/common/split_reduce.h"
 
 namespace gguf_matrix {
@@ -102,19 +103,18 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
 
 } // namespace gguf_matrix
 
-// Qwen4's unsplit 16-row af8g64 up tile. Reuse the matrix projection's
-// fragment products, rounding each completed gate to BF16.
-template <bool Stage>
+// An unsplit 16-row up tile for all four streams, rounding each gate to BF16 before mixing.
+template <class F, bool Stage>
 kernel void hyper_up_mix(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
-    device uchar *meta [[buffer(2)]], device const bfloat *normalized [[buffer(3)]], device bfloat *mixed [[buffer(4)]],
-    constant HyperConnectionParams &p [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
+    device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]], device const bfloat *normalized [[buffer(4)]],
+    device bfloat *mixed [[buffer(5)]], constant HyperConnectionParams &p [[buffer(6)]], uint tile [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint K = 256, N = GGUF_COLUMN_COLUMNS, M = kMatrixFragmentRows;
   constexpr uint streams = 4;
   threadgroup bfloat gates[streams][M][N];
   const uint col = tile * N + sg * p.hidden;
   const auto project = [&](auto input) {
-    matrix_sums<FmtAF8G64, 1>(input, K, w0, meta, meta, col, 0, K / 32, 1, nullptr, lane,
+    matrix_sums<F, 1>(input, K, w0, w1, meta, col, 0, K / 32, 1, nullptr, lane,
         [&](ushort, auto elements) { elements([&](uint r, uint c, float v) { gates[sg][r][c] = bfloat(v); }); });
   };
   if constexpr (Stage) {
@@ -128,19 +128,18 @@ kernel void hyper_up_mix(device const bfloat *low [[buffer(0)]], device uchar *w
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < p.rows * N; i += streams * 32) {
     const uint r = i / N, c = i % N;
-    float sum = 0;
-    for (uint s = 0; s < streams; ++s) {
-      const ulong at = (ulong(r) * streams + s) * p.hidden + tile * N + c;
-      sum += float(normalized[at]) * splash_sigmoid(float(gates[s][r][c]));
-    }
-    mixed[ulong(r) * p.hidden + tile * N + c] = bfloat(sum / streams);
+    const ulong base = ulong(r) * streams * p.hidden + tile * N + c;
+    mixed[ulong(r) * p.hidden + tile * N + c] =
+        hyper_mix_value(normalized + base, p, [&](uint s) { return gates[s][r][c]; });
   }
 }
 
-using HyperUpMix = void(device const bfloat *, device uchar *, device uchar *, device const bfloat *, device bfloat *,
-                        constant HyperConnectionParams &, uint, uint, uint, uint);
-template [[host_name("hyper_up_mix_af8g64")]] kernel HyperUpMix hyper_up_mix<false>;
-template [[host_name("hyper_up_mix_af8g64_staged")]] kernel HyperUpMix hyper_up_mix<true>;
+using HyperUpMix = void(device const bfloat *, device uchar *, device uchar *, device uchar *, device const bfloat *,
+                        device bfloat *, constant HyperConnectionParams &, uint, uint, uint, uint);
+template [[host_name("hyper_up_mix_af8g64")]] kernel HyperUpMix hyper_up_mix<FmtAF8G64, false>;
+template [[host_name("hyper_up_mix_af8g64_staged")]] kernel HyperUpMix hyper_up_mix<FmtAF8G64, true>;
+template [[host_name("hyper_up_mix_af6g64")]] kernel HyperUpMix hyper_up_mix<FmtAF6G64, false>;
+template [[host_name("hyper_up_mix_af6g64_staged")]] kernel HyperUpMix hyper_up_mix<FmtAF6G64, true>;
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions, row groups), GGUF_COLUMN_THREADS threads; a row
 // group holds up to 16 F rows (F fragments: _m16, _m32, _m48, _m64), and the input buffer holds as many a row group

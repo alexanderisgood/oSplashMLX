@@ -8,7 +8,8 @@
 //   for bit; a mix whose norm combines the block output before it against
 //   the combine and the norm apart, bit for bit, at 1 to 512 rows; a down
 //   projection that applies the low step against the low step apart, bit for
-//   bit, at 1 to 128 rows;
+//   bit, at 1 to 128 rows. The af6g64 and af8g64 up/mix tiles match the
+//   separate projection and stream mix at the supported row counts through 16;
 // - the PLE gate, its dilated convolution over a history, the history after
 //   a sequence's rows and after a verify step's retained rows, and a decode
 //   capture's fold of a path's first rows;
@@ -539,49 +540,81 @@ void hyperUpMixTest(MetalBackend &backend, bool exact, bool timing = false) {
   std::mt19937 rng(0x48f0);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
   constexpr ops::HyperShape shape{2048, 4, 256};
-  constexpr auto f = gguf_reference::Fmt(GGUF_FMT_AF8G64);
-  const auto planes = gguf_reference::repack(f, gguf_reference::makeNative(f, shape.width(), shape.rank, rng),
-                                             shape.width(), shape.rank, nullptr);
-  ops::BlockWeights weights;
-  weights.segments.push_back(ops::QuantizedSegment::planes(f, shape.width(), shape.rank, upload(backend, planes.w0),
-                                                            {}, upload(backend, planes.meta)));
-  const ops::Projection up(shape.width(), shape.rank, std::move(weights));
-  const auto low = upload(backend, bf16s(randoms(rng, 16 * shape.rank, 1.0F)));
-  const auto normalized = upload(backend, bf16s(randoms(rng, 16 * shape.width(), 1.0F)));
-  const auto gate = scratch(backend, 16 * shape.width() * 2);
-  for (const auto tile : {ops::LinearTile::GgufColumn, ops::LinearTile::GgufMatrix}) {
-    if (tile == ops::LinearTile::GgufMatrix && !linear.calibration().projection.matrixSplits) continue;
-    if (timing && tile != ops::LinearTile::GgufMatrix) continue;
-    const uint32_t maximum = tile == ops::LinearTile::GgufColumn ? GGUF_COLUMN_ROWS : 16;
-    for (uint32_t rows = 1; rows <= maximum; ++rows) {
-      if (timing && rows != 4 && rows != 8 && rows != 16) continue;
-      const auto plan = ops::Linear::plan({{shape.width(), shape.rank}, rows}, {.tile = tile}, ops::FloatOutput::BFloat16);
-      const auto ref = scratch(backend, rows * shape.hidden * 2), fused = scratch(backend, ref.sizeBytes());
-      CommandGraph graph;
-      linear.add(graph, {.input = low, .output = gate}, up, plan);
-      ops::HyperConnection::addMix(graph, normalized, gate, ref, shape, rows);
-      check(ops::HyperConnection::addUpMix(graph, low, up, plan, normalized, fused, shape), "af8g64 up/mix selected");
-      check(graph.dispatches().back().threadsPerThreadgroup.x ==
-                (tile == ops::LinearTile::GgufMatrix ? 128 : GGUF_COLUMN_THREADS), "up/mix launch width");
-      run(backend, graph);
-      check(sameValues(tile == ops::LinearTile::GgufColumn && exact, ref, fused, ref.sizeBytes()), std::string(tile == ops::LinearTile::GgufColumn ? "column" : "matrix") +
-                " af8g64 up/mix parity at " + std::to_string(rows) + " rows");
-      if (timing) {
-        const auto passes = graph.dispatches();
-        auto staged = passes.back();
-        staged.pipelineName = "hyper_up_mix_af8g64_staged";
-        static_cast<void>(backend.submitCommandAsync(std::span(&staged, 1)).wait());
-        check(sameValues(false, ref, fused, ref.sizeBytes()), "staged up/mix parity");
-        const auto time = [&](std::span<const splash::metal::ComputeDispatch> mix) {
-          std::vector<splash::metal::ComputeDispatch> batch;
-          for (uint32_t i = 0; i < 81; ++i) batch.insert(batch.end(), mix.begin(), mix.end());
-          std::array<double, 7> ms;
-          for (double &value : ms) value = 1000 * backend.submitCommandAsync(batch).wait().gpuSeconds;
-          std::sort(ms.begin(), ms.end());
-          return ms[ms.size() / 2];
+  constexpr uint32_t maxRows = 16;
+  const auto low = upload(backend, bf16s(randoms(rng, maxRows * shape.rank, 1.0F)));
+  const auto normalized = upload(backend, bf16s(randoms(rng, maxRows * shape.width(), 1.0F)));
+  const auto gate = scratch(backend, maxRows * shape.width() * 2);
+  for (const auto format : {GGUF_FMT_AF8G64, GGUF_FMT_AF6G64}) {
+    const auto f = gguf_reference::Fmt(format);
+    const auto planes = gguf_reference::repack(f, gguf_reference::makeNative(f, shape.width(), shape.rank, rng),
+                                               shape.width(), shape.rank, nullptr);
+    ops::BlockWeights weights;
+    weights.segments.push_back(ops::QuantizedSegment::planes(
+        format, shape.width(), shape.rank, upload(backend, planes.w0),
+        kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{}, upload(backend, planes.meta)));
+    const ops::Projection up(shape.width(), shape.rank, std::move(weights));
+    for (const auto tile : {ops::LinearTile::GgufColumn, ops::LinearTile::GgufMatrix}) {
+      const bool column = tile == ops::LinearTile::GgufColumn;
+      if (!column && !linear.calibration().projection.matrixSplits) continue;
+      if (timing && column) continue;
+      const uint32_t maximum = column ? GGUF_COLUMN_ROWS : maxRows;
+      const std::string kernel =
+          std::string(column ? "hyper_up_mix_column_" : "hyper_up_mix_") + kQuantFormats[format].name;
+      for (uint32_t rows = 1; rows <= maximum; ++rows) {
+        if (timing && rows != 4 && rows != 8 && rows != 16) continue;
+        const auto plan =
+            ops::Linear::plan({{shape.width(), shape.rank}, rows}, {.tile = tile}, ops::FloatOutput::BFloat16);
+        const auto input = backend.view(low, 0, plan.storageRows() * shape.rank * 2);
+        const auto live = backend.view(normalized, 0, rows * shape.width() * 2);
+        const std::string label = kernel + " at " + std::to_string(rows) + " rows";
+
+        // Compare the padded tail and one guard row as well as every live output.
+        const auto output = [&] {
+          auto buffer = scratch(backend, (plan.storageRows() + 1) * shape.hidden * 2);
+          std::memset(buffer.contents(), 0xFF, buffer.sizeBytes());
+          return buffer;
         };
-        std::cout << "R" << rows << ", median GPU ms for 81 mixes: unfused " << time(passes.first(passes.size() - 1))
-                  << ", direct " << time(passes.last(1)) << ", staged " << time(std::span(&staged, 1)) << '\n';
+        const auto ref = output(), fused = output();
+        CommandGraph graph;
+        linear.add(graph, {.input = input, .output = gate}, up, plan);
+        ops::HyperConnection::addMix(graph, live, gate, ref, shape, rows);
+        splash::test::require(ops::HyperConnection::addUpMix(graph, input, up, plan, live, fused, shape),
+                              label + " refused");
+        const auto passes = graph.dispatches();
+        const auto &direct = passes.back();
+        check(direct.pipelineName == kernel && direct.threadgroups.x == shape.hidden / GGUF_COLUMN_COLUMNS &&
+                  direct.threadgroups.y == 1 && direct.threadgroups.z == 1 &&
+                  direct.threadsPerThreadgroup.x == (column ? GGUF_COLUMN_THREADS : 128),
+              label + " dispatch");
+        run(backend, graph);
+        check(sameValues(column && exact, ref, fused, ref.sizeBytes()), label + " BF16 parity");
+        if (column) continue;
+        if (rows == maxRows - 1) {
+          splash::test::requireExtent(backend, input, input.sizeBytes(), sizeof(uint16_t), "hyper up input",
+              [&](CommandGraph &g, const MetalBuffer &view) {
+                ops::HyperConnection::addUpMix(g, view, up, plan, live, fused, shape);
+              });
+        }
+
+        auto staged = direct;
+        staged.pipelineName += "_staged";
+        staged.buffers[0].buffer = backend.view(low, 0, rows * shape.rank * 2);
+        const auto stagedOutput = output();
+        staged.buffers[5].buffer = stagedOutput;
+        static_cast<void>(backend.submitCommandAsync(std::span(&staged, 1)).wait());
+        check(sameValues(false, ref, stagedOutput, ref.sizeBytes()), label + " staged BF16 parity");
+        if (timing) {
+          const auto time = [&](std::span<const splash::metal::ComputeDispatch> mix) {
+            std::vector<splash::metal::ComputeDispatch> batch;
+            for (uint32_t i = 0; i < 81; ++i) batch.insert(batch.end(), mix.begin(), mix.end());
+            std::array<double, 7> ms;
+            for (double &value : ms) value = 1000 * backend.submitCommandAsync(batch).wait().gpuSeconds;
+            std::sort(ms.begin(), ms.end());
+            return ms[ms.size() / 2];
+          };
+          std::cout << label << ", median GPU ms for 81 mixes: unfused " << time(passes.first(passes.size() - 1))
+                    << ", direct " << time(passes.last(1)) << ", staged " << time(std::span(&staged, 1)) << '\n';
+        }
       }
     }
   }

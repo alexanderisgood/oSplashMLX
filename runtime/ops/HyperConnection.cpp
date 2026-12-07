@@ -37,12 +37,6 @@ void requireLoopShape(HyperShape shape) {
     throw std::invalid_argument("no loop adapter kernel for the shape");
 }
 
-void requireInt8Scratch(const LinearScratch &scratch, uint32_t width, uint32_t storage) {
-  if (width % GGUF_PREFILL_INT8_GROUP) throw std::invalid_argument("incomplete hyper INT8 group");
-  requireBytes(scratch.input, gguf_prefill_int8_table_bytes(width, storage), "hyper INT8 codes");
-  requireBytes(scratch.sums, gguf_prefill_int8_scale_bytes(width, storage), "hyper INT8 scales");
-}
-
 } // namespace
 
 std::string hyperNormKernel(bool quarters, uint32_t hidden, bool combines) {
@@ -84,7 +78,7 @@ PreparedInput HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalB
   // An injecting mix of decode's few rows runs a threadgroup of a quarter per
   // stream each, the rest one of kThreads (kernels/shared/hyper_connection.metal).
   if (layout == LinearInput::PrefillInt8) {
-    requireInt8Scratch(scratch, shape.width(), gguf_prefill_storage_rows(rows));
+    requirePrefillInt8Scratch(scratch, shape.width(), gguf_prefill_storage_rows(rows));
     bindings.push_back(scratch.input);
     bindings.push_back(scratch.sums);
     graph.add(hyperNormKernel(false, shape.hidden, combines) + "_int8", std::move(bindings), hyperParams(shape, rows, injects),
@@ -108,7 +102,7 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
     return {};
   }
   if (layout == LinearInput::PrefillInt8) {
-    requireInt8Scratch(scratch, shape.rank, gguf_prefill_storage_rows(rows));
+    requirePrefillInt8Scratch(scratch, shape.rank, gguf_prefill_storage_rows(rows));
     graph.add("hyper_connection_low_int8", {low, scratch.input, scratch.sums}, hyperParams(shape, rows),
               {rows, 1, 1}, {kThreads, 1, 1});
     return {low, layout};
@@ -134,7 +128,7 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
   if (layout == LinearInput::PrefillInt8) {
     if (!scaleRows) scaleRows = gguf_prefill_storage_rows(rows);
     if (scaleRows < rows) throw std::invalid_argument("short hyper INT8 scale stride");
-    requireInt8Scratch(scratch, shape.hidden, scaleRows);
+    requirePrefillInt8Scratch(scratch, shape.hidden, scaleRows);
     graph.add("hyper_connection_mix_int8", {normalized, gate, mixed, scratch.input, scratch.sums}, HyperMixInt8Params{hyperParams(shape, rows), scaleRows},
               {rows, groups(shape.hidden / 2), 1}, {kThreads, 1, 1});
     return {mixed, layout};
@@ -154,20 +148,24 @@ bool HyperConnection::addUpMix(metal::CommandGraph &graph, metal::MetalBuffer lo
   const auto &segments = up.blocks().segments;
   const auto workload = plan.workload();
   const auto tile = plan.configuration().tile;
-  if (shape.streams != 4 || shape.hidden != 2048 || shape.rank != 256 || !workload.rows || workload.rows > 16 ||
-      (tile != LinearTile::GgufMatrix && tile != LinearTile::GgufColumn) || plan.configuration().splits != 1 ||
+  const bool column = tile == LinearTile::GgufColumn;
+  if (shape.streams != 4 || shape.hidden != 2048 || shape.rank != 256 || !workload.rows ||
+      workload.rows > (column ? GGUF_COLUMN_ROWS : kMatrixFragmentRows) ||
+      (!column && tile != LinearTile::GgufMatrix) || plan.configuration().splits != 1 ||
       workload.epilogue != LinearEpilogue::None || plan.destination() != FloatOutput::BFloat16 ||
       up.rotation || up.planeInputs() || segments.size() != 1 || segments.front().isFloat() ||
-      segments.front().formatId != GGUF_FMT_AF8G64 || segments.front().outputSize != shape.width() ||
+      segments.front().outputSize != shape.width() ||
       up.inputSize != shape.rank || workload.matrix != LinearMatrix{shape.width(), shape.rank}) return false;
   const auto &w = segments.front();
+  if (w.formatId != GGUF_FMT_AF8G64 && w.formatId != GGUF_FMT_AF6G64) return false;
   requireSegmentPlanes(w, "hyper up");
   requireBytes(low, bfloat16Bytes(plan.storageRows(), shape.rank), "hyper up input");
   requireBytes(normalized, bfloat16Bytes(workload.rows, shape.width()), "hyper up normalized");
   requireBytes(mixed, bfloat16Bytes(workload.rows, shape.hidden), "hyper up mix");
-  const auto kernel = tile == LinearTile::GgufColumn ? "hyper_up_mix_column_af8g64" : "hyper_up_mix_af8g64";
-  graph.add(kernel, {low, w.plane0, w.meta, normalized, mixed}, hyperParams(shape, workload.rows),
-            {shape.hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {tile == LinearTile::GgufColumn ? GGUF_COLUMN_THREADS : 4u * 32, 1, 1});
+  const auto kernel = std::string(column ? "hyper_up_mix_column_" : "hyper_up_mix_") + w.name();
+  graph.add(kernel, {low, w.plane0, w.plane1Slot(), w.meta, normalized, mixed}, hyperParams(shape, workload.rows),
+            {shape.hidden / GGUF_COLUMN_COLUMNS, 1, 1},
+            {column ? GGUF_COLUMN_THREADS : shape.streams * 32, 1, 1});
   return true;
 }
 

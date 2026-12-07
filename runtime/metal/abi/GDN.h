@@ -61,6 +61,14 @@ struct GDNGatePrefillParams {
 static_assert(sizeof(GDNGatePrefillParams) == 4,
               "GDN prefill gate parameters are 4 bytes on both sides");
 
+struct GDNGatePrefillInt8Params {
+  uint32_t flags;
+  uint32_t storage_rows;
+  uint32_t row_offset;
+};
+static_assert(sizeof(GDNGatePrefillInt8Params) == 12,
+              "GDN prefill gate int8 parameters are 12 bytes on both sides");
+
 // A decode step leaves its rows on the lane's tape: one layer's holds room
 // for SPLASH_TARGET_VERIFY_ROWS rows and, each field for every row of the
 // lane's block in turn, the rows' convolution inputs ([conv_dim] bf16), their

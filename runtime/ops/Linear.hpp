@@ -304,6 +304,8 @@ enum class LinearInput : uint8_t {
 // tiles that hold the rows (tableTiles), whose padding rows no producer
 // writes.
 void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint32_t width, uint32_t rows);
+// INT8 producers write codes and group-major scales at the consumer's storage stride.
+void requirePrefillInt8Scratch(const LinearScratch &scratch, uint32_t width, uint32_t storage);
 // The kernel name suffix of a producer that writes the `layout` table:
 // "_table16", or none for Plain.
 [[nodiscard]] const char *tableSuffix(LinearInput layout) noexcept;

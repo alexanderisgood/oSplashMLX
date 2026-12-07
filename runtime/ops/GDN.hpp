@@ -6,6 +6,7 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -73,6 +74,12 @@ struct GdnStateStrides final {
   }
 };
 
+struct GdnPrefillInt8Output final {
+  LinearScratch scratch;
+  uint32_t storageRows;
+  uint32_t rowOffset;
+};
+
 struct GdnPrefillBuffers final {
   metal::MetalBuffer packed;
   metal::MetalBuffer convolutionWeights;
@@ -90,6 +97,7 @@ struct GdnPrefillBuffers final {
   metal::MetalBuffer recurrentRows;
   NormWeights mixerNorm;
   metal::MetalBuffer hidden;
+  std::optional<GdnPrefillInt8Output> int8Output{};
 };
 
 // A state a prefill caches after its first `tokens` rows: the codes of its
@@ -180,6 +188,8 @@ public:
   // OSPLASH_GDN_WY accepts 0 or serial, compact, compact64, and 1 or fp32.
   // The sequential scan with fp32 state gives the same result across splits.
   // A bf16 state is rounded at each capture.
+  // With buffers.int8Output the gate writes only the prepared codes and scales,
+  // starting at rowOffset of the batch. buffers.hidden is unused.
   // Without `codes` a capture holds the state as it is.
   static void addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,

@@ -168,12 +168,26 @@ public:
   }
   // A kernel a plan names alone, as a dense projection's (ops::DenseLinear).
   void kernel(const std::string &where, const std::string &name) { names_.try_emplace(name, where); }
-  // An attention plan's split and reduce kernels; the reduce also writes the
-  // out-projection's register-tile table wherever that plan reads one.
+  // The split and all output layouts of the attention plan's reduce.
   void attention(const std::string &where, const AttentionPlan &plan) {
     for (const std::string &name : {plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline(),
-                                    plan.reducePipeline() + tableSuffix(LinearInput::Table16)})
+                                    plan.reducePipeline() + tableSuffix(LinearInput::Table16), plan.reducePipeline() + "_int8"})
       if (!name.empty()) names_.try_emplace(name, where);
+  }
+  // Encode each family's INT8 prefill gate with every norm type its loader accepts.
+  void gdnPrefillGates() {
+    for (const GdnShape &shape : test::familyGdnShapes()) {
+      for (bool float32 : test::familyNorms(shape)) {
+        const auto &b = buffer_;
+        encode("GDN prefill " + std::to_string(shape.packedWidth) + (float32 ? " f32" : " bf16"), true,
+               [&](metal::CommandGraph &graph) {
+                 GdnPrefillBuffers buffers{b, b, b, b, b, b, b, b, b, b, b, b, b, b, {b, float32}, {}};
+                 buffers.int8Output = GdnPrefillInt8Output{{b, b, {}, {}}, gguf_prefill_storage_rows(1), 0};
+                 GDN::addPrefill(graph, backend_, buffers, shape, 1, GdnStateFormat::Float32, GdnHeadOrder::Grouped,
+                                 {}, true, GdnScan::Sequential);
+               });
+      }
+    }
   }
   // A relative attention plan's (ops::RelativeAttention) split and reduce
   // kernels, or a decode plan's single pass, those that write rows plain and
@@ -575,6 +589,7 @@ struct BlockFormats final {
 struct MoeFormatSet final {
   std::string name;
   std::vector<BlockFormats> blocks;
+  bool prefillOnly = false;
 };
 std::vector<MoeFormatSet> moeFormatSets() {
   constexpr uint32_t f32 = QuantizedSegment::kFloat32;
@@ -588,14 +603,14 @@ std::vector<MoeFormatSet> moeFormatSets() {
   sets.push_back({"router-mixed", {{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, f32},
                                    {GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_BF16},
                                    {GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_BF16}}});
-  // Experts of MLX 4 and 5 bits take the int8 prefill passes where the
+  // Experts of MLX 4, 5 and 6 bits take the int8 prefill passes where the
   // device's plans run int8 activations and the family's routing has them
   // (moeInt8Experts); MLX 3-bit ones (Flint's), Q8_0 ones (which the dense
   // projections' int8 tile takes) and 4-bit experts beside other shared
   // experts keep the staged passes.
-  for (const uint32_t format : {GGUF_FMT_AF3G64, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q80})
-    sets.push_back(
-        {formatName(format), std::vector<BlockFormats>(4, {format, format, format, format, GGUF_FMT_AF8G64})});
+  for (const uint32_t format : {GGUF_FMT_AF3G64, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF6G64, GGUF_FMT_Q80})
+    sets.push_back({formatName(format), std::vector<BlockFormats>(4, {format, format, format, format, GGUF_FMT_AF8G64}),
+                    format == GGUF_FMT_AF6G64});
   sets.push_back({"af4g64-shared-q8_0", std::vector<BlockFormats>(4, {GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64,
                                                                       GGUF_FMT_Q80, GGUF_FMT_AF8G64})});
   return sets;
@@ -633,7 +648,7 @@ std::pair<uint32_t, bool> routerFormatOf(const MoeShape &shape, const std::vecto
 }
 
 // moeInt8Experts takes the routings the int8 passes compile alone: a block
-// whose six expert tensors, its shared slots' too, are af4g64 takes them
+// whose six expert tensors, its shared slots' too, are af4g64 or af6g64 takes them
 // under every MoE family's routing but Inkling-2-Mini's (no shared expert, a
 // softcapped SwiGLU), and a block of Q8_0 under none.
 void int8ExpertRoutings() {
@@ -642,13 +657,16 @@ void int8ExpertRoutings() {
     const MoeShape shape = family.moeBlockShape();
     const std::string name(family.family);
     const uint32_t h = shape.hiddenSize, n = shape.expertIntermediateSize, slots = shape.experts;
-    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_Q80}) {
+    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_AF6G64, GGUF_FMT_Q80}) {
       BlockMoeWeights block;
       block.gate = {segment(format, slots * n, h), segment(format, n, h)};
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
+      const bool takes = format != GGUF_FMT_Q80 && name != "Inkling-2-Mini";
+      MoeShape partial = shape;
+      partial.expertIntermediateSize -= 32;
+      test::require(!moeInt8Experts(partial, blocks), name + " accepted a partial INT8 intermediate group");
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
@@ -708,18 +726,19 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
       MoeShape shape = family.moeBlockShape();
       const auto [routerFormat, int8Experts] = routerFormatOf(shape, moeBlocks(shape, set));
       shape.int8Experts = int8Experts;
-      Group &decode = golden.group(name, "moe-decode", f);
+      if (!set.prefillOnly) {
+        Group &decode = golden.group(name, "moe-decode", f);
+        for (uint32_t lanes = 1; lanes <= SPLASH_DEFAULT_LANES; ++lanes)
+          decode.add(set.name + " lanes " + std::to_string(lanes) + ": " +
+                     attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 8, StepKind::Decode)); }));
+        // A verify block per lane, up to eight lanes' 128 rows, uses decode plans.
+        Group &step = golden.group(name, "moe-decode-step", f);
+        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
+          step.add(set.name + " lanes " + std::to_string(lanes) + ": " +
+                   attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 16, StepKind::Decode)); }));
+      }
       Group &prefill = golden.group(name, "moe-prefill", f);
       Group &workspace = golden.group(name, "moe-workspace", f);
-      for (uint32_t lanes = 1; lanes <= SPLASH_DEFAULT_LANES; ++lanes)
-        decode.add(set.name + " lanes " + std::to_string(lanes) + ": " +
-                   attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 8, StepKind::Decode)); }));
-      // A decode step of a verify block a lane, up to eight lanes' 128 rows,
-      // planned as a decode step: no int8 passes.
-      Group &step = golden.group(name, "moe-decode-step", f);
-      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
-        step.add(set.name + " lanes " + std::to_string(lanes) + ": " +
-                 attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 16, StepKind::Decode)); }));
       for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 16)
         prefill.add(set.name + " rows " + std::to_string(rows) + ": " +
                     attempt([&] { return describe(plans.moe(shape, routerFormat, rows, StepKind::Prefill)); }));
@@ -1480,6 +1499,7 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
+  if (library) library->gdnPrefillGates();
   for (const auto [family, cores] : kDevices) {
     const std::string name = std::to_string(family) + "," + std::to_string(cores);
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -1589,7 +1609,7 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";
     int8ExpertRoutings();
-    std::cout << "PASS kernel selection: the int8 expert passes take af4g64 experts under the routings they compile "
+    std::cout << "PASS kernel selection: the int8 expert passes take af4g64 and af6g64 experts under the routings they compile "
                  "alone, Q8_0 ones under none\n";
     narrowMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "

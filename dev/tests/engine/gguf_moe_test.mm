@@ -923,6 +923,42 @@ double int8ActivationError(const float *x, const float *w, uint32_t K) {
   return error;
 }
 
+// Run the original 32-column BF16 gate/up on the same grouped input, quantize its rows
+// separately, and replay down on those bytes. Keep the BF16 rows for the fp64 checks.
+MetalBuffer int8Reference(MetalBackend &backend, const CommandGraph &graph, const MoePlan &plan,
+                          const MoeScratch &scratch, const std::string &label) {
+  const uint32_t routes = plan.rows() * kRoutes;
+  const uint64_t codeBytes = gguf_prefill_int8_table_bytes(kIntermediate, routes);
+  const uint64_t scaleBytes = gguf_prefill_int8_scale_bytes(kIntermediate, routes);
+  const auto plain = zeros(backend, codeBytes * 2, "reference SwiGLU");
+  const auto packed = zeros(backend, codeBytes + scaleBytes, "reference down input");
+  const auto down = zeros(backend, uint64_t{routes} * kHidden * 2, "reference down output");
+  const auto &passes = graph.dispatches();
+  const auto gatePass = std::ranges::find(passes, "moe_expert_int8_gate_up", &ComputeDispatch::pipelineName);
+  require(gatePass != passes.end() && gatePass + 1 != passes.end() &&
+              (gatePass + 1)->pipelineName == "moe_expert_int8_down", label + ": INT8 passes must be adjacent");
+  ComputeDispatch gate = *gatePass;
+  gate.pipelineName = "gguf_moe_test_int8_gate_up";
+  gate.buffers[9].buffer = plain;
+  gate.indirectThreadgroups = {};
+  gate.threadgroups = {2 * gate.threadgroups.x, *static_cast<const uint32_t *>(scratch.tileCount.contents()), 1};
+  gate.threadsPerThreadgroup = {64, 1, 1};
+
+  CommandGraph quantize;
+  splash::ops::addGgufPrefillInt8Quantize(quantize, plain, backend.view(packed, 0, codeBytes),
+                                           backend.view(packed, codeBytes, scaleBytes), kIntermediate, routes, routes);
+  ComputeDispatch referenceDown = *(gatePass + 1);
+  referenceDown.buffers[0].buffer = packed;
+  referenceDown.buffers[5].buffer = down;
+  const std::array reference{gate, quantize.dispatches().front(), referenceDown};
+  (void)backend.submitCommandAsync(reference).wait();
+  require(!std::memcmp(packed.contents(), scratch.expertIntermediate.contents(), packed.sizeBytes()),
+          label + ": fused SwiGLU codes or scales differ from BF16 plus standalone quantization");
+  require(!std::memcmp(down.contents(), scratch.expertOutput.contents(), down.sizeBytes()),
+          label + ": fused INT8 down differs from the unfused passes");
+  return plain;
+}
+
 // Check the fused gate/up and down against the fp64 model, including activation quantization
 // error on the INT8 tile. Return the output rows and the tile kinds of their routes.
 MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan &plan,
@@ -939,7 +975,9 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
   const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
   const auto *routeRows = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
-  const auto *intermediate = static_cast<const __bf16 *>(b.moe.scratch.expertIntermediate.contents());
+  const MetalBuffer plain = plan.configuration().int8Passes ? int8Reference(backend, graph, plan, b.moe.scratch, label)
+                                                            : b.moe.scratch.expertIntermediate;
+  const auto *intermediate = static_cast<const __bf16 *>(plain.contents());
   const auto *down = static_cast<const __bf16 *>(b.moe.scratch.expertOutput.contents());
   const auto *output = static_cast<const __bf16 *>(b.moe.output.contents());
   const uint32_t tiles = *static_cast<const uint32_t *>(b.moe.scratch.tileCount.contents());
@@ -1307,7 +1345,7 @@ void bufferExtents(MetalBackend &backend) {
                         });
 }
 
-// The int8 passes (MoeConfig::int8Passes) of a block whose six projections are one format: af4g64 and af5g64, which
+// The int8 passes (MoeConfig::int8Passes) of a block whose six projections are one format: af4g64, af5g64 and af6g64, which
 // the passes take (quant_moe_int8_format, and so moeInt8Experts for the block), run them, each pass inside the int8
 // rule's interval, a row's result the same in every chunk (its codes and sums depend on its own inputs alone); af3g64,
 // which the int8 tile does not take, and Q8_0, which it takes for dense projections alone, keep the staged passes,
@@ -1334,12 +1372,13 @@ int int8Experts(MetalBackend &backend) {
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
-  const Fmt af4 = fmtNamed("af4g64"), af5 = fmtNamed("af5g64"), af8 = fmtNamed("af8g128");
+  const Fmt af4 = fmtNamed("af4g64"), af5 = fmtNamed("af5g64"), af6 = fmtNamed("af6g64"), af8 = fmtNamed("af8g128");
   std::vector<std::array<Fmt, 6>> cases;
-  for (Fmt format : {af4, af5, fmtNamed("q80"), fmtNamed("af3g64")})
+  for (Fmt format : {af4, af5, af6, fmtNamed("q80"), fmtNamed("af3g64")})
     cases.push_back({format, format, format, format, format, format});
   cases.push_back({af4, af4, af4, af8, af8, af8});
   cases.push_back({af5, af4, af5, af8, fmtNamed("af8g64"), af4});
+  cases.push_back({af6, af6, af6, af8, af8, af8});
   for (const auto &formats : cases) {
     const Fmt f = formats.front();
     const Model m = makeModel(backend, kShape, formats);
@@ -2099,21 +2138,23 @@ void mixedInt8Selection() {
   MoeShape shape{.hiddenSize = 2048, .experts = 256, .expertsPerToken = 8, .expertIntermediateSize = 512};
   BlockMoeWeights weights{};
   const BlockMoeWeights *block = &weights;
-  for (auto *projection : {&weights.gate, &weights.up, &weights.down}) {
-    projection->routed.formatId = GGUF_FMT_AF4G64;
-    projection->shared.formatId = GGUF_FMT_AF8G128;
-  }
-  shape.int8Experts = moeInt8Experts(shape, {&block, 1});
   DeviceCapabilities device;
   device.appleGpuFamily = 10;
   device.gpuCoreCount = 20;
   device.memoryBytesPerSecond = 290'700'000'000;
   const auto calibration = KernelCalibration::of(device);
-  const auto plan = selectMoe(calibration, Int8Activations::On, StepKind::Prefill, shape, GGUF_FMT_AF8G64, 2048);
-  require(plan.int8Passes && plan.expertTile == MoeExpertTile::M64, "mixed affine checkpoint missed 64-row INT8 grouping");
+  for (const auto format : {GGUF_FMT_AF4G64, GGUF_FMT_AF6G64}) {
+    for (auto *projection : {&weights.gate, &weights.up, &weights.down}) {
+      projection->routed.formatId = format;
+      projection->shared.formatId = GGUF_FMT_AF8G128;
+    }
+    shape.int8Experts = moeInt8Experts(shape, {&block, 1});
+    const auto plan = selectMoe(calibration, Int8Activations::On, StepKind::Prefill, shape, GGUF_FMT_AF8G64, 2048);
+    require(plan.int8Passes && plan.expertTile == MoeExpertTile::M64, "mixed affine checkpoint missed 64-row INT8 grouping");
+  }
   weights.up.shared.formatId = GGUF_FMT_Q80;
   require(!moeInt8Experts(shape, {&block, 1}), "unsupported shared up projection took the INT8 tile");
-  std::cout << "PASS mixed af4g64/af8g128 MoE selection on Apple10\n";
+  std::cout << "PASS af4g64 and af6g64 routed experts with af8g128 shared experts on Apple10\n";
 }
 
 int main(int argc, const char *argv[]) {

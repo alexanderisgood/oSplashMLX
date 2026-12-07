@@ -147,8 +147,20 @@ void moe() {
                              .sharedSlices = 2,
                              .sharedGate = false};
   for (const MoeShape shape : {MoeShape{256, 8, 2, 512}, MoeShape{2048, 256, 8, 512}, kSlices}) {
-    for (uint32_t rows = 1; rows <= 2048; ++rows)
-      checkMoe(MoE::plan(shape, rows, {MoeExpertTile::M32}).workspace(), shape, rows, 32);
+    for (uint32_t rows = 1; rows <= 2048; ++rows) {
+      const auto plain = MoE::plan(shape, rows, {MoeExpertTile::M32}).workspace();
+      checkMoe(plain, shape, rows, 32);
+      const auto int8 = MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M32, .int8Passes = true}).workspace();
+      const uint32_t routes = rows * shape.routesPerToken();
+      const uint64_t scales = moe_int8_scales_offset(shape.expertIntermediateSize, routes);
+      require(scales == uint64_t{routes} * shape.expertIntermediateSize && scales % 16 == 0 &&
+                  scales + gguf_prefill_int8_scale_bytes(shape.expertIntermediateSize, routes) <=
+                      int8.expertIntermediateBytes &&
+                  int8.expertIntermediateBytes == plain.expertIntermediateBytes &&
+                  int8.groupedCodesBytes == gguf_prefill_int8_table_bytes(shape.hiddenSize, routes) &&
+                  int8.groupedScalesBytes == gguf_prefill_int8_scale_bytes(shape.hiddenSize, routes),
+              "packed INT8 intermediate or gathered input does not fit its workspace");
+    }
     const auto single = MoE::plan(shape, 8, {MoeExpertTile::M8}).workspace();
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const auto workspace = MoE::plan(shape, lanes * 8, {MoeExpertTile::M8}).workspace();

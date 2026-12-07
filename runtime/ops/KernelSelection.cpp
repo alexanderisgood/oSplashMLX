@@ -441,7 +441,8 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   // The INT8 gate/up tile uses SiLU. The routed experts and shared slices
   // specialize their own formats for each projection.
   const CompiledMoeRouting *routing = shape.compiledRouting();
-  if (!routing || !routing->activationSuffix.empty())
+  if (!shape.expertIntermediateSize || shape.expertIntermediateSize % GGUF_TILE_COLUMNS ||
+      !routing || !routing->activationSuffix.empty())
     return false;
   const auto takes = [&](const BlockExpertProjection &p) {
     return quant_moe_int8_format(p.routed.formatId) &&
@@ -480,7 +481,7 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // A chunk's experts run the int8 passes where its dense projections run the
 // int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
 // on, Apple10 and Apple11; more rows than the decode tiles' 64) and the
-// blocks' experts take the passes (MoeShape::int8Experts: af4g64 or af5g64,
+// blocks' experts take the passes (MoeShape::int8Experts: af4g64, af5g64 or af6g64,
 // not Q8_0, which the dense tile alone takes), once its routes average
 // kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives
 // the passes' cost, not the chunk's rows. Below it the int8 passes are not

@@ -221,6 +221,12 @@ struct MoeInt8ExpertParams {
 
 static_assert(sizeof(MoeInt8ExpertParams) == 24, "MoE int8 expert parameters are 24 bytes on both sides");
 
+// The gate/up output stores codes followed by float2 scales. Each route has
+// whole 64-column groups, so the end of the codes is already 16-byte aligned.
+inline constexpr uint64_t moe_int8_scales_offset(uint32_t width, uint32_t routes) {
+  return gguf_prefill_int8_table_bytes(width, routes);
+}
+
 // moe_gather_int8: the grouped rows' codes and scales from the chunk's
 // (rows of input_size codes, scales [input_size / 64][rows]).
 struct MoeGatherInt8Params {

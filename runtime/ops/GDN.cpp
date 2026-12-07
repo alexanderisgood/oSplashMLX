@@ -180,7 +180,13 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
   requireBytes(buffers.recurrentIn, recurrentBytes(shape, state), "GDN recurrent state");
   requireBytes(buffers.recurrentOut, recurrentBytes(shape, state), "GDN next recurrent state");
   requireBytes(buffers.recurrentRows, valueRows, "GDN recurrent row");
-  requireBytes(buffers.hidden, valueRows, "GDN hidden");
+  if (const auto &out = buffers.int8Output) {
+    if (uint64_t{out->rowOffset} + tokens > out->storageRows)
+      throw std::invalid_argument("GDN INT8 output rows exceed the storage stride");
+    requirePrefillInt8Scratch(out->scratch, valueWidth(shape), out->storageRows);
+  } else {
+    requireBytes(buffers.hidden, valueRows, "GDN hidden");
+  }
   // One layer's codes (ops::StateCodec), or its state as it is.
   const StateCodecShape codec{1,
                               shape.valueHeads * shape.headDimension,
@@ -259,6 +265,13 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
     convolution = convolutionOut;
     recurrent = recurrentOut;
     begin = end;
+  }
+  if (const auto &out = buffers.int8Output) {
+    graph.add(gate + "_int8", {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer,
+                               out->scratch.input, out->scratch.sums},
+              GDNGatePrefillInt8Params{headFlags(shape, order), out->storageRows, out->rowOffset},
+              {uint64_t{tokens} * shape.valueHeads, 1, 1}, {128, 1, 1});
+    return;
   }
   graph.add(gate, {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, buffers.hidden},
             GDNGatePrefillParams{headFlags(shape, order)}, {uint64_t{tokens} * shape.valueHeads, 1, 1},

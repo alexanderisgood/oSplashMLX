@@ -380,6 +380,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   // the packed rows', the table's and the sums' bindings, of which it reads
   // nothing.
   const bool last = output.output == AttentionOutput::Last, table = output.input != LinearInput::Plain;
+  const bool int8 = output.input == LinearInput::PrefillInt8;
+  if (last && int8) throw std::invalid_argument("INT8 attention output requires every row");
   for (const AttentionPlan::Sequence &sequence : planned)
     if (last && sequence.firstTile + 1 != kv::attentionTiles(sequence.rows))
       throw std::invalid_argument("an attention of each sequence's last row takes the plan of its last tiles");
@@ -388,11 +390,12 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   const uint32_t outputRows = last ? static_cast<uint32_t>(sequences.size()) : rows.rows;
   if (kernel.gated) requireBytes(output.packed, gateBytes(rows.rows, kernel), "attention gate");
   requireBytes(output.hidden, uint64_t{outputRows} * width * 2, "attention hidden");
-  if (table) requireTableScratch(output.scratch, output.input, width, outputRows);
+  if (int8) requirePrefillInt8Scratch(output.scratch, width, gguf_prefill_storage_rows(outputRows));
+  else if (table) requireTableScratch(output.scratch, output.input, width, outputRows);
   const metal::MetalBuffer &gates = kernel.gated ? output.packed : output.hidden;
   const metal::MetalBuffer &tableInput = table ? output.scratch.input : output.hidden;
   const metal::MetalBuffer &tableSums = table ? output.scratch.sums : output.hidden;
-  const std::string reducePipeline = std::string(plan.reducePipeline()) + tableSuffix(output.input);
+  const std::string reducePipeline = std::string(plan.reducePipeline()) + (int8 ? "_int8" : tableSuffix(output.input));
   const AttentionWorkspace workspace = plan.workspace();
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");

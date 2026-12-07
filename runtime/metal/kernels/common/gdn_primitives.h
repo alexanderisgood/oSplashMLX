@@ -106,26 +106,19 @@ inline uint gdn_output_head(uint head, bool tiled) {
 }
 
 // Gated RMSNorm of the recurrent row of one task (token, value head), one
-// thread per dimension, stored at the head's output position. Prefill
+// thread per dimension, rounded to BF16 before either output layout. Prefill
 // dispatches one task per threadgroup; decode runs gdn_decode_gate, which
 // reproduces these rows bitwise. The norm weights are read in their stored
 // type W: bfloat for an MLX target's, float for a GGUF's F32 norms.
-template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint PackedWidth, class W>
-inline void
-gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed,
-               device const W *norm_weight, device bfloat *hidden, uint task,
-               bool tiled, threadgroup float *scratch, uint thread_index,
-               uint lane, uint simd_group, bool sigmoid_gate = false) {
+template <uint ValueHeads, uint HeadDim, uint ConvDim, uint PackedWidth, class W>
+inline bfloat gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed,
+                             device const W *norm_weight, uint task, uint flags,
+                             threadgroup float *scratch, uint thread_index, uint lane, uint simd_group) {
   constexpr uint Simdgroups = 4, ZOffset = ConvDim;
   static_assert(HeadDim == Simdgroups * 32, "one thread per dimension");
   uint token = task / ValueHeads;
   uint head = task % ValueHeads;
   ulong base = ulong(task) * HeadDim;
-  ulong hidden_base =
-      (ulong(token) * ValueHeads +
-       gdn_output_head<KeyHeads, ValueHeads>(head, tiled)) *
-      HeadDim;
   float value = float(recurrent[base + thread_index]);
   const float inverse = rms_inverse_of_sums<Simdgroups>(
       value * value, HeadDim, scratch, thread_index, lane, simd_group);
@@ -134,6 +127,6 @@ gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed,
   float gate = float(packed[token * PackedWidth + ZOffset + head * HeadDim +
                             thread_index]);
   // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
-  float gated = sigmoid_gate ? splash_sigmoid(gate) : splash_silu(gate);
-  hidden[hidden_base + thread_index] = bfloat(float(normalized) * gated);
+  float gated = (flags & GDN_SIGMOID_GATE) ? splash_sigmoid(gate) : splash_silu(gate);
+  return bfloat(float(normalized) * gated);
 }

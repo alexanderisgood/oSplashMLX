@@ -1,6 +1,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/gdn_primitives.h"
+#include "metal/kernels/common/prefill_int8_write.h"
 #include "metal/kernels/common/rms_inverse.h"
 
 constant constexpr uint GdnScanBlock = 16;
@@ -309,23 +310,52 @@ GDN_PREPARE_PREFILL_ENTRY(prefill_gdn_prepare_p16512, 16, 48, 128, 10240, 16512)
 #undef GDN_PREPARE_PREFILL_ENTRY
 
 // W: the norm weights' stored type (float: a GGUF's F32 norms, _f32).
-#define GDN_GATE_PREFILL_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim,  \
-                               PackedWidth, W)                                \
-  kernel void Name(                                                           \
-      device const bfloat *recurrent [[buffer(0)]],                           \
-      device const bfloat *packed [[buffer(1)]],                              \
-      device const W *norm_weight [[buffer(2)]],                              \
-      device bfloat *hidden [[buffer(3)]],                                    \
-      constant GDNGatePrefillParams &params [[buffer(4)]],                    \
-      uint task [[threadgroup_position_in_grid]],                             \
-      uint thread_index [[thread_index_in_threadgroup]],                      \
-      uint lane [[thread_index_in_simdgroup]],                                \
-      uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
-    threadgroup float reductions[4];                                          \
-    gdn_gate_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth>(      \
-        recurrent, packed, norm_weight, hidden, task,                         \
-        (params.flags & GDN_TILED_HEADS) != 0, reductions, thread_index,      \
-        lane, simd_group, (params.flags & GDN_SIGMOID_GATE) != 0);            \
+#define GDN_GATE_PREFILL_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim,                            \
+                               PackedWidth, W)                                                          \
+  kernel void Name(                                                                                     \
+      device const bfloat *recurrent [[buffer(0)]],                                                     \
+      device const bfloat *packed [[buffer(1)]],                                                        \
+      device const W *norm_weight [[buffer(2)]],                                                        \
+      device bfloat *hidden [[buffer(3)]],                                                              \
+      constant GDNGatePrefillParams &params [[buffer(4)]],                                              \
+      uint task [[threadgroup_position_in_grid]],                                                       \
+      uint thread_index [[thread_index_in_threadgroup]],                                                \
+      uint lane [[thread_index_in_simdgroup]],                                                          \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                                             \
+    threadgroup float reductions[4];                                                                    \
+    const uint head = gdn_output_head<KeyHeads, ValueHeads>(                                            \
+        task % ValueHeads, params.flags & GDN_TILED_HEADS);                                             \
+    const bfloat value = gdn_gate_phase<ValueHeads, HeadDim, ConvDim, PackedWidth>(                     \
+        recurrent, packed, norm_weight, task, params.flags, reductions, thread_index, lane, simd_group); \
+    hidden[(ulong(task / ValueHeads) * ValueHeads + head) * HeadDim + thread_index] = value;            \
+  }                                                                                                     \
+  kernel void Name##_int8(                                                                              \
+      device const bfloat *recurrent [[buffer(0)]],                                                     \
+      device const bfloat *packed [[buffer(1)]],                                                        \
+      device const W *norm_weight [[buffer(2)]],                                                        \
+      device char *codes [[buffer(3)]],                                                                 \
+      device float2 *scales [[buffer(4)]],                                                              \
+      constant GDNGatePrefillInt8Params &params [[buffer(5)]],                                          \
+      uint task [[threadgroup_position_in_grid]],                                                       \
+      uint thread_index [[thread_index_in_threadgroup]],                                                \
+      uint lane [[thread_index_in_simdgroup]],                                                          \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                                             \
+    threadgroup float reductions[4];                                                                    \
+    const uint head = gdn_output_head<KeyHeads, ValueHeads>(                                            \
+        task % ValueHeads, params.flags & GDN_TILED_HEADS);                                             \
+    const bfloat value = gdn_gate_phase<ValueHeads, HeadDim, ConvDim, PackedWidth>(                     \
+        recurrent, packed, norm_weight, task, params.flags, reductions, thread_index, lane, simd_group); \
+    threadgroup bfloat row_out[HeadDim];                                                                \
+    row_out[thread_index] = value;                                                                      \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                    \
+    constexpr uint Size = GGUF_PREFILL_INT8_GROUP;                                                      \
+    if (simd_group < HeadDim / Size) {                                                                  \
+      const uint row = params.row_offset + task / ValueHeads;                                           \
+      const uint group = head * (HeadDim / Size) + simd_group;                                          \
+      prefill_int8_write(row_out[simd_group * Size + lane], row_out[simd_group * Size + 32 + lane], lane, \
+                         codes + (ulong(row) * ValueHeads * HeadDim + group * Size),                    \
+                         scales + ulong(group) * params.storage_rows + row);                            \
+    }                                                                                                   \
   }
 
 GDN_GATE_PREFILL_ENTRY(prefill_gdn_gate, 16, 48, 128, 10240, 16640, bfloat)

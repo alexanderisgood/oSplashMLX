@@ -155,6 +155,12 @@ uint64_t tableSumsBytes(LinearInput layout, uint32_t width, uint64_t rows) noexc
                                         : 0;
 }
 
+void requirePrefillInt8Scratch(const LinearScratch &scratch, uint32_t width, uint32_t storage) {
+  if (width % GGUF_PREFILL_INT8_GROUP) throw std::invalid_argument("incomplete prefill INT8 group");
+  requireBytes(scratch.input, gguf_prefill_int8_table_bytes(width, storage), "prefill INT8 codes");
+  requireBytes(scratch.sums, gguf_prefill_int8_scale_bytes(width, storage), "prefill INT8 scales");
+}
+
 void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint32_t width, uint32_t rows) {
   if (layout == LinearInput::Plain || !rows || width % 64)
     throw std::invalid_argument("invalid linear table geometry");

@@ -68,7 +68,7 @@ struct HyperConnection final {
   static PreparedInput addMix(metal::CommandGraph &graph, metal::MetalBuffer normalized, metal::MetalBuffer gate,
                               metal::MetalBuffer mixed, HyperShape shape, uint32_t rows, LinearScratch scratch = {},
                               LinearInput layout = LinearInput::Plain, uint32_t scaleRows = 0);
-  // Encode an unsplit af8g64 column or matrix projection and plain four-stream mix together if supported.
+  // Encode an unsplit af6g64 or af8g64 up projection and plain four-stream mix together if supported.
   static bool addUpMix(metal::CommandGraph &graph, metal::MetalBuffer low, const Projection &up,
                        const LinearPlan &plan, metal::MetalBuffer normalized, metal::MetalBuffer mixed, HyperShape shape);
   // Every stream plus the block's output scaled by the stream's injection

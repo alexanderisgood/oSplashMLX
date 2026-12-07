@@ -1103,7 +1103,7 @@ void checkOutputRows(metal::MetalBackend &backend) {
   constexpr uint32_t kWidth = kQueryHeads * kHeadDimension;
   for (const bool lanesOfEight : {false, true}) {
     const uint32_t lanes = lanesOfEight ? 3 : 1, rows = lanesOfEight ? kLaneRows : 37;
-    const Case data = makeCase(backend, kv::Format::Int8, false, kWindowed, lanes, rows,
+    const Case data = makeCase(backend, kv::Format::Int8, false, lanesOfEight ? kWhole : kWindowed, lanes, rows,
                                lanesOfEight ? std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH>{0, 505, 4097, 0}
                                             : std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH>{600, 0, 0, 0});
     const Staging staging = stage(backend, data, 0, rows, lanesOfEight ? kPageTokens : 64);
@@ -1152,6 +1152,14 @@ void checkOutputRows(metal::MetalBackend &backend) {
     const auto *sums = contents<float>(scratch.sums), *preparedSums = contents<float>(expected.sums);
     require(std::equal(sums, sums + scratch.sums.sizeBytes() / sizeof(float), preparedSums),
             "the table reduce's sums differ from its rows' preparation");
+    const auto int8 = test::prefillInt8Scratch(backend, kWidth, outputRows);
+    require(attend(plan, {{}, tabled, ops::AttentionOutput::Every, int8, ops::LinearInput::PrefillInt8}) ==
+                std::pair{reduce + "_int8", ops::LinearInput::PrefillInt8}, "expected INT8 sink reduce");
+    test::checkPrefillInt8(backend, staging.output, int8, kWidth, outputRows);
+    rejects([&] {
+      (void)attend(ops::PagedAttention::lastTiles(plan), {{}, last, ops::AttentionOutput::Last, int8,
+                                                         ops::LinearInput::PrefillInt8});
+    }, "requires every row", "INT8 last-row attention was accepted");
   }
   std::cout << "ungated output rows: every row, last rows and Table16 of a chunk and of lanes PASS\n";
 }

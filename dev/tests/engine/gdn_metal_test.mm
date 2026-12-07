@@ -11,6 +11,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
 
+#include "LinearInputReference.hpp"
 #include "LinearNumerics.hpp"
 #include "NormReference.hpp"
 #include "StateCodecReference.hpp"
@@ -202,6 +203,38 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
     return static_cast<float>(1.0 + 0.2 * random.gauss());
   });
   return buffers;
+}
+
+// Each sequence gates its own slice of packed and recurrent rows into one batch's scratch.
+void checkInt8Gate(MetalBackend &backend, GdnShape shape, bool float32) {
+  const uint32_t width = shape.valueHeads * shape.headDimension;
+  for (const auto &lengths : {std::vector{5u}, std::vector{3u, 2u}}) {
+    constexpr uint32_t rows = 5, storage = gguf_prefill_storage_rows(rows);
+    const auto plain = shared(backend, rows * width * 2, "batch hidden");
+    const auto actual = splash::test::prefillInt8Scratch(backend, width, rows);
+    std::vector<GdnPrefillBuffers> sequences;
+    for (uint32_t tokens : lengths) sequences.push_back(randomPrefill(backend, shape, tokens, float32));
+    for (bool sigmoid : {false, true}) {
+      shape.sigmoidGate = sigmoid;
+      for (auto order : {GdnHeadOrder::Grouped, GdnHeadOrder::Tiled}) {
+        CommandGraph graph;
+        uint32_t offset = 0;
+        for (size_t i = 0; i < lengths.size(); ++i) {
+          const uint32_t tokens = lengths[i];
+          auto buffers = sequences[i];
+          buffers.hidden = backend.view(plain, offset * width * 2, tokens * width * 2);
+          GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32, order);
+          buffers.hidden = {};
+          buffers.int8Output = splash::ops::GdnPrefillInt8Output{actual, storage, offset};
+          GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32, order);
+          require(graph.dispatches().back().pipelineName.ends_with("_int8"), "GDN gate did not prepare INT8");
+          offset += tokens;
+        }
+        (void)backend.submitCommandAsync(graph.dispatches()).wait();
+        splash::test::checkPrefillInt8(backend, plain, actual, width, rows);
+      }
+    }
+  }
 }
 
 bool compactScan(GdnScan scan) {
@@ -847,6 +880,22 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                                   changed.*member = buffer;
                                   encode(graph, changed, capture);
                                 });
+  const uint32_t storage = gguf_prefill_storage_rows(tokens);
+  GdnPrefillBuffers fused = buffers;
+  fused.hidden = {};
+  fused.int8Output = splash::ops::GdnPrefillInt8Output{{}, storage, storage - tokens};
+  splash::test::requireExtents(backend,
+      std::array{splash::test::BufferExtent{0, gguf_prefill_int8_table_bytes(valueWidth, storage), 1, "prefill INT8 codes"},
+                 splash::test::BufferExtent{1, gguf_prefill_int8_scale_bytes(valueWidth, storage), 8, "prefill INT8 scales"}},
+      [&](CommandGraph &graph, const std::vector<MetalBuffer> &scratch) {
+        fused.int8Output->scratch = {scratch[0], scratch[1], {}, {}};
+        encode(graph, fused, capture);
+      });
+  CommandGraph refused;
+  fused.int8Output->rowOffset = std::numeric_limits<uint32_t>::max();
+  splash::test::rejects([&] { encode(refused, fused, capture); }, "exceed the storage stride",
+                        "GDN accepted an overflowing INT8 row range");
+  require(refused.empty(), "invalid GDN output partially encoded a graph");
   const uint64_t normElement = float32 ? 4 : 2;
   splash::test::requireExtent(backend, buffers.mixerNorm.buffer, kHeadDim * normElement, normElement,
                               "norm weight", [&](CommandGraph &graph, const MetalBuffer &buffer) {
@@ -939,8 +988,10 @@ void run(const std::string &metallib) {
     // The reference cases and the fp32 state's extents run norms of each
     // type the shape's families store; the other cases draw F32 ones.
     const std::vector<bool> norms = splash::test::familyNorms(shape);
-    for (bool float32 : norms)
+    for (bool float32 : norms) {
       bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
+      checkInt8Gate(backend, shape, float32);
+    }
     bufferExtents(backend, shape, true, GdnStateFormat::BFloat16);
     for (bool float32 : norms)
       for (uint32_t tokens : {1u, 37u, 1000u, 2048u})

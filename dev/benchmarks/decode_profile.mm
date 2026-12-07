@@ -890,6 +890,8 @@ int main(int argc, char **argv) {
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
       std::vector<std::vector<uint32_t>> prompts =
           profilePrompts(descriptor, chatTokens, counting, promptTokens, promptFiles);
+      if (const std::filesystem::path library(argv[1]); !library.empty() && !std::filesystem::exists(library))
+        throw std::runtime_error("unable to read metallib " + library.string() + ": file does not exist");
       metal::MetalBackend backend(argv[1]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);

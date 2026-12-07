@@ -20,6 +20,15 @@
 namespace splash::model {
 namespace {
 
+// Float projection segments read the BF16 rows even when quantized segments use INT8.
+ops::LinearInput mixerOutputLayout(const ops::LinearPlan &plan, const ops::Projection &projection) {
+  const auto layout = plan.preparedLayout();
+  if (layout == ops::LinearInput::PrefillInt8 &&
+      std::ranges::any_of(projection.blocks().segments, &ops::QuantizedSegment::isFloat))
+    return ops::LinearInput::Plain;
+  return layout;
+}
+
 // A prefill sequence binds every GDN layer's state cells, in and out, and so
 // does each state it captures; with auxiliary state, its cells too.
 void requirePrefillStates(const QwenTargetGeometry &geometry, const QwenTargetPrefillSequence &sequence) {
@@ -257,6 +266,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input());
   } else {
+    const bool int8 = mixerOutputLayout(outputPlan, mixer.outputProjection) == ops::LinearInput::PrefillInt8;
+    if (int8) hidden = {b.gdnHidden, ops::LinearInput::PrefillInt8};
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
         return rowsOf<uint16_t>(buffer, sequence.rowBegin, sequence.rows, width);
@@ -277,7 +288,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
            u16(b.gdnKeys, geometry_.gdnKeyWidth()), u16(b.gdnValues, geometry_.attentionWidth), mixer.decay,
            mixer.timeBias, f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
-           mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
+           mixer.mixerNorm, int8 ? metal::MetalBuffer{} : u16(b.gdnHidden, geometry_.attentionWidth),
+           int8 ? std::optional(ops::GdnPrefillInt8Output{b.linearScratch, outputPlan.storageRows(), sequence.rowBegin})
+                : std::nullopt},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
           geometry_.stateLayout.cachedCodes);
     }
@@ -364,7 +377,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
+       b.linearScratch, lastRows ? ops::LinearInput::Plain : mixerOutputLayout(outputPlan, mixer.outputProjection)},
       mixer.sinks);
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.

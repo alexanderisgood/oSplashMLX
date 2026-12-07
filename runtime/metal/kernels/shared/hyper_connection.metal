@@ -325,10 +325,8 @@ kernel void hyper_connection_mix(device const bfloat *normalized [[buffer(0)]],
   const uint row = group.x, d = group.y * kRowThreads + tid;
   if (row >= p.rows || d >= p.hidden) return;
   const ulong base = ulong(row) * p.streams * p.hidden + d;
-  float sum = 0.0f;
-  for (uint s = 0; s < p.streams; ++s)
-    sum += float(normalized[base + s * p.hidden]) * splash_sigmoid(float(gate[base + s * p.hidden]));
-  mixed[ulong(row) * p.hidden + d] = bfloat(sum / p.streams);
+  mixed[ulong(row) * p.hidden + d] =
+      hyper_mix_value(normalized + base, p, [&](uint s) { return gate[base + s * p.hidden]; });
 }
 
 kernel void hyper_connection_mix_int8(device const bfloat *normalized [[buffer(0)]], device const bfloat *gate [[buffer(1)]],

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/HyperConnection.h"
+#include "metal/kernels/common/activation.h"
 
 #include <metal_stdlib>
 
@@ -13,6 +14,16 @@ using namespace metal;
 constant constexpr uint kRowThreads = HYPER_CONNECTION_ROW_THREADS;
 constant constexpr uint kSimdgroups = kRowThreads / 32;
 constant constexpr uint kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+
+// Mix one channel identically for gates read from the plain projection or computed in a fused up tile.
+template <class Gate>
+inline bfloat hyper_mix_value(device const bfloat *normalized, constant HyperConnectionParams &p, Gate gate) {
+#pragma clang fp reassociate(on)
+  float sum = 0.0f;
+  for (uint s = 0; s < p.streams; ++s)
+    sum += float(normalized[ulong(s) * p.hidden]) * splash_sigmoid(float(gate(s)));
+  return bfloat(sum / p.streams);
+}
 
 // The sums of `values` (one per stream) over the threadgroup, in every thread.
 inline void reduce_streams(thread float (&values)[kStreams], uint streams, threadgroup float *scratch,

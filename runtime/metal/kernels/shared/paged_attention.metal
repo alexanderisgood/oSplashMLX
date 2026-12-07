@@ -52,12 +52,13 @@ inline void splash_attention_split_phase(
 // packed row, at its output row (splash_attention_output), and with Table
 // into the out-projection's table too. A reduce that adds learned sinks
 // passes the layer's, one per query head, last.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, bool Table, class... Sinks>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated,
+          AttentionRowLayout Layout, class... Sinks>
 inline void splash_attention_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *packed_qkv,
-    device bfloat *hidden, device bfloat *table, device float *sums, device const SplashLaneRows *layout,
-    constant SplashAttentionParams &params, uint3 group, uint thread_index, threadgroup float *weights,
-    threadgroup float *group_values, threadgroup bfloat *pairs, Sinks... sinks) {
+    device bfloat *hidden, device AttentionTable<Layout> *table, device AttentionSums<Layout> *sums,
+    device const SplashLaneRows *layout, constant SplashAttentionParams &params, uint3 group, uint thread_index,
+    threadgroup float *weights, threadgroup float *group_values, threadgroup bfloat *pairs, Sinks... sinks) {
   constexpr ushort M = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead;
   constexpr ushort D = HeadDim;
   const uint fused_row = group.y;
@@ -74,8 +75,8 @@ inline void splash_attention_reduce_phase(
       thread_index, weights, group_values, splash_group_sinks<QueryHeadsPerKVHead>(group.x, sinks)...);
   const SplashAttentionOutput place = splash_attention_output(
       params, s, rows, tile.first_position - sequence.committed_tokens + fused_row / QueryHeadsPerKVHead);
-  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, Gated, Table>(
-      value, packed_qkv, hidden, table, sums, place.packed, place.output,
+  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, Gated, Layout>(
+      value, packed_qkv, hidden, table, sums, place.packed, place.output, params.rows,
       group.x * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead, thread_index, place.writes, pairs);
 }
 
@@ -133,16 +134,16 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfl
 // the out-projection's input rows, its table and the table's sums (other
 // buffers of the dispatch without a table), the command's layout, then the
 // parameters; a reduce that adds learned sinks binds the layer's, an F32 per
-// query head, before them. Each is compiled plain and, _table16, writing
-// the out-projection's Table16 input too.
-#define PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, Table)                       \
+// query head, before them. The _table16 variant also writes the table, and
+// _int8 writes only the codes and scales.
+#define PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, Layout)                     \
   kernel void Name(                                                                                           \
       device const float *partials [[buffer(0)]],                                                             \
       device const float *statistics [[buffer(1)]],                                                           \
       device const bfloat *packed_qkv [[buffer(2)]],                                                          \
       device bfloat *hidden [[buffer(3)]],                                                                    \
-      device bfloat *table [[buffer(4)]],                                                                     \
-      device float *sums [[buffer(5)]],                                                                       \
+      device AttentionTable<Layout> *table [[buffer(4)]],                                                     \
+      device AttentionSums<Layout> *sums [[buffer(5)]],                                                       \
       device const SplashLaneRows *layout [[buffer(6)]],                                                      \
       constant SplashAttentionParams &params [[buffer(7)]],                                                   \
       uint3 group [[threadgroup_position_in_grid]],                                                           \
@@ -150,18 +151,18 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfl
     threadgroup float weights[SplashAttentionMaximumSplits];                                                  \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
-    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table>(                               \
-        partials, statistics, packed_qkv, hidden, table, sums, layout, params, group, thread_index, weights,   \
+    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Layout>(                              \
+        partials, statistics, packed_qkv, hidden, table, sums, layout, params, group, thread_index, weights,  \
         group_values, pairs);                                                                                 \
   }
-#define PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, Table)                  \
+#define PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, Layout)                \
   kernel void Name(                                                                                           \
       device const float *partials [[buffer(0)]],                                                             \
       device const float *statistics [[buffer(1)]],                                                           \
       device const bfloat *packed_qkv [[buffer(2)]],                                                          \
       device bfloat *hidden [[buffer(3)]],                                                                    \
-      device bfloat *table [[buffer(4)]],                                                                     \
-      device float *sums [[buffer(5)]],                                                                       \
+      device AttentionTable<Layout> *table [[buffer(4)]],                                                     \
+      device AttentionSums<Layout> *sums [[buffer(5)]],                                                       \
       device const SplashLaneRows *layout [[buffer(6)]],                                                      \
       device const float *sinks [[buffer(7)]],                                                                \
       constant SplashAttentionParams &params [[buffer(8)]],                                                   \
@@ -170,16 +171,18 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfl
     threadgroup float weights[SplashAttentionMaximumSplits];                                                  \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
-    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table>(                               \
-        partials, statistics, packed_qkv, hidden, table, sums, layout, params, group, thread_index, weights,   \
+    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Layout>(                              \
+        partials, statistics, packed_qkv, hidden, table, sums, layout, params, group, thread_index, weights,  \
         group_values, pairs, sinks);                                                                          \
   }
-#define PAGED_ATTENTION_REDUCE(Name, Heads, Group, HeadDim, Window, Gated)                                     \
-  PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, false)                             \
-  PAGED_ATTENTION_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, true)
-#define PAGED_ATTENTION_SINK_REDUCE(Name, Heads, Group, HeadDim, Window, Gated)                                \
-  PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, false)                        \
-  PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, true)
+#define PAGED_ATTENTION_REDUCE(Name, Heads, Group, HeadDim, Window, Gated)                                    \
+  PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, AttentionRowLayout::Plain)        \
+  PAGED_ATTENTION_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, AttentionRowLayout::Table16) \
+  PAGED_ATTENTION_REDUCE_KERNEL(Name##_int8, Heads, Group, HeadDim, Window, Gated, AttentionRowLayout::PrefillInt8)
+#define PAGED_ATTENTION_SINK_REDUCE(Name, Heads, Group, HeadDim, Window, Gated)                               \
+  PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, AttentionRowLayout::Plain)   \
+  PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, AttentionRowLayout::Table16) \
+  PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name##_int8, Heads, Group, HeadDim, Window, Gated, AttentionRowLayout::PrefillInt8)
 PAGED_ATTENTION_REDUCE(attention_reduce, 4, 6, 256, 0, true)
 PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g8, 2, 8, 256, 0, true)
 PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16, 2, 16, 256, 0, true)

@@ -347,11 +347,12 @@ struct MoeScratch final {
   // table, which the GPU writes, for the passes beside its load.
   metal::MetalBuffer expertSlots;
   metal::MetalBuffer groupedInput;
+  // INT8 passes store codes followed by scales at moe_int8_scales_offset.
   metal::MetalBuffer expertIntermediate;
   metal::MetalBuffer expertOutput;
   // The int8 passes' (MoeConfig::int8Passes): the chunk's input rows as int8
-  // codes and their scales per 64 inputs, and the grouped rows' (the input's,
-  // then the intermediate's), a row per route. Empty for plans without them.
+  // codes and their scales per 64 inputs, and the gathered inputs,
+  // a row per route. Empty for plans without them.
   metal::MetalBuffer inputCodes;
   metal::MetalBuffer inputScales;
   metal::MetalBuffer groupedCodes;
@@ -406,7 +407,7 @@ struct MoeConfig final {
   // the plan's rows and the router's format (selectFloatTile).
   FloatTile ggufRouterTile = FloatTile::Simdgroup;
   // A resident block's prefill passes on int8 activations where its expert
-  // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
+  // routed projections are af4g64, af5g64 or af6g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
   // The K partitions of the 8-row gate/up and down passes
   // (moe_gguf_expert_tile): 1, or 2, a threadgroup of twice the simdgroups,

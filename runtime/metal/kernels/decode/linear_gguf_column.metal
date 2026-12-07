@@ -20,6 +20,7 @@
 #include "metal/kernels/common/gguf_column_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
+#include "metal/kernels/common/hyper_streams.h"
 #include "metal/kernels/common/split_reduce.h"
 
 namespace gguf_column {
@@ -111,9 +112,10 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
 
 // The rank-256 input has one group of 32 per SIMD group. Share the live input
 // rows over four stream projections and preserve column_dot_rows' reduction order.
-kernel void hyper_up_mix_column_af8g64(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
-    device uchar *meta [[buffer(2)]], device const bfloat *normalized [[buffer(3)]], device bfloat *mixed [[buffer(4)]],
-    constant HyperConnectionParams &p [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
+template <class F>
+kernel void hyper_up_mix_column(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+    device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]], device const bfloat *normalized [[buffer(4)]],
+    device bfloat *mixed [[buffer(5)]], constant HyperConnectionParams &p [[buffer(6)]], uint tile [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint K = 256, Streams = HYPER_CONNECTION_MAXIMUM_STREAMS, Rows = GGUF_COLUMN_ROWS;
   static_assert(K / 32 == GGUF_COLUMN_SPLITS);
@@ -124,23 +126,26 @@ kernel void hyper_up_mix_column_af8g64(device const bfloat *low [[buffer(0)]], d
   const uint col = tile * GGUF_COLUMN_COLUMNS + lane;
   for (uint s = 0; s < Streams; ++s) {
     float sums[Rows];
-    column_dot_rows<FmtAF8G64, Rows>([&](uint r) { return input + r * K; }, p.rows, K, w0, meta, meta,
-                                     col + s * p.hidden, sg, sg + 1, nullptr, sums);
+    column_dot_rows<F, Rows>([&](uint r) { return input + r * K; }, p.rows, K, w0, w1, meta,
+                             col + s * p.hidden, sg, sg + 1, nullptr, sums);
     for (uint r = 0; r < p.rows; ++r) parts[s][sg][r][lane] = sums[r];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg) return;
   for (uint r = 0; r < p.rows; ++r) {
-    float mixedValue = 0.0f;
-    for (uint s = 0; s < p.streams; ++s) {
+    const ulong base = ulong(r) * Streams * p.hidden + col;
+    mixed[ulong(r) * p.hidden + col] = hyper_mix_value(normalized + base, p, [&](uint s) {
       float gate = 0.0f;
       for (uint i = 0; i < GGUF_COLUMN_SPLITS; ++i) gate += parts[s][i][r][lane];
-      const ulong at = (ulong(r) * Streams + s) * p.hidden + col;
-      mixedValue += float(normalized[at]) * splash_sigmoid(float(bfloat(gate)));
-    }
-    mixed[ulong(r) * p.hidden + col] = bfloat(mixedValue / p.streams);
+      return bfloat(gate);
+    });
   }
 }
+
+using HyperUpMixColumn = void(device const bfloat *, device uchar *, device uchar *, device uchar *, device const bfloat *,
+                              device bfloat *, constant HyperConnectionParams &, uint, uint, uint, uint);
+template [[host_name("hyper_up_mix_column_af8g64")]] kernel HyperUpMixColumn hyper_up_mix_column<FmtAF8G64>;
+template [[host_name("hyper_up_mix_column_af6g64")]] kernel HyperUpMixColumn hyper_up_mix_column<FmtAF6G64>;
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions), GGUF_COLUMN_THREADS threads. Bindings: input, the
 // tensor's planes (w0, w1, meta), output; then the residual (_r), or a one-pass gate/up's up planes (_gate_up: the

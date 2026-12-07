@@ -162,7 +162,8 @@ enum class AttentionOutput : uint8_t { Every, Last };
 // gated, or for an ungated one gathered as they are, which reads no packed
 // row; the rows `output` names, every row as its packed row or each
 // sequence's last row as row s; and, when `input` is not Plain, the
-// out-projection's table of them in `scratch` too.
+// out-projection's table of them in `scratch`. PrefillInt8 writes only codes
+// and scales for Every. hidden identifies their source to the projection.
 struct AttentionOutputRows final {
   metal::MetalBuffer packed;
   metal::MetalBuffer hidden;

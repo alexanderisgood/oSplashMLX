@@ -772,8 +772,10 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
     if (blocks.stride) histories[lane].blocks.list += data.firstList(lane);
   }
   const size_t attention = graph.dispatches().size();
-  (void)ops::PagedAttention::addAttention(graph, plan, data.queries, partials, statistics, data.sequences(), histories,
-                                          command, outputRows);
+  const auto prepared = ops::PagedAttention::addAttention(graph, plan, data.queries, partials, statistics,
+                                                          data.sequences(), histories, command, outputRows);
+  require(prepared.layout == how.input && (how.input == ops::LinearInput::Plain || prepared.source.sameView(output)),
+          "attention returned a different prepared input");
   require(how.stage || attention == first + 1, "the case's store should encode one dispatch before the attention");
   // Each planned dispatch runs as a dispatch per run of its sequences that
   // read their layer in one placement (SplashAttentionParams::kv): a split and
@@ -831,7 +833,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       const uint32_t next = checkDispatch(dispatches[encoded], plan.splitGroups(run),
                                           plan.splitPipeline(static_cast<bool>(blocks.locations)));
       checkDispatch(dispatches[encoded + 1], plan.reduceGroups(run),
-                    std::string(plan.reducePipeline()) + ops::tableSuffix(how.input));
+                    plan.reducePipeline() + (how.input == ops::LinearInput::PrefillInt8 ? "_int8" : ops::tableSuffix(how.input)));
       slot = next;
       encoded += 2;
     }
@@ -1207,7 +1209,9 @@ void checkPackedGate(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
                 "a gated row is not its attention row times its gate's sigmoid");
       }
   const metal::MetalBuffer hidden = allocate(backend, uint64_t{rows} * width * 2);
-  std::copy(gated.begin(), gated.end(), static_cast<uint16_t *>(hidden.contents()));
+  const auto plain = run(backend, data, {.int8 = kBf16});
+  require(plain == gated, "Table16 reduce differs from the plain gated rows");
+  std::copy(plain.begin(), plain.end(), static_cast<uint16_t *>(hidden.contents()));
   metal::CommandGraph graph;
   test::addReferencePreparation(graph, ops::LinearInput::Table16, hidden, expected.input, expected.sums, width,
                                 rows / kLaneRows);
@@ -1215,6 +1219,10 @@ void checkPackedGate(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
   require(!std::memcmp(scratch.input.contents(), expected.input.contents(), scratch.input.sizeBytes()) &&
               !std::memcmp(scratch.sums.contents(), expected.sums.contents(), scratch.sums.sizeBytes()),
           "the reduce's table differs from the projection's preparation of its rows");
+  const auto int8 = test::prefillInt8Scratch(backend, width, rows);
+  const auto unwritten = run(backend, data, {.int8 = kBf16, .input = ops::LinearInput::PrefillInt8, .scratch = int8});
+  require(std::ranges::all_of(unwritten, [](uint16_t value) { return value == 0; }), "INT8 reduce wrote hidden");
+  test::checkPrefillInt8(backend, hidden, int8, width, rows);
   std::cout << "gated rows: format=" << kv::formatName(layout.format) << " q=" << queryHeads
             << " lanes of 1, 16, 9, 6, 11, 3, 16 and 2 rows of 16, Table16 PASS\n";
 }
@@ -1566,6 +1574,16 @@ void bufferExtents(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout
                              graph, lanePlan, staging, lanePartials, laneStatistics, lanes, laneHistories,
                              {layoutOf({{0, 8}, {8, 8}, {16, 8}}), 24},
                              {b[0], b[1], ops::AttentionOutput::Every, {b[2], b[3], {}, {}}, ops::LinearInput::Table16});
+                       });
+  const uint32_t storage = gguf_prefill_storage_rows(rows);
+  test::requireExtents(backend,
+                       Extents{{0, gguf_prefill_int8_table_bytes(width, storage), 1, "prefill INT8 codes"},
+                               {1, gguf_prefill_int8_scale_bytes(width, storage), 8, "prefill INT8 scales"}},
+                       [&](metal::CommandGraph &graph, const Buffers &b) {
+                         (void)ops::PagedAttention::addAttention(
+                             graph, plan, staging, partials, statistics, sequences, histories(firstTable, secondTable),
+                             command, {packed, staging, ops::AttentionOutput::Every, {b[0], b[1], {}, {}},
+                                       ops::LinearInput::PrefillInt8});
                        });
   // A last tile of whole rows reaches as far as its sequence's whole tiles.
   const std::array chunk{ops::PagedAttention::chunkParams(100, 37, 64, 5)};

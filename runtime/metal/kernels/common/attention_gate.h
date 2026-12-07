@@ -3,21 +3,22 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
+#include "metal/kernels/common/prefill_int8_write.h"
 
-// The attention's output of one fused row of a reduce, as the layer's
-// out-projection reads it: element `dimension` of query head `query_head` of
-// the row, `value` (the reduce's, in bfloat) times the sigmoid of the head's
-// gate in its packed row `packed` where the layer is Gated (a projection row
-// holds each query head's queries, then its gate), and as it is where it is
-// not, which reads no packed row (`packed_qkv` may be null). Written, where
-// `writes`, at row `output` of `hidden` (QHeads x HeadDim elements a row)
-// and, with Table, of the out-projection's Table16 input and its sums too: a
-// thread of the first HeadDim / 2 a pair of the row's elements, whole
-// simdgroups a 64-element span, from `pairs`, which holds every thread's
-// element. `writes` is the threadgroup's, which every thread reaches.
-template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, bool Table>
+enum class AttentionRowLayout { Plain, Table16, PrefillInt8 };
+template <AttentionRowLayout Layout>
+using AttentionTable = conditional_t<Layout == AttentionRowLayout::PrefillInt8, char, bfloat>;
+template <AttentionRowLayout Layout>
+using AttentionSums = conditional_t<Layout == AttentionRowLayout::PrefillInt8, float2, float>;
+
+// One thread per dimension of a query head. Round the gated (or ungated)
+// value to BF16 before writing its output layout. The prepared layouts
+// stage the head in pairs[], then one SIMD group writes each 64-element span.
+// Every thread in the threadgroup has the same writes predicate.
+template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, AttentionRowLayout Layout>
 inline void splash_attention_output_row(bfloat value, device const bfloat *packed_qkv, device bfloat *hidden,
-                                        device bfloat *table, device float *sums, ulong packed, ulong output,
+                                        device AttentionTable<Layout> *table, device AttentionSums<Layout> *sums,
+                                        ulong packed, ulong output, uint rows,
                                         uint query_head, uint dimension, bool writes, threadgroup bfloat *pairs) {
   constexpr uint Width = QHeads * HeadDim;
   static_assert(HeadDim % 64 == 0, "a head's elements fill whole simdgroups of pairs");
@@ -29,16 +30,23 @@ inline void splash_attention_output_row(bfloat value, device const bfloat *packe
       element = bfloat(float(value) * splash_sigmoid(gate));
     }
   }
-  if (writes)
+  if (writes && Layout != AttentionRowLayout::PrefillInt8)
     hidden[output * Width + query_head * HeadDim + dimension] = element;
-  if constexpr (Table) {
+  if constexpr (Layout != AttentionRowLayout::Plain) {
     pairs[dimension] = element;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (writes && dimension < HeadDim / 2) {
+    if (!writes || dimension >= HeadDim / 2) return;
+    if constexpr (Layout == AttentionRowLayout::Table16) {
       const uint first = query_head * HeadDim + 2 * dimension;
       gguf_sg::Table16::write(table + output / 8 * Width * 8,
                               sums + output / 8 * gguf_sg::Table16::sums_per_tile(Width), Width, first / 64,
                               output % 8, dimension % 32, pairs[2 * dimension], pairs[2 * dimension + 1]);
+    } else {
+      const uint sg = dimension / 32, lane = dimension % 32;
+      const uint first = query_head * HeadDim + sg * GGUF_PREFILL_INT8_GROUP;
+      prefill_int8_write(pairs[sg * GGUF_PREFILL_INT8_GROUP + lane], pairs[sg * GGUF_PREFILL_INT8_GROUP + 32 + lane],
+                         lane, table + output * Width + first,
+                         sums + ulong(first / GGUF_PREFILL_INT8_GROUP) * gguf_prefill_storage_rows(rows) + output);
     }
   }
 }

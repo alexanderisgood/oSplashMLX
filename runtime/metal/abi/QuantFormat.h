@@ -278,16 +278,12 @@ inline constexpr bool quant_register_format(uint32_t format) {
 // gguf_decode_int8_*) take a format: PQ2_0, whose two-bit codes q stand for
 // q - 1, exact in int8, with one d per 128-input block.
 inline constexpr bool quant_decode_int8_format(uint32_t format) { return format == GGUF_FMT_PQ20; }
-// The formats the int8 prefill tile decodes, as X(format id, kernel name
-// token): codes of 4, 5 or 8 bits in Q4_K's, Q5_K's or Q8_0's planes, int8
-// exactly (8-bit affine codes less 128), under an affine s and z per 64
-// or 128 inputs, or a d per 32 (Q8_0). The tile's kernels
-// (kernels/prefill/gguf_prefill_int8.metal gguf_prefill_int8_<token>_*) are
-// this list's, and so is quant_prefill_int8_format: a format the tile
-// decodes is one every unit of it takes the tile for.
-#define QUANT_PREFILL_INT8_FORMATS(X)                                                                               \
-  X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64) X(GGUF_FMT_AF8G64, af8g64) \
-  X(GGUF_FMT_AF8G128, af8g128) X(GGUF_FMT_Q80, q80)
+// Formats shared by int8 prefill kernel instantiation and plan selection.
+// Affine 4-, 5- and 6-bit codes fit directly in int8. Affine 8-bit codes
+// enter the matmul as q - 128, and Q8_0 already stores signed codes.
+#define QUANT_PREFILL_INT8_FORMATS(X)                                                        \
+  X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64) X(GGUF_FMT_AF6G64, af6g64)          \
+  X(GGUF_FMT_AF8G64, af8g64) X(GGUF_FMT_AF8G128, af8g128) X(GGUF_FMT_Q80, q80)
 // Whether the int8 prefill tile takes a format (QUANT_PREFILL_INT8_FORMATS).
 inline constexpr bool quant_prefill_int8_format(uint32_t format) {
 #define QUANT_PREFILL_INT8_IS(F, f) || format == (F)
@@ -296,7 +292,7 @@ inline constexpr bool quant_prefill_int8_format(uint32_t format) {
 }
 // Routed expert formats supported by the INT8 tile. Shared slices can also use its 8-bit affine formats.
 inline constexpr bool quant_moe_int8_format(uint32_t format) {
-  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64;
+  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64 || format == GGUF_FMT_AF6G64;
 }
 // The MLX affine format of b bits in groups of g; GGUF_FMT_COUNT when none
 // (QUANT_AFFINE_TYPE holds b and g in a byte each).

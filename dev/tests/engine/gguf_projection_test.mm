@@ -22,8 +22,8 @@
 // - int8 decode: rotated PQ2_0 projections on the int8 decode tiles (LinearConfig::decodeInt8) within the fp32
 //   rounding of the exact products of their int8 codes, at every lane count, split, walk and pass mode, the
 //   production plans in int8 activations, and a non-finite input's row alone not finite;
-// - int8 prefill (af4g64, af5g64 and Q8_0, where the family runs it): the products of the inputs rounded per row and
-//   64-input group, also with an outlier input per row, within a bound of the bf16 tile's error, a chunk's last rows at
+// - int8 prefill (every supported affine format and Q8_0): products of inputs rounded per row and 64-input group,
+//   also with an outlier input per row, within a bound of the bf16 tile's error, a chunk's last rows at
 //   their own height and a view of leading inputs bitwise, and a non-finite input's row alone not finite;
 // - row views: the fp32 decode of a view of a tensor's leading and last rows (the draft's vocabulary head over its
 //   subset), a dispatch per range, bitwise those columns of the whole tensor's, every format on both decode tiles
@@ -1401,7 +1401,7 @@ void decodeInt8(MetalBackend &backend, const Linear &linear) {
 }
 
 // ---------------------------------------------------------------- int8 prefill
-// LinearTile::GgufPrefillInt8 over every format it decodes (af4g64, af5g64, af8g64 and Q8_0), where the device's
+// LinearTile::GgufPrefillInt8 over every format it decodes (QUANT_PREFILL_INT8_FORMATS), where the device's
 // family runs it. Its outputs are the
 // products of the inputs rounded to int8 per row and 64-input group (scaled by the group's largest magnitude), within
 // the error of the bf16 tile's on the exact inputs, on dense inputs and on dense inputs with one input of 1000 per row
@@ -1572,10 +1572,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual})
       for (const bool outliers : {false, true}) chunk(p, {&t}, e, 168, outliers, "q80");
   }
-  // af4g64 segments fused with af5g64 and with af8g64, as a mixed MLX quantization does (Qwen3.6-35B-A3B OptiQ's 4-
-  // and 8-bit attention), and with Q8_0, as a safetensors target's BF16 projections load beside its MLX ones (one
-  // quantization of the rows for both tiles' schedules).
-  for (const uint32_t other : {GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G128, GGUF_FMT_Q80})
+  // An af4g64 segment beside another affine format or Q8_0 shares one quantization of the activation rows.
+  for (const uint32_t other : {GGUF_FMT_AF5G64, GGUF_FMT_AF6G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G128, GGUF_FMT_Q80})
     for (const uint32_t K : {1024u, 5120u}) {
       const Tensor a = tensor(backend, Fmt(GGUF_FMT_AF4G64), 512, K), b = tensor(backend, Fmt(other), 256, K),
                    c = tensor(backend, Fmt(GGUF_FMT_AF4G64), 256, K);
@@ -1588,6 +1586,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   // (LinearInput::PrefillInt8): it quantizes nothing itself and writes the bits of its plan run alone, an affine gate's
   // up and a Q8_0 gate's alike.
   for (const auto [gateFormat, upFormat] : {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64},
+                                            std::pair{GGUF_FMT_AF8G64, GGUF_FMT_AF6G64},
                                             std::pair{GGUF_FMT_Q80, GGUF_FMT_AF4G64},
                                             std::pair{GGUF_FMT_AF4G64, GGUF_FMT_Q80},
                                             std::pair{GGUF_FMT_AF8G64, GGUF_FMT_AF4G64}}) {
@@ -1654,7 +1653,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       }
     }
   }
-  section("int8 prefill: af4g64, af5g64, af8g64, af8g128, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
+  section("int8 prefill: af4g64, af5g64, af6g64, af8g64, af8g128, q80, including mixed-format projections, K 1024 and 5120 (q80 "
           "320 too), "
           "plain/residual/up-with-gate over 168-, 136- and 65-row chunks with and without outliers, 600 rows and the " +
           std::to_string(SPLASH_PREFILL_TOKEN_BUDGET) + "-row budget: worst added relative RMS " +

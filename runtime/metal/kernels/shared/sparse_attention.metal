@@ -237,14 +237,14 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
 // out-projection's input rows, its table and the table's sums (other buffers
 // of the dispatch without a table), the command's layout, the lists' counts,
 // then the parameters.
-#define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table)                 \
+#define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Layout)              \
   kernel void Name(                                                            \
       device const float *partials [[buffer(0)]],                              \
       device const float *statistics [[buffer(1)]],                            \
       device const bfloat *packed_qkv [[buffer(2)]],                           \
       device bfloat *hidden [[buffer(3)]],                                     \
-      device bfloat *table [[buffer(4)]],                                      \
-      device float *sums [[buffer(5)]],                                        \
+      device AttentionTable<Layout> *table [[buffer(4)]],                      \
+      device AttentionSums<Layout> *sums [[buffer(5)]],                        \
       device const SplashLaneRows *layout [[buffer(6)]],                       \
       device const uint *counts [[buffer(7)]],                                 \
       constant SplashAttentionParams &params [[buffer(8)]],                    \
@@ -272,14 +272,15 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
     const SplashAttentionOutput place = splash_attention_output(               \
         params, s, rows,                                                       \
         tile.first_position - sequence.committed_tokens + fused_row / Group);  \
-    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table>(   \
-        value, packed_qkv, hidden, table, sums, place.packed, place.output,    \
+    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Layout>(  \
+        value, packed_qkv, hidden, table, sums, place.packed, place.output, params.rows, \
         group.x * Group + fused_row % Group, thread_index, place.writes,       \
         pairs);                                                                \
   }
 #define SPARSE_REDUCE(Name, Heads, Group, HeadDim)                             \
-  SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false)                     \
-  SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true)
+  SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, AttentionRowLayout::Plain) \
+  SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, AttentionRowLayout::Table16) \
+  SPARSE_REDUCE_KERNEL(Name##_int8, Heads, Group, HeadDim, AttentionRowLayout::PrefillInt8)
 SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256)
 SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
 #undef SPARSE_REDUCE

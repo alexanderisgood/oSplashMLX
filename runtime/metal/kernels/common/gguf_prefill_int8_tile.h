@@ -1,8 +1,6 @@
 #pragma once
-// The int8-activation tile for the formats it decodes (QUANT_PREFILL_INT8_FORMATS: MLX affine 4-, 5- and 8-bit weights
-// in groups of 64 or 128 and Q8_0), which the dense prefill GEMMs (kernels/prefill/gguf_prefill_int8.metal) and the MoE
-// experts' prefill passes (kernels/shared/moe_int8.metal) run: see gguf_prefill_int8.metal for its arithmetic and
-// fragment schedules.
+// Int8-activation tile shared by dense prefill and the MoE expert passes.
+// kernels/prefill/gguf_prefill_int8.metal describes its arithmetic and fragment schedules.
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_tile.h"
 
@@ -31,6 +29,12 @@ inline short2 prefill_int8_coord(ushort lane) {
 // two, {2, 6, 3, 7}) moved to bit 4 of each byte.
 inline uint prefill_int8_fifth(uint b) {
   return ((b & 1u) | ((b & 0x10u) << 4) | ((b & 2u) << 15) | ((b & 0x20u) << 19)) << 4;
+}
+
+// The same four slots in a 6-bit chunk have two high bits each, at bit offsets
+// {0, 8, 2, 10} of its halfword. Shifting the halfword by four selects {2, 6, 3, 7}.
+inline uint prefill_int8_high2(uint h) {
+  return ((h & 0x0303u) << 4) | ((h & 0x0C0Cu) << 18);
 }
 
 // Visit this lane's live output elements in fragment order, including partial row tiles.
@@ -88,12 +92,15 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
     for (int e = 0; e < kInt8Elements; ++e) cf[i][e] = 0.0f;
 
   // The lane's weight column n_lane + 8 (q & 1) + 16 (q >> 1) for right-operand run q, all in one plane tile (a
-  // 64-column tile never straddles one), its record record0 of 32-group 0, a 32-group T records further on. MLX
-  // affine: plane0 records of 16 bytes, plane1 of 4; the lane reads bytes 8 (x & 1) .. +7 of 32-group 2g + (x >> 1).
+  // 64-column tile never straddles one), its record record0 of 32-group 0, a 32-group T records further on.
   const uint n_lane = uint(col_base + coord.y);
   const ulong record0 = ulong(n_lane / T) * plane_groups32 * T + n_lane % T;
+  // Sub-byte formats load two chunks from each 32-group. Each chunk holds four nibble
+  // bytes in plane0 and, in plane1, one byte of fifth bits or two bytes of high bit pairs.
   device const uchar *wl0 = w0 + record0 * 16 + 8 * (cx & 1);
-  device const uchar *wl1 = w1 + record0 * 4 + 2 * (cx & 1);
+  device const uchar *wl1 = w1;
+  if constexpr (BITS == 5) wl1 = w1 + record0 * 4 + 2 * (cx & 1);
+  if constexpr (BITS == 6) wl1 = w1 + record0 * 8 + 4 * (cx & 1);
   const int h32 = cx >> 1;
   // Meta (s, z as bf16 in one uint) of the lane's destination columns n_run + 16h + j: 4 consecutive records (an
   // affine format's; Q8_0's d are halves).
@@ -198,14 +205,16 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
       for (int q = 0; q < 4; ++q) {
         const int off = (q & 1) * 8 + (q >> 1) * 16;
         wv[q] = *((device const uint2 *)(wl0 + (g32 + off) * 16));
-        if (BITS == 5) hb[q] = *((device const ushort *)(wl1 + (g32 + off) * 4));
+        if constexpr (BITS == 5) hb[q] = *((device const ushort *)(wl1 + (g32 + off) * 4));
+        if constexpr (BITS == 6) hb[q] = *((device const uint *)(wl1 + (g32 + off) * 8));
       }
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
           uint bits = (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu;
-          if (BITS == 5) bits |= prefill_int8_fifth((hb[q] >> (8 * (t >> 1) + 2 * (t & 1))) & 0xFFu);
+          if constexpr (BITS == 5) bits |= prefill_int8_fifth((hb[q] >> (8 * (t >> 1) + 2 * (t & 1))) & 0xFFu);
+          if constexpr (BITS == 6) bits |= prefill_int8_high2((hb[q] >> (16 * (t >> 1) + 4 * (t & 1))) & 0xFFFFu);
           const char4 quad = as_type<char4>(bits);
           const int base = (q >> 1) * 8 + (q & 1) * 4;
           ct_b[base + 0] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
