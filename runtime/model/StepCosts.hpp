@@ -20,7 +20,7 @@
 // The
 // points are measured before the runtime serves, by forced steps of lanes of
 // its own (Runtime::warmupDecodeBatch), each the median of its replays, and
-// stay as measured.
+// adapt to eligible serving cycles.
 //
 // A step's lane cap follows its rows: the wide cap where the lanes' chances
 // give a lane more than a draft's block of them, priced at what the wide cap
@@ -69,14 +69,8 @@ public:
   // checks their level once, on its first lane count's, on the GPU as cool
   // as when it was measured: its largest step, whose median repeated within
   // 0.6% over those quiet starts, timed kReplays times now. Where the table
-  // is more than kStale above that median, the tables were measured on a
-  // busier Mac, or this Mac changed: the start measures them as a first
-  // start does and replaces them. At or below it they stay, since other work
-  // only slows a step. A table whose shape intermittent work distorted while
-  // it spared the checked step stays too: it needs that work in two of a
-  // point's three replays, which run in separate passes, and costs that
-  // model and build a worse step choice, not a wrong output.
-  static constexpr double kStale = 0.2;
+  // or the current median exceeds the other by more than kStale, remeasure the tables.
+  static constexpr double kStale = 0.10;
   // A step costs its price plus k times its passes over history: the sum
   // over its lanes of each lane's history, in thousands of tokens, times the
   // attention passes its rows take, a pass a draft's block of rows. The start
@@ -149,9 +143,9 @@ public:
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);
   // A measured lane count's level: the cost of its largest step,
   // steps(lanes).back(), over the median of `replays`, that step's wall
-  // milliseconds now. A table of a level more than kStale past 1 is stale.
+  // milliseconds now. Either time can exceed the other by the stale tolerance.
   [[nodiscard]] double level(uint32_t lanes, std::span<const double> replays) const;
-  [[nodiscard]] static bool stale(double level) noexcept { return level > 1.0 + kStale; }
+  [[nodiscard]] static bool stale(double level) noexcept { return level > 1.0 + kStale || level < 1.0 / (1.0 + kStale); }
   // Every lane count unmeasured, as before a first start.
   void forget();
   // Whether a lane count's points are measured.
@@ -191,6 +185,9 @@ public:
   // cost, less the table's price on its passes over history teaches k.
   void observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
                       std::span<const uint64_t> contexts, double milliseconds);
+  // Learn a serving step's base cost at 5% per sample after accounting for its history.
+  void observeStep(const ops::StepRows &step, std::span<const uint32_t> laneRows,
+                   std::span<const uint64_t> contexts, double milliseconds);
   // k: milliseconds a pass over a thousand tokens of history (none before a
   // cycle observed one).
   [[nodiscard]] double contextCost() const noexcept { return perPass_; }

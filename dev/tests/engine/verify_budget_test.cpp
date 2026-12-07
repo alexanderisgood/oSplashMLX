@@ -409,8 +409,7 @@ void risingPoints() {
 // moves no point; an even count's is the mean of its middle two; and a lane
 // count is measured once every point has a cost. A measured table is stale
 // where its largest step costs more than StepCosts::kStale past the median
-// of that step's replays now (a table measured on a busy Mac), and stays
-// where it costs that or less (now slower: other work only slows a step);
+// of that step's replays now, in either direction.
 // forgetting leaves every lane count unmeasured.
 void replaysMedian() {
   StepCosts costs(kClasses, 64, false);
@@ -428,7 +427,7 @@ void replaysMedian() {
               "a slow replay moved the cost of a point of " + std::to_string(lanes) + " lanes");
     const double largest = 10.0 + double(points - 1);
     for (const auto &[now, stale] : std::initializer_list<std::pair<double, bool>>{
-             {largest, false}, {largest / 1.19, false}, {largest / 1.21, true}, {largest * 3.0, false}}) {
+             {largest, false}, {largest / 1.09, false}, {largest / 1.11, true}, {largest * 1.09, false}, {largest * 1.11, true}}) {
       // One fast replay and one five times as slow leave the median at `now`.
       const std::array<double, StepCosts::kReplays> check{now * 5.0, now, now / 2.0};
       require(StepCosts::stale(costs.level(lanes, check)) == stale, "a table " + std::to_string(largest / now) +
@@ -760,6 +759,39 @@ void contextPerPass() {
           "an impossible sample was taken");
   rejects([&] { costs.observeContext({2, 8, StepCosts::kNarrowCap}, eight, history, 10.0); }, "invalid step sample",
           "a sample of other lanes than its step's was taken");
+}
+
+void onlineStepCosts() {
+  StepCosts costs = measuredTable(kClasses, 64, true, [](uint32_t, const StepCosts::Point &p) {
+    return 8.0 + 0.25 * p.last;
+  });
+  const auto step = costs.steps(1).back();
+  const std::array rows{step.rows};
+  const std::array<uint64_t, 1> history{30000};
+  const double start = costs.points(1).back().milliseconds;
+  costs.observeStep(step, rows, history, start * 3);
+  require(costs.contextCost() == 0 && costs.points(1).back().milliseconds == start,
+          "an initial stall trained the history or base cost");
+  costs.observeStep(step, rows, history, start + 6.0);
+  costs.observeStep(step, rows, history, start + 6.0);
+  require(std::abs(costs.points(1).back().milliseconds - start) < 1e-9, "history inflated the base cost");
+  const std::array<uint64_t, 1> shortHistory{32};
+  const double shortContextCost = costs.contextCost() * 0.032 * (step.rows / StepCosts::kNarrowCap);
+  double previous = start;
+  const double target = start * 1.20;
+  for (unsigned i = 0; i < 150; ++i) {
+    costs.observeStep(step, rows, shortHistory, target + shortContextCost);
+    const double current = costs.points(1).back().milliseconds;
+    require(previous < current && current <= target, "EWMA did not move toward its observation");
+    previous = current;
+  }
+  require(target - previous < 0.01, "EWMA did not converge");
+  costs.observeStep(step, rows, shortHistory, previous * 2.51);
+  costs.observeStep(step, rows, shortHistory, previous * 0.39);
+  require(previous == costs.points(1).back().milliseconds, "outlier moved a step price");
+  for (unsigned i = 0; i < 100; ++i) costs.observeStep(step, rows, shortHistory, start * 0.7);
+  require(std::ranges::is_sorted(costs.points(1), {}, &StepCosts::Point::milliseconds),
+          "a falling observation inverted the step prices");
 }
 
 // Before its lane count is measured, a cycle takes a draft's block a lane at
@@ -1177,6 +1209,7 @@ int main() {
     fitsTheLabels();
     invalidInputs();
     replaysMedian();
+    onlineStepCosts();
     risingPoints();
     choiceOverTheTable();
     unmeasuredAndBounds();

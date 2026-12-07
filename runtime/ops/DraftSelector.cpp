@@ -93,6 +93,11 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
       throw std::invalid_argument("invalid draft tree calibration");
     if (!(l.temperature >= 0.0F && std::isfinite(l.temperature)))
       throw std::invalid_argument("invalid draft tree temperature");
+    if (!(l.topP > 0.0F && l.topP <= 1.0F && l.minP >= 0.0F && l.minP <= 1.0F))
+      throw std::invalid_argument("invalid draft nucleus parameters");
+    tree.top_k[lane] = l.topK;
+    tree.top_p[lane] = l.topP;
+    tree.min_p[lane] = l.minP;
     params.anchor[lane] = tree.anchor[lane] = l.anchor;
     tree.depth[lane] = l.depth;
     tree.chain[lane] = l.chain;

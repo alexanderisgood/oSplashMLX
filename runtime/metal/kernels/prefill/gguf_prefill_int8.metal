@@ -1,5 +1,5 @@
 // Int8-activation prefill GEMMs for the formats the tile decodes (QUANT_PREFILL_INT8_FORMATS): MLX affine 4-, 5- and
-// 8-bit weights in groups of 64 (af4g64, af5g64, af8g64) and Q8_0 (ops::LinearTile::GgufPrefillInt8). Each 64-input
+// 8-bit weights in groups of 64 or 128 (af4g64, af5g64, af8g64, af8g128) and Q8_0 (ops::LinearTile::GgufPrefillInt8). Each 64-input
 // group g of a chunk row is quantized to int8 codes qa with its own scale sa_g, and with w = s * q + z per affine
 // weight group:
 //
@@ -25,18 +25,11 @@
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/gguf_tile.h"
-#include "metal/kernels/common/int8_activations.h"
+#include "metal/kernels/common/prefill_int8_write.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 using namespace metal;
-
-// The schedule position, within its 32-group, of the input at slot s of the planes: chunk c = s >> 3 is lane half
-// c >> 1 and step half c & 1; chunk slot u holds step bit (u >> 1) & 1 and lane input ((u & 1) << 1) | (u >> 2).
-inline uint prefill_int8_position(uint slot) {
-  const uint c = slot >> 3, u = slot & 7;
-  return 16 * (c >> 1) + 4 * (2 * (c & 1) + ((u >> 1) & 1)) + (((u & 1) << 1) | (u >> 2));
-}
 
 // grid (groups / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows): simdgroup s of threadgroup (b, row) quantizes group
 // b * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + s of the row by the int8-activation rule
@@ -52,17 +45,7 @@ kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]],
   if (g >= p.input_size / GGUF_PREFILL_INT8_GROUP || row >= p.rows) return;
   const ulong at = ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP;
   const bfloat b0 = input[at + lane], b1 = input[at + 32 + lane];
-  const float x0 = float(b0), x1 = float(b1);
-  const Int8Block block = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
-  const int q0 = int8_activation_code(x0, block.inverse), q1 = int8_activation_code(x1, block.inverse);
-  const uint position = prefill_int8_position(quant_slot(lane));
-  codes[at + position] = char(q0);
-  codes[at + 32 + position] = char(q1);
-  const int sum = simd_sum(q0 + q1);
-  const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));
-  if (lane != 0) return;
-  ((device uint2 *)scales)[ulong(g) * p.storage_rows + row] =
-      uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
+  prefill_int8_write(b0, b1, lane, codes + at, scales + ulong(g) * p.storage_rows + row);
 }
 
 // The (column tile, row tile) of tile index `at` of grid.x column tiles by grid.y row tiles:
@@ -91,7 +74,9 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
     const uint rows = (p.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,                                  \
                at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                            \
     if (at >= p.column_tiles * rows) return;                                                                           \
-    prefill_int8_tile<F, Ep>(codes, scales, w0, w1, meta, output, aux,                                                 \
+    prefill_int8_project<F>(codes, scales, w0, w1, meta, [&](int, ulong o, float v) {                                \
+                               output[o] = gguf_epilogue<Ep>(v, aux, o);                                                \
+                             },                                                 \
                              {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size},    \
                              prefill_int8_walk(at, uint2(p.column_tiles, rows)), lane, simd_group);                    \
   }

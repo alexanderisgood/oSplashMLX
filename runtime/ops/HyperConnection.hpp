@@ -53,12 +53,13 @@ struct HyperConnection final {
   // (hyper_connection_norm_compiled). With `branch`, the streams first take
   // the block output `branch` by the injection weights `weights` holds, as
   // addCombine adds it, in the same dispatch. A register-tile projection
-  // reading the output prepares its own table.
-  static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
+  // reading the output prepares its own table. PrefillInt8 emits codes and scales for down.
+  static PreparedInput addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                      HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {});
-  // silu(low / streams) in place or, with a table layout, into the table
-  // alone, leaving `low` as it was: a mix's low step, where its down
+                      HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {},
+                      LinearScratch scratch = {}, LinearInput layout = LinearInput::Plain);
+  // silu(low / streams) in place (plus codes and scales with PrefillInt8), or into
+  // Table16 alone: a mix's low step, where its down
   // projection does not apply it (LinearEpilogue::HyperLow).
   static PreparedInput addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape, uint32_t rows,
                               LinearScratch scratch = {}, LinearInput layout = LinearInput::Plain);
@@ -67,6 +68,9 @@ struct HyperConnection final {
   static PreparedInput addMix(metal::CommandGraph &graph, metal::MetalBuffer normalized, metal::MetalBuffer gate,
                               metal::MetalBuffer mixed, HyperShape shape, uint32_t rows, LinearScratch scratch = {},
                               LinearInput layout = LinearInput::Plain);
+  // Encode an unsplit af8g64 column or matrix projection and plain four-stream mix together if supported.
+  static bool addUpMix(metal::CommandGraph &graph, metal::MetalBuffer low, const Projection &up,
+                       const LinearPlan &plan, metal::MetalBuffer normalized, metal::MetalBuffer mixed, HyperShape shape);
   // Every stream plus the block's output scaled by the stream's injection
   // weight.
   static void addCombine(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer branch,

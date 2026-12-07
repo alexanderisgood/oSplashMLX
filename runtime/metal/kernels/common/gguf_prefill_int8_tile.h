@@ -1,6 +1,6 @@
 #pragma once
 // The int8-activation tile for the formats it decodes (QUANT_PREFILL_INT8_FORMATS: MLX affine 4-, 5- and 8-bit weights
-// in groups of 64 and Q8_0), which the dense prefill GEMMs (kernels/prefill/gguf_prefill_int8.metal) and the MoE
+// in groups of 64 or 128 and Q8_0), which the dense prefill GEMMs (kernels/prefill/gguf_prefill_int8.metal) and the MoE
 // experts' prefill passes (kernels/shared/moe_int8.metal) run: see gguf_prefill_int8.metal for its arithmetic and
 // fragment schedules.
 #include "metal/abi/Gguf.h"
@@ -33,13 +33,26 @@ inline uint prefill_int8_fifth(uint b) {
   return ((b & 1u) | ((b & 0x10u) << 4) | ((b & 2u) << 15) | ((b & 0x20u) << 19)) << 4;
 }
 
+// Visit this lane's live output elements in fragment order, including partial row tiles.
+template <class Store>
+inline void prefill_int8_elements(uint row_base, uint col_base, PrefillInt8Shape p, short2 coord, Store store) {
+#pragma unroll
+  for (int i = 0; i < kInt8RowFrags; ++i)
+#pragma unroll
+    for (int e = 0; e < kInt8Elements; ++e) {
+      const uint row = row_base + coord.y + i * kInt8FragM + ((e & 7) >> 2) * 8;
+      if (row >= p.rows) continue;
+      const uint col = col_base + coord.x + (e & 3) + 16 * (e >> 3);
+      store(i, e, ulong(row) * p.out_stride + p.out_offset + col);
+    }
+}
+
 // A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
 // tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
 // of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS).
-template <uint F, GgufEpilogue Ep>
-inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
-                              device const uchar *w1, device const uchar *meta, device bfloat *output,
-                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
+template <uint F, class Store>
+inline void prefill_int8_project(device const char *codes, device const float2 *scales, device const uchar *w0,
+                              device const uchar *w1, device const uchar *meta, Store store, PrefillInt8Shape p, uint2 tile, ushort lane,
                               ushort simd_group, float scale = 1.0f) {
   using namespace mpp::tensor_ops;
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
@@ -50,7 +63,9 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
   constexpr uint T = QUANT_TILE_ROWS;
   const int K = int(p.input_size), M = int(p.rows), groups = K / GGUF_PREFILL_INT8_GROUP;
-  const uint plane_groups32 = p.plane_input_size / 32, plane_units = p.plane_input_size / GGUF_PREFILL_INT8_GROUP;
+  constexpr uint kMetaGroups = kQuantFormats[F].meta_groups;
+  constexpr uint kGroupShift = kMetaGroups == 4 ? 1 : 0;
+  const uint plane_groups32 = p.plane_input_size / 32, plane_units = plane_groups32 / kMetaGroups;
   const int row_base = int(tile.y) * BM, col_base = int(tile.x) * BN + simd_group * kInt8FragN;
   const short2 coord = prefill_int8_coord(lane);
   const int cx = coord.x >> 2;
@@ -89,8 +104,8 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   // their scales times their codes' sums, with the s, z of the lane's two runs of four columns. The tile multiplies
   // 8-bit codes q as q - 128, so theirs take z + 128 s: s q + z = s (q - 128) + (z + 128 s).
   const auto affine_fold = [&](int g) __attribute__((always_inline)) {
-    const uint4 mv0 = *((device const uint4 *)(ml + ulong(g) * T));
-    const uint4 mv1 = *((device const uint4 *)(ml + ulong(g) * T + 16));
+    const uint4 mv0 = *((device const uint4 *)(ml + ulong(g >> kGroupShift) * T));
+    const uint4 mv1 = *((device const uint4 *)(ml + ulong(g >> kGroupShift) * T + 16));
     float2 sa[kInt8RowFrags][2];
 #pragma unroll
     for (int i = 0; i < kInt8RowFrags; ++i)
@@ -211,13 +226,7 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       affine_fold(g);
     }
   }
-#pragma unroll
-  for (int i = 0; i < kInt8RowFrags; ++i)
-#pragma unroll
-    for (int e = 0; e < kInt8Elements; ++e) {
-      const int m = m_base + i * kInt8FragM + ((e & 7) >> 2) * 8;
-      if (m >= M) continue;
-      const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + (e & 3) + 16 * (e >> 3);
-      output[o] = gguf_epilogue<Ep>(cf[i][e] * scale, aux, o);
-    }
+  prefill_int8_elements(row_base, col_base, p, coord, [&](int i, int e, ulong o) {
+    store(i * kInt8Elements + e, o, cf[i][e] * scale);
+  });
 }

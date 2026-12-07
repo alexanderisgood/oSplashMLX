@@ -119,7 +119,7 @@ struct GgufPrefillSegmentsParams {
 static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill parameters are 36 bytes on both sides");
 
 // Int8 prefill tile (kernels/prefill/gguf_prefill_int8.metal), MLX affine
-// weights in groups of 64 and Q8_0: gguf_prefill_int8_quantize writes each
+// weights in groups of 64 or 128 and Q8_0: gguf_prefill_int8_quantize writes each
 // 64-input group of each chunk row as int8 codes and a float2 (scale, scale *
 // sum of the codes); gguf_prefill_int8_<format>_<a|r|g> multiplies them by the
 // weight codes in int8 and folds each group's affine correction (each Q8_0
@@ -140,6 +140,11 @@ static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill p
 // gguf_prefill_int8_quantize: one simdgroup per (row, group), this many per
 // threadgroup; grid (group blocks, rows).
 #define GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS 8u
+// Row stride shared by the projection and producers of its INT8 scales.
+inline constexpr uint32_t gguf_prefill_storage_rows(uint32_t rows) {
+  return (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+}
+
 struct GgufPrefillInt8QuantizeParams {
   uint32_t input_size;    // K
   uint32_t rows;          // rows of the chunk

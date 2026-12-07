@@ -1547,7 +1547,27 @@ inline void tree_expand(threadgroup TreeLattice &lattice,
   const float weight = !candidate                                 ? 0.0f
                        : temperature == 0.0f || !(own_q > 0.0f) ? own_q
                                                                  : exp((log(own_q) - log(top)) / temperature);
-  const float probability = weight / simd_sum(weight);
+  float probability = weight / simd_sum(weight);
+  const uint k = params.top_k[lane];
+  const float nucleus = params.top_p[lane], minimum = params.min_p[lane];
+  if (temperature > 0.0f && (minimum > 0.0f || (k && k < Candidates) || nucleus < 1.0f)) {
+    const float cutoff = minimum * simd_max(probability);
+    float open = probability >= cutoff ? probability : 0.0f;
+    bool kept = false;
+    float mass = 0.0f;
+    for (uint i = 0; i < (k ? min(k, Candidates) : Candidates); ++i) {
+      const float largest = simd_max(open);
+      if (largest == 0.0f || (i && nucleus < 1.0f && mass >= nucleus)) break;
+      const uint winner = simd_min(open == largest ? simd_lane : Candidates);
+      if (simd_lane == winner) {
+        kept = true;
+        open = 0.0f;
+      }
+      mass += largest;
+    }
+    const float retained = kept ? probability : 0.0f;
+    probability = retained / simd_sum(retained);
+  }
   if (candidate)
     rows.next[row][simd_lane] = probability;
   const float key = candidate && temperature > 0.0f && probability > 0.0f

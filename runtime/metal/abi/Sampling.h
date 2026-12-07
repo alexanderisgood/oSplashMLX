@@ -248,7 +248,7 @@ static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH
 // its parent's rejection sampling tests every child it drew. A greedy lane's
 // row (temperature[l] 0) takes its most
 // likely candidates; a sampled lane's draws them without replacement from
-// q_T, the candidates' probabilities at the lane's temperature T, its
+// q_T, the candidates' probabilities at the lane's temperature T after min-p, top-k and nucleus filtering, its
 // Gumbel-top-k: the largest log q_T + G, G a Gumbel of the row's key and the
 // candidate's token, a row's key a hash of its parent's and its token, the
 // anchor's the lane's noise[l] (a 64-bit seed, low word first), so that every
@@ -267,10 +267,13 @@ struct DraftTreeParams {
   float intercept[SPLASH_MAXIMUM_BATCH_WIDTH][SPLASH_DRAFT_PROPOSAL_TOKENS];
   float temperature[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t noise[SPLASH_MAXIMUM_BATCH_WIDTH][2];
+  uint32_t top_k[SPLASH_MAXIMUM_BATCH_WIDTH];
+  float top_p[SPLASH_MAXIMUM_BATCH_WIDTH];
+  float min_p[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
 static_assert(sizeof(DraftTreeParams) ==
-                  8 + 4 * SPLASH_STOP_TOKENS + (32 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
+                  8 + 4 * SPLASH_STOP_TOKENS + (44 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft tree parameters are the same size on both sides");
 
 // The rows of a decode cycle (draft_verify_rows): the `rows` rows of its

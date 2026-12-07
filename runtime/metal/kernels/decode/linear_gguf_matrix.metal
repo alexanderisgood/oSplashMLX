@@ -58,7 +58,7 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
     typedef decltype(f) F;
     quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
     matrix_sums<F, Fragments>(
-        input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, column0, begin + sg, end, GGUF_COLUMN_SPLITS,
+        const_cast<device bfloat *>(input) + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, column0, begin + sg, end, GGUF_COLUMN_SPLITS,
         shared.table, ushort(lane), [&](ushort fi, auto elements) __attribute__((always_inline)) {
           // The fragment's live rows, which alone meet: a plan's rows past them are padding.
           const uint first = uint(fi) * kMatrixFragmentRows,
@@ -101,6 +101,40 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
 }
 
 } // namespace gguf_matrix
+
+// Qwen4's unsplit 16-row af8g64 up tile. Reuse the matrix projection's
+// fragment products and K reduction, including rounding each gate to BF16.
+kernel void hyper_up_mix_af8g64(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+    device uchar *meta [[buffer(2)]], device const bfloat *normalized [[buffer(3)]], device bfloat *mixed [[buffer(4)]],
+    constant HyperConnectionParams &p [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint K = 256, N = GGUF_COLUMN_COLUMNS, M = kMatrixFragmentRows;
+  threadgroup bfloat input[M * K];
+  threadgroup float parts[GGUF_COLUMN_SPLITS][M][N];
+  for (uint i = tid; i < M * K; i += GGUF_COLUMN_THREADS) input[i] = low[i];
+  float sums[gguf_matrix::kOutputs] = {};
+  for (uint stream = 0; stream < p.streams; ++stream) {
+    const uint col = tile * N + stream * p.hidden;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    matrix_sums<FmtAF8G64, 1>(input, K, w0, meta, meta, col, sg, K / 32, GGUF_COLUMN_SPLITS, nullptr, lane,
+      [&](ushort, auto elements) {
+        elements([&](uint r, uint c, float v) { parts[sg][r][c] = v; });
+      });
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint o = 0; o < gguf_matrix::kOutputs; ++o) {
+      const uint i = tid + o * GGUF_COLUMN_THREADS, r = i / N, c = i % N;
+      if (r >= p.rows) continue;
+      float total = 0.0f;
+      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += parts[s][r][c];
+      const ulong at = ulong(r) * p.streams * p.hidden + col + c;
+      sums[o] += float(normalized[at]) * splash_sigmoid(float(bfloat(total)));
+    }
+  }
+  for (uint o = 0; o < gguf_matrix::kOutputs; ++o) {
+    const uint i = tid + o * GGUF_COLUMN_THREADS, r = i / N;
+    if (r < p.rows) mixed[ulong(r) * p.hidden + tile * N + i % N] = bfloat(sums[o] / p.streams);
+  }
+}
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions, row groups), GGUF_COLUMN_THREADS threads; a row
 // group holds up to 16 F rows (F fragments: _m16, _m32, _m48, _m64), and the input buffer holds as many a row group

@@ -109,6 +109,39 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
 
 } // namespace gguf_column
 
+// The rank-256 input has one group of 32 per SIMD group. Share the live input
+// rows over four stream projections and preserve column_dot_rows' reduction order.
+kernel void hyper_up_mix_column_af8g64(device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+    device uchar *meta [[buffer(2)]], device const bfloat *normalized [[buffer(3)]], device bfloat *mixed [[buffer(4)]],
+    constant HyperConnectionParams &p [[buffer(5)]], uint tile [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint K = 256, Streams = HYPER_CONNECTION_MAXIMUM_STREAMS, Rows = GGUF_COLUMN_ROWS;
+  static_assert(K / 32 == GGUF_COLUMN_SPLITS);
+  alignas(16) threadgroup bfloat input[Rows * K];
+  threadgroup float parts[Streams][GGUF_COLUMN_SPLITS][Rows][GGUF_COLUMN_COLUMNS];
+  for (uint i = tid; i < p.rows * K; i += GGUF_COLUMN_THREADS) input[i] = low[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint col = tile * GGUF_COLUMN_COLUMNS + lane;
+  for (uint s = 0; s < Streams; ++s) {
+    float sums[Rows];
+    column_dot_rows<FmtAF8G64, Rows>([&](uint r) { return input + r * K; }, p.rows, K, w0, meta, meta,
+                                     col + s * p.hidden, sg, sg + 1, nullptr, sums);
+    for (uint r = 0; r < p.rows; ++r) parts[s][sg][r][lane] = sums[r];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg) return;
+  for (uint r = 0; r < p.rows; ++r) {
+    float mixedValue = 0.0f;
+    for (uint s = 0; s < p.streams; ++s) {
+      float gate = 0.0f;
+      for (uint i = 0; i < GGUF_COLUMN_SPLITS; ++i) gate += parts[s][i][r][lane];
+      const ulong at = (ulong(r) * Streams + s) * p.hidden + col;
+      mixedValue += float(normalized[at]) * splash_sigmoid(float(bfloat(gate)));
+    }
+    mixed[ulong(r) * p.hidden + col] = bfloat(mixedValue / p.streams);
+  }
+}
+
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions), GGUF_COLUMN_THREADS threads. Bindings: input, the
 // tensor's planes (w0, w1, meta), output; then the residual (_r), or a one-pass gate/up's up planes (_gate_up: the
 // first are the gate's); then the split partials and counters (any buffer when unsplit) and GgufColumnParams.

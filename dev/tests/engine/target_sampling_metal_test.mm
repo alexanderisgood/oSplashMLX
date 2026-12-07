@@ -3331,6 +3331,92 @@ void childTestsUnderAFloor(MetalBackend &backend, const SamplingPolicy &policy, 
     require(failed.empty(), variant + failed);
 }
 
+// Inspect the proposal passed to rejection sampling, even when the layout omits a child.
+void checkDraftNuclei(MetalBackend &backend, const DraftSelector &selector, DraftSelectorBuffers trees,
+                      const DraftCodebooks &codebooks, uint32_t vocabulary) {
+  const size_t queries = kLanes * SPLASH_DRAFT_QUERY_ROWS;
+  trees.logits = allocate(backend, queries * vocabulary * sizeof(float));
+  trees.selectorHidden = allocate(backend, queries * SPLASH_DRAFT_SELECTOR_RANK * sizeof(uint16_t));
+  std::memset(trees.selectorHidden.contents(), 0, trees.selectorHidden.sizeBytes());
+  auto *logits = static_cast<float *>(trees.logits.contents());
+  std::fill_n(logits, queries * vocabulary, -50.0F);
+  for (size_t row = 0; row < queries; ++row)
+    for (uint32_t c = 0; c < kCandidates; ++c)
+      logits[row * vocabulary + c] = c < 3 ? 2.0F : 2.0F - 0.25F * (c - 2);
+  std::array<DraftTreeLane, kLanes> lanes{};
+  for (auto &l : lanes) {
+    l.anchor = 7;
+    l.depth = 2;
+    l.temperature = 1.0F;
+  }
+  const auto expand = [&] {
+    CommandGraph graph;
+    selector.add(graph, trees, codebooks, DraftVocabulary{}, vocabulary, lanes, SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  };
+  for (const float bad : {0.0F, 1.01F, std::numeric_limits<float>::quiet_NaN()}) {
+    lanes[0].topP = bad;
+    rejects(expand, "invalid draft nucleus", "invalid top-p passed through the selector");
+  }
+  lanes[0].topP = 1.0F;
+  for (const float bad : {-0.01F, 1.01F, std::numeric_limits<float>::quiet_NaN()}) {
+    lanes[0].minP = bad;
+    rejects(expand, "invalid draft nucleus", "invalid min-p passed through the selector");
+  }
+  lanes[0].minP = 0.0F;
+  expand();
+  const auto *next = static_cast<const float *>(trees.treeNext.contents());
+  const auto *draws = static_cast<const uint8_t *>(trees.treeDraws.contents());
+  std::array<std::array<double, kCandidates>, kLanes> base{};
+  for (uint32_t l = 0; l < kLanes; ++l)
+    std::copy_n(next + l * kBlock * kCandidates, kCandidates, base[l].begin());
+  struct Cut { uint32_t k; float p, minimum, temperature; };
+  constexpr std::array cuts{Cut{1, 1, 0, 1}, Cut{0, 0.00001F, 0, 1}, Cut{0, 1, 1, 1},
+                            Cut{3, 1, 0, 1}, Cut{0, 0.61F, 0, 1}, Cut{0, 1, 0.55F, 1},
+                            Cut{20, 0.95F, 0.05F, 1}, Cut{1, 0.001F, 1, 0}};
+  for (size_t round = 0; round < cuts.size(); ++round) {
+    for (uint32_t l = 0; l < kLanes; ++l) {
+      const auto cut = cuts[(round + l) % cuts.size()];
+      lanes[l].topK = cut.k;
+      lanes[l].topP = cut.p;
+      lanes[l].minP = cut.minimum;
+      lanes[l].temperature = cut.temperature;
+      lanes[l].noise = round * 17 + l;
+    }
+    expand();
+    for (uint32_t l = 0; l < kLanes; ++l) {
+      std::array<uint32_t, kCandidates> order{};
+      std::iota(order.begin(), order.end(), 0);
+      std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return base[l][a] > base[l][b]; });
+      std::array<double, kCandidates> expected{};
+      double sum = 0.0;
+      unsigned count = 0;
+      for (auto i : order) {
+        if (lanes[l].temperature && ((lanes[l].topK && count == lanes[l].topK) ||
+            (lanes[l].topP < 1 && sum >= lanes[l].topP) || base[l][i] < lanes[l].minP * base[l][order[0]])) break;
+        expected[i] = base[l][i];
+        sum += expected[i];
+        ++count;
+      }
+      const auto *q = next + l * kBlock * kCandidates;
+      require(std::abs(std::accumulate(q, q + kCandidates, 0.0) - 1.0) < 1e-5, "draft nucleus mass");
+      for (uint32_t i = 0; i < kCandidates; ++i)
+        require(expected[i] ? std::abs(q[i] - expected[i] / sum) < 1e-5 : q[i] == 0, "draft nucleus probability");
+      uint32_t seen = 0;
+      for (uint32_t i = 0; i < kChildren; ++i) {
+        const auto drawn = draws[l * kBlock * kChildren + i];
+        if (i >= count) {
+          require(drawn == 0xff, "draft drew beyond its support");
+        } else {
+          require(drawn < kCandidates && q[drawn] > 0 && !(seen & (1U << drawn)), "invalid draft draw");
+          if (!lanes[l].temperature) require(drawn == order[i], "greedy draft order changed");
+          seen |= 1U << drawn;
+        }
+      }
+    }
+  }
+}
+
 // The selector's own trees select from the target, Monte Carlo, end to end
 // on the device, where childTestsOnTrees' and childTestsUnderAFloor's draws
 // are the host's: each run, draft_select_tree grows every lane's tree from
@@ -3354,7 +3440,7 @@ void childTestsUnderAFloor(MetalBackend &backend, const SamplingPolicy &policy, 
 // four children walked 443 to 902 times), at which a correct sampler fails
 // one with probability 4.7e-4 (the chi-square tail past nu + 5 sqrt(2 nu)),
 // all five below 2.4e-3; the seeds are fixed, so a passing run repeats.
-void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &policy) {
+void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &policy, bool compareFiltering = false) {
   constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 3, kDraftRows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
   Sampling sampling(vocabulary);
@@ -3364,7 +3450,15 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   const std::array<uint32_t, kLanes> tableRows{};
   const std::vector<SamplingPolicy> policies(kLanes, policy);
   Random random(0x73656c64);
-  const TreeTargets t = treeTargets(vocabulary, policy, false, random);
+  TreeTargets t = treeTargets(vocabulary, policy, false, random);
+  if (compareFiltering) {
+    // Same leading logits on both sides. The draft's unfiltered tail wastes proposals on
+    // tokens outside the target nucleus. Alternate filtered and unfiltered lanes in one batch.
+    std::fill(t.anchor.begin(), t.anchor.end(), -30.0F);
+    for (uint32_t i = 0; i < kCandidates; ++i)
+      t.anchor[t.first.ids[i]] = std::log(float(t.first.q[i]));
+    t.root = referenceDistribution(t.anchor.data(), vocabulary, policy);
+  }
   // The draft's rows: at position 0 the anchor's candidates at their draft
   // probabilities, at position 1 the children's shared ones at the first
   // child's, every other token far below. bf16 edge factors of 0.1 at most,
@@ -3410,6 +3504,8 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
       draft[(uint64_t{lane} * kDraftRows + 1) * vocabulary + t.first.ids[i]] = std::log(float(t.first.q[i]));
       draft[(uint64_t{lane} * kDraftRows + 2) * vocabulary + t.second[0].ids[i]] = std::log(float(t.second[0].q[i]));
     }
+  if (compareFiltering) checkDraftNuclei(backend, selector, trees, codebooks, vocabulary);
+  std::array<uint32_t, 2> firstAccepted{}, tested{};
   const StepRows step{kLanes, kLanes * kTreeRows, kNarrowLaneRows};
   std::array<uint32_t, kLanes> limits{};
   limits.fill(step.laneCap);
@@ -3422,13 +3518,20 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   const auto indexOf = [&](uint32_t token) {
     return static_cast<uint32_t>(std::find(t.first.ids.begin(), t.first.ids.end(), token) - t.first.ids.begin());
   };
-  std::vector<uint32_t> anchorCounts(vocabulary, 0);
+  std::array anchorCounts{std::vector<uint32_t>(vocabulary), std::vector<uint32_t>(vocabulary)};
   std::vector<std::vector<uint32_t>> childCounts(kCandidates, std::vector<uint32_t>(vocabulary, 0));
   for (uint32_t run = 0; run < kRuns; ++run) {
     std::vector<DraftTreeLane> lanes;
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
       lanes.push_back({7, 2, 0, 3, DraftCalibration{}, policy.temperature,
                        uint64_t{random.next()} << 32 | random.next()});
+      if (!compareFiltering || lane % 2) {
+        auto &l = lanes.back();
+        l.topK = policy.topK;
+        l.topP = policy.topP;
+        l.minP = policy.minP;
+      }
+    }
     CommandGraph layout;
     selector.add(layout, trees, codebooks, DraftVocabulary{}, vocabulary, lanes, SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
     DraftSelector::addVerifyRows(layout, trees, step);
@@ -3455,15 +3558,28 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
     const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
       const uint32_t *kept = static_cast<const uint32_t *>(acceptance.outputTokens.contents()) + laneRows[lane].first;
-      ++anchorCounts[kept[0]];
+      ++anchorCounts[compareFiltering ? lane % 2 : 0][kept[0]];
+      const auto *ids = static_cast<const uint32_t *>(trees.candidates.contents()) + lane * kPositions * kCandidates;
+      const auto first = static_cast<const uint8_t *>(trees.treeDraws.contents())[lane * kBlock * kChildren];
+      require(first < kCandidates, "selector root drew no child");
+      firstAccepted[lane % 2] += ids[first] == kept[0];
+      ++tested[lane % 2];
       if (retained[lane] >= 2)
         ++childCounts[indexOf(kept[0])][kept[1]];
     }
   }
+  if (compareFiltering) {
+    const double unfiltered = double(firstAccepted[0]) / tested[0], filtered = double(firstAccepted[1]) / tested[1];
+    require(filtered > unfiltered + 0.03, "nucleus filtering did not improve first-child acceptance on matching logits");
+    std::cout << "First-child acceptance on matching logits: " << unfiltered << " unfiltered, " << filtered << " filtered\n";
+  }
   const std::string variant = "the selector's draws at temperature " + std::to_string(policy.temperature) + ": ";
   std::string text;
-  require(followsDistribution(anchorCounts, t.root.probabilities, variant + "the anchor's selections", text),
-          variant + "the anchor's selections: " + text);
+  for (uint32_t group = 0; group < (compareFiltering ? 2u : 1u); ++group) {
+    const std::string label = variant + (compareFiltering && !group ? "unfiltered" : "filtered") + " anchor selections";
+    const bool follows = followsDistribution(anchorCounts[group], t.root.probabilities, label, text);
+    require(follows, label + ": " + text);
+  }
   uint32_t children = 0;
   for (uint32_t i = 0; i < kCandidates; ++i) {
     if (std::accumulate(childCounts[i].begin(), childCounts[i].end(), 0U) < 300)
@@ -3652,6 +3768,7 @@ int main(int argc, char **argv) {
     childTestsUnderAFloor(backend, SamplingPolicy{20, 1.0F, 0.95F}, true);
     stage = "child tests of the selector's own draws";
     childTestsOfTheSelectorsDraws(backend, SamplingPolicy{20, 0.7F, 0.95F});
+    childTestsOfTheSelectorsDraws(backend, {.topK = 20, .temperature = 1.0F, .topP = 0.95F, .minP = 0.05F}, true);
     for (const uint32_t vocabulary : {1003U, 248320U}) {
       uint32_t changedSelections = 0;
       for (const uint32_t lanes : kLaneCounts) {
