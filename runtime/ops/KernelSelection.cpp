@@ -88,11 +88,20 @@ constexpr uint64_t matrixBytesInFlight(uint32_t bits16) noexcept {
 // The matrix tile's split of a unit of `bits16` sixteenths of a bit per
 // weight on a device of `bytesPerSecond` (MatrixLaw); a unit of no known bits
 // as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
+uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint64_t bytesPerSecond) {
+  uint32_t window = law.latencyNanoseconds, limit = law.maximumSplits;
+  // On M5 Pro the 392-tile af8g64 input projection wins at S2 (R4)
+  // and S4 (R8). Longer K and R16 won at S2. Keep large heads on the
+  // bandwidth law and keep the measured window local to 8-bit weights.
+  if (law.eightBitWindowNanoseconds && rows <= 16 && n <= 16384 && k >= 2048 && bits16 >= 128 && bits16 <= 144) {
+    const bool four = rows > 4 && rows <= 8 && k == 2048;
+    window = law.eightBitWindowNanoseconds * (four ? 2 : 1);
+    limit = four ? 4 : 2;
+  }
   const uint64_t grid = n / GGUF_COLUMN_COLUMNS, inFlight = matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16),
-                 need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
+                 need = bytesPerSecond / 1'000'000 * window / 1'000;
   uint32_t splits = 1;
-  while (splits < law.maximumSplits && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
+  while (splits < limit && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
          (k / 32) % (2 * splits) == 0)
     splits *= 2;
   return splits;
@@ -272,7 +281,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // tile runs bf16 activations alone, unmeasured against them.
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(*p.matrixSplits, n, k, w.rows, unit.weightBits16, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -400,7 +409,8 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
-        matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
+        std::max(matrixSplits(*p.matrixSplits, n, k, w.rows, kLeastWeightBits16, calibration.memoryBytesPerSecond),
+                 matrixSplits(*p.matrixSplits, n, k, w.rows, 128, calibration.memoryBytesPerSecond));
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
@@ -513,9 +523,11 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // 8-row tiles read them again for each further 8 routes (a block's rows
   // route alike).
   config.narrowRows = calibration.moe.narrowRows;
+  config.matrixPasses = step == StepKind::Decode && calibration.projection.matrixSplits &&
+                        rows > GGUF_COLUMN_ROWS && rows <= 16;
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
-                      : routes <= shape.experts ? MoeExpertTile::M8
+                      : (config.matrixPasses || routes <= shape.experts) ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64

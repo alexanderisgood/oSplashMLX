@@ -63,7 +63,7 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
 // x is so one column tile's row tiles of a block, whatever the column count; a grid of (column tiles, row tiles)
 // kept them together only where the column tiles were a multiple of 16 (M6: 260 column tiles took 29% longer than
 // 256 at 2048 rows). aux (buffer 6) is the residual or the gate, the output for the plain epilogue, which reads none.
-#define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep)                                                                         \
+#define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep, Strips)                                                                 \
   kernel void gguf_prefill_int8_##f##_##ep(                                                                            \
       device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                               \
       device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                      \
@@ -71,18 +71,32 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
       device const bfloat *aux [[buffer(6)]], constant GgufPrefillInt8Params &p [[buffer(7)]],                         \
       uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                           \
       ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                          \
-    const uint rows = (p.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,                                  \
-               at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                            \
+    constexpr uint strips = Strips;                                                                                    \
+    const uint height = GGUF_PREFILL_INT8_ROWS * strips, rows = (p.rows + height - 1) / height;                        \
+    const uint at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                            \
     if (at >= p.column_tiles * rows) return;                                                                           \
-    prefill_int8_project<F>(codes, scales, w0, w1, meta, [&](int, ulong o, float v) {                                \
-                               output[o] = gguf_epilogue<Ep>(v, aux, o);                                                \
-                             },                                                 \
-                             {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size},    \
-                             prefill_int8_walk(at, uint2(p.column_tiles, rows)), lane, simd_group);                    \
+    uint2 tile = prefill_int8_walk(at, uint2(p.column_tiles, rows));                                                   \
+    if constexpr (strips == 2) {                                                                                       \
+      tile.y = tile.y * 2 + simd_group / GGUF_PREFILL_INT8_SIMDGROUPS;                                                 \
+      if (tile.y * GGUF_PREFILL_INT8_ROWS >= p.rows) return;                                                           \
+    }                                                                                                                  \
+    prefill_int8_project<F>(codes, scales, w0, w1, meta, [&](int, ulong o, float v) {                                  \
+                               output[o] = gguf_epilogue<Ep>(v, aux, o);                                               \
+                             },                                                                                        \
+                             {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size},   \
+                             tile, lane, strips == 1 ? simd_group : simd_group % GGUF_PREFILL_INT8_SIMDGROUPS);        \
   }
 #define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
-  GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone) GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual)                              \
-  GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate)
+  GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, 1) GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual, 1)                        \
+  GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate, 1)
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_FORMAT)
+// Four SIMD groups cover two 32-row strips of the same weight tile.
+// gguf-projection checks these candidates against the production walk.
+#define GGUF_INT8_WIDE(F, f)                                                                                           \
+  GGUF_PREFILL_INT8_KERNEL(F, f, a_m64, EpNone, 2) GGUF_PREFILL_INT8_KERNEL(F, f, r_m64, EpResidual, 2)                \
+  GGUF_PREFILL_INT8_KERNEL(F, f, g_m64, EpUpWithGate, 2)
+GGUF_INT8_WIDE(GGUF_FMT_AF8G64, af8g64)
+GGUF_INT8_WIDE(GGUF_FMT_AF8G128, af8g128)
+#undef GGUF_INT8_WIDE
 #undef GGUF_PREFILL_INT8_FORMAT
 #undef GGUF_PREFILL_INT8_KERNEL

@@ -948,7 +948,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   // Each expert pass runs the live tiles of its column tiles; gate and up run
   // in one pass (_gate_up, _gate_up_mixed where their formats differ), then
   // down.
-  uint32_t gateUpPasses = 0, downPasses = 0, int8Passes = 0;
+  uint32_t gateUpPasses = 0, downPasses = 0, int8Passes = 0, matrixPasses = 0;
   for (const ComputeDispatch &dispatch : graph.dispatches()) {
     const uint32_t *grid = nullptr;
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
@@ -961,7 +961,9 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     gateUpPasses += pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed");
     downPasses += pass.ends_with("_down");
     int8Passes += pass.starts_with("moe_expert_int8_");
+    matrixPasses += pass.starts_with("moe_expert_matrix_");
   }
+  require(matrixPasses == (plan.configuration().matrixPasses ? 2u : 0u), label + ": matrix expert dispatches");
   const bool int8 = int8Passes != 0;
   require(gateUpPasses == 1 && downPasses == 1 && (!int8 || int8Passes == 2),
           label + ": expected a fused gate/up pass and a down pass");
@@ -1122,7 +1124,19 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     require(!std::memcmp(result.output.data(), output, result.output.size() * 2),
             label + ": the output differs from a repeat of the run");
   }
-  if (int8) {
+  if (int8 || matrixPasses) {
+    if (int8) {
+      // The previous run prepared the compact codes. A producer supplying
+      // those bytes must save exactly the input quantization dispatch.
+      auto prepared = b.moe;
+      prepared.inputQuantized = true;
+      CommandGraph reuse;
+      splash::test::addMoeStep(reuse, prepared, m.weights, plan);
+      require(reuse.dispatches().size() + 1 == graph.dispatches().size(), label + ": MoE input quantization count");
+      std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+      static_cast<void>(backend.submitCommandAsync(reuse.dispatches()).wait());
+      require(!std::memcmp(result.output.data(), output, result.output.size() * 2), label + ": prepared input differs");
+    }
     // Replay the two passes with their exact live dimensions supplied directly.
     // The staged-only two-pass oracle below uses the staged tile's parameters.
     const auto &direct = graph.dispatches();
@@ -1327,6 +1341,14 @@ int int8Experts(MetalBackend &backend) {
     if (splash::ops::moeInt8Experts(kShape, {&block, 1}) != takes) {
       printf("  %s: moeInt8Experts %s the block FAIL\n", fmtName(f), takes ? "refuses" : "takes");
       ++failures;
+    }
+    if (runs && takes) {
+      Stats stats;
+      for (uint32_t rows : {3u, 4u, 8u, 9u, 15u, 16u}) {
+        MoeConfig c{rows <= 8 ? MoeExpertTile::M8 : MoeExpertTile::M16};
+        c.matrixPasses = true;
+        runPlan(backend, m, b, MoE::plan(kShape, rows, c), products, stats, formatNames(m) + " matrix decode");
+      }
     }
     for (const bool on : {true, false}) {
       const int before = failures;
@@ -2022,6 +2044,13 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
                                formats + " staged-only default");
   const MoeRun only = runPlan(staged, ms, bs, MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M8}), stagedProducts,
                               stats, formats + " staged-only", false);
+  if (staged.capabilities().appleGpuFamily >= 10) {
+    MoeConfig matrix{MoeExpertTile::M8};
+    matrix.matrixPasses = true;
+    const auto forced = runPlan(staged, ms, bs, MoE::plan(shape, rows, matrix), stagedProducts, stats,
+                                formats + " matrix forced staged", false);
+    require(forced.output == only.output, "matrix instrumentation differs from the staged passes");
+  }
   int failures = 0;
   uint32_t column = 0, changed = 0;
   for (uint32_t r = 0; r < rows; ++r) {

@@ -204,10 +204,11 @@ struct MoeGgufExpertParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t tiles; // MOE_TILES_*
+  uint32_t column_partitions = 1;
 };
 
-static_assert(sizeof(MoeGgufExpertParams) == 32,
-              "MoE GGUF expert parameters are 32 bytes on both sides");
+static_assert(sizeof(MoeGgufExpertParams) == 36,
+              "MoE GGUF expert parameters are 36 bytes on both sides");
 
 // An int8 expert pass of a prefill chunk (kernels/shared/moe_int8.metal,
 // ops/MoE.cpp): the grouped rows' int8 codes and scales (the dense prefill's
@@ -252,10 +253,11 @@ struct MoeGgufGateUpParams {
   uint32_t tiles; // MOE_TILES_*
   uint32_t input_rows;
   uint32_t routes_per_row;
+  uint32_t column_partitions = 1;
 };
 
-static_assert(sizeof(MoeGgufGateUpParams) == 48,
-              "MoE GGUF gate/up parameters are 48 bytes on both sides");
+static_assert(sizeof(MoeGgufGateUpParams) == 52,
+              "MoE GGUF gate/up parameters are 52 bytes on both sides");
 
 // One projection (gate, up or down) of the experts a load writes into their
 // slots (moe_expert_load, model/ExpertStore.cpp): rows x columns in `format`,

@@ -1,6 +1,7 @@
 // GGUF MoE experts on the staged decode tile (kernels/common/gguf_staged_tile.h).
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
+#include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
 
 // An expert pass decodes its tensors' formats alone, function constants 0 and 1 for the down pass (routed, shared) and
@@ -253,6 +254,48 @@ using MoeExpertGgufGateUpKernel = void(device bfloat *, device const MoeTileDesc
                                        device uchar *, device bfloat *, device const uint *, device const float *,
                                        device const uint *, constant MoeGgufGateUpParams &, constant ulong *, uint2,
                                        uint, uint);
+// Each half of the group covers one 16 x 32 fragment, with four SIMD
+// groups over K. Gate/up halves project the same columns. Down halves
+// project consecutive columns, preserving the grouping kernel's N/64 grid.
+constant constexpr uint kMoeMatrixSplits = 4, kMoeFragment = 16 * 32;
+template <uint Formats>
+inline void moe_matrix_parts(device bfloat *x, MoeGgufSegment s, uint k, uint origin, uint rows, bool column, uint splits,
+                             uint partition, uint lane, threadgroup half2 *table, threadgroup float *parts) {
+  moe_formats<Formats>()(s.format, [&](auto f) {
+    using F = decltype(f);
+    if (!kMoeColumnTiles) {
+      // Each staged partition uses two fragment slots for its ping-pong
+      // weight stage, then parks its sums at the front of that stage.
+      static_assert(2 * kMoeFragment * sizeof(float) >= kStagedSimdgroupStage * sizeof(half));
+      if (partition < splits) {
+        threadgroup float *stage = parts + partition * 2 * kMoeFragment;
+        moe_gate_up_staged<F, 16, true>(x, s, 1.0f, k, origin, reinterpret_cast<threadgroup half *>(stage),
+            table, lane, moe_partition_first(k / 32, partition, splits), moe_partition_first(k / 32, partition + 1, splits));
+      }
+    } else if (column) {
+      if (partition >= splits) return;
+      float sums[GGUF_COLUMN_ROWS];
+      const uint steps = k / 32;
+      column_dot_rows<F, GGUF_COLUMN_ROWS>([&](uint r) { return x + ulong(r) * k; }, rows, k, s.w0, s.w1, s.meta,
+          origin + lane, moe_partition_first(steps, partition, splits),
+          moe_partition_first(steps, partition + 1, splits), table, sums);
+      for (uint r = 0; r < rows; ++r) parts[partition * kMoeFragment + r * 32 + lane] = sums[r];
+    } else {
+      matrix_sums<F, 1>(x, k, s.w0, s.w1, s.meta, origin, partition, k / 32, kMoeMatrixSplits, table, lane,
+          [&](ushort, auto elements) {
+            elements([&](uint r, uint c, float v) { parts[partition * kMoeFragment + r * 32 + c] = v; });
+          });
+    }
+  });
+}
+
+inline float moe_matrix_total(threadgroup const float *parts, uint i, uint splits) {
+  float total = parts[i];
+  const uint stride = kMoeColumnTiles ? kMoeFragment : 2 * kMoeFragment;
+  for (uint p = 1; p < splits; ++p) total += parts[p * stride + i];
+  return total;
+}
+
 template [[host_name("moe_expert_gguf_m8_gate_up")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 1, MoeSiluGate, 1>;
 // The 16-row passes, a decode step's of 9 to 16 rows on a GPU whose narrow
@@ -313,3 +356,92 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_softcap4_25")]] kernel Moe
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
 template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
+
+template <uint Shared, class Activation>
+kernel void moe_expert_matrix_gate_up(device bfloat *input [[buffer(0)]],
+                                    device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                    device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
+                                    device uchar *gsw1 [[buffer(4)]], device uchar *gsmeta [[buffer(5)]],
+                                    device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
+                                    device uchar *usmeta [[buffer(8)]], device bfloat *output [[buffer(9)]],
+                                    device const uint *slots [[buffer(10)]],
+                                    device const float *expert_scales [[buffer(11)]],
+                                    device const uint *routes [[buffer(12)]],
+                                    constant MoeGgufGateUpParams &p [[buffer(13)]],
+                                    constant ulong *chunks [[buffer(14)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint simd_lane [[thread_index_in_simdgroup]],
+                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  (void)routes; // Matrix tiles always consume gathered rows.
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const uint side = simd_group / kMoeMatrixSplits, part = simd_group % kMoeMatrixSplits;
+  const uint tid = simd_group * 32 + simd_lane, origin = group.x * 32;
+  const auto segment = [&](uint projection) {
+    return moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
+        projection ? p.up_routed_format : p.gate_routed_format, projection ? p.up_shared_format : p.gate_shared_format,
+        slots, chunks, p.floor_slots, p.chunk_slots, projection, projection ? usw0 : gsw0,
+        projection ? usw1 : gsw1, projection ? usmeta : gsmeta);
+  };
+  const MoeGgufSegment s = segment(side);
+  threadgroup half2 tables[2][kQuantPairTableEntries];
+  // Gate and up may have different codebooks. All lanes of each side
+  // populate its table, then all halves meet outside format-dependent code.
+  moe_formats<4>()(s.format, [&](auto f) {
+    quant_pair_entries<decltype(f)>(tables[side], tid % 128, 128);
+  });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float parts[2][kMoeMatrixSplits * kMoeFragment];
+  const bool column = moe_column_tile(tiles, t);
+  const uint splits = !kMoeColumnTiles || column ? p.column_partitions : kMoeMatrixSplits;
+  moe_matrix_parts<4>(input + ulong(tile.first_row) * p.input_size, s, p.input_size, origin, tile.rows,
+                      column, splits, part, simd_lane, tables[side], parts[side]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float gs = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
+  const float us = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
+  for (uint i = tid; i < tile.rows * 32; i += 256) {
+    const float gate = float(bfloat(moe_matrix_total(parts[0], i, splits) * gs));
+    const float up = float(bfloat(moe_matrix_total(parts[1], i, splits) * us));
+    output[ulong(tile.first_row + i / 32) * p.output_size + origin + i % 32] = bfloat(Activation::value(up, gate));
+  }
+}
+
+template <uint Shared>
+kernel void moe_expert_matrix_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                 device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
+                                 device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
+                                 device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+                                 device const float *expert_scales [[buffer(8)]],
+                                 constant MoeGgufExpertParams &p [[buffer(9)]], constant ulong *chunks [[buffer(10)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint simd_lane [[thread_index_in_simdgroup]],
+                                 uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const auto s = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format,
+      p.shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
+  const uint side = simd_group / kMoeMatrixSplits, part = simd_group % kMoeMatrixSplits;
+  const uint origin = group.x * 64 + side * 32;
+  threadgroup half2 table[kQuantPairTableEntries];
+  moe_formats<2>()(s.format, [&](auto f) { quant_pair_table<decltype(f)>(table, simd_group * 32 + simd_lane, 256); });
+  threadgroup float parts[2][kMoeMatrixSplits * kMoeFragment];
+  const bool column = moe_column_tile(tiles, t);
+  const uint splits = !kMoeColumnTiles || column ? p.column_partitions : kMoeMatrixSplits;
+  moe_matrix_parts<2>(input + ulong(tile.first_row) * p.input_size, s, p.input_size, origin, tile.rows,
+                      column, splits, part, simd_lane, table, parts[side]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
+  for (uint i = part * 32 + simd_lane; i < tile.rows * 32; i += 128)
+    output[ulong(tile.first_row + i / 32) * p.output_size + origin + i % 32] = bfloat(moe_matrix_total(parts[side], i, splits) * scale);
+}
+template [[host_name("moe_expert_matrix_m16_down")]] kernel MoeExpertGgufKernel moe_expert_matrix_down<1>;
+template [[host_name("moe_expert_matrix_m16_gate_up")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_matrix_gate_up<1, MoeSiluGate>;
+template [[host_name("moe_expert_matrix_m16_down_s2")]] kernel MoeExpertGgufKernel moe_expert_matrix_down<2>;
+template [[host_name("moe_expert_matrix_m16_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_matrix_gate_up<2, MoeSiluGate>;
+template [[host_name("moe_expert_matrix_m16_down_s0")]] kernel MoeExpertGgufKernel moe_expert_matrix_down<0>;
+template [[host_name("moe_expert_matrix_m16_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_matrix_gate_up<0, SoftcappedSwiglu<4, 25>>;

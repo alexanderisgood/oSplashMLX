@@ -98,7 +98,7 @@ void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
 enum class Routing { Random, Pooled };
 
 int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool int8, Fmt gateUpFormat, Fmt downFormat,
-           Fmt sharedFormat, bool tiles, bool partitions) {
+           Fmt sharedFormat, bool tiles, bool partitions, bool matrix) {
   const uint32_t H = shape.hiddenSize, I = shape.expertIntermediateSize, E = shape.experts,
                  topK = shape.expertsPerToken;
   std::mt19937 local(9);
@@ -152,7 +152,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     l.buffers.resize(plan.rows() <= (tiles ? 8 : 4) * kLaneRows ? kDecodeLayers : kPrefillLayers);
     for (MoeBuffers &b : l.buffers) {
       // The rows a narrow step's passes read in place (MoePlan::inputRows), past its own unrouted.
-      b.input = bfloatBuffer(backend, input(plan.inputRows(), routing, laneRows), "input");
+      b.input = bfloatBuffer(backend, input(matrix ? 16u : plan.inputRows(), routing, laneRows), "input");
       b.residual = zeros(backend, uint64_t{plan.rows()} * H * 2, "residual");
       b.output = zeros(backend, uint64_t{plan.rows()} * H * 2, "output");
       allocate(backend, b, plan);
@@ -187,9 +187,30 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
          backend.capabilities().gpuCoreCount, H, I, E, topK,
          shape.router == splash::ops::MoeRouter::Softmax ? "softmax" : "sigmoid", shape.sharedSlices,
          shape.sharedGate ? " gated" : "", fmtName(gateUpFormat), fmtName(downFormat), fmtName(sharedFormat), rounds);
+  if (matrix) {
+    if (backend.capabilities().appleGpuFamily < 10) throw std::invalid_argument("matrix tiles require Apple10");
+    printf("  rows | routing | column tiles | staged ms | matrix ms | staged/matrix\n");
+    for (const uint32_t rows : {3u, 4u, 8u, 9u, 16u}) {
+      auto c = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
+      for (const auto routing : {Routing::Random, Routing::Pooled}) {
+        auto seed = local;
+        c.matrixPasses = false;
+        const auto baseline = layers(MoE::plan(shape, rows, c), routing, rows);
+        local = seed;
+        c.matrixPasses = true;
+        const auto candidate = layers(MoE::plan(shape, rows, c), routing, rows);
+        const double first = time(baseline), second = time(candidate);
+        printf("  %4u | %s | %3.0f%% | %.4f | %.4f | %.3f\n", rows, routing == Routing::Pooled ? "pooled" : "random",
+               columnShare(candidate), first, second, first / second);
+      }
+    }
+    return 0;
+  }
   if (partitions) {
     const auto partitioned = [&](uint32_t rows, uint8_t gateUp, uint8_t down) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
+      config.matrixPasses = false;
+      config.expertTile = splash::ops::MoeExpertTile::M8;
       config.gateUpPartitions = gateUp;
       config.downPartitions = down;
       return MoE::plan(shape, rows, config);
@@ -543,7 +564,8 @@ int main(int argc, const char *argv[]) {
     const bool tiles = args.size() > 2 && std::string(args[2]) == "tiles";
     const bool int8 = args.size() > 2 && std::string(args[2]) == "int8";
     const bool partitions = args.size() > 2 && std::string(args[2]) == "partitions";
-    if (tiles || int8 || partitions) args.erase(args.begin() + 2);
+    const bool matrix = args.size() > 2 && std::string(args[2]) == "matrix";
+    if (tiles || int8 || partitions || matrix) args.erase(args.begin() + 2);
     const size_t count = args.size();
     const std::string shapeName = count > 2 ? args[2] : "35b";
     // INT8 defaults to af4g64 throughout. The shared slices also take af8g64 and af8g128.
@@ -556,7 +578,7 @@ int main(int argc, const char *argv[]) {
     const bool sized = std::sscanf(shapeName.c_str(), "%ux%ux%ux%u", &custom[0], &custom[1], &custom[2], &custom[3]) == 4;
     if (count < 2 || count > 7 || (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && !sized) ||
         gateUp == FMT_COUNT || down == FMT_COUNT || shared == FMT_COUNT) {
-      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions] [35b|flash-next|flint|HxIxExK] [rounds] "
+      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions|matrix] [35b|flash-next|flint|HxIxExK] [rounds] "
                    "[gate/up format] [down format] [shared format]\n";
       return 2;
     }
@@ -580,7 +602,7 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(args[1]);
       return timing(backend, shape, count > 3 ? std::stoul(args[3]) : 20, int8, gateUp, down, shared, tiles,
-                    partitions);
+                    partitions, matrix);
     } catch (const std::exception &error) {
       std::cerr << "gguf-moe-benchmark: " << error.what() << '\n';
       return 1;

@@ -162,6 +162,8 @@ struct GdnFoldBuffers final {
   metal::MetalBuffer fold;
 };
 
+enum class GdnScan { Sequential, ChunkedWY };
+
 class GDN final {
 public:
   // Each capture inside the rows, ascending, ends one run of the prepare and
@@ -177,6 +179,12 @@ public:
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true);
+  // The chunked scan reassociates the FP32 recurrence within each run.
+  // Select it explicitly when comparing its error and throughput.
+  static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+                         GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
+                         GdnStateFormat state, GdnHeadOrder order,
+                         std::span<const GdnPrefillCapture> captures, bool codes, GdnScan scan);
   // The step of buffers.tapes' lanes, 1 to SPLASH_MAXIMUM_BATCH_WIDTH.
   // Also writes the out-projection's `input` table into
   // buffers.linearScratch when it is not Plain, the table rows of the step's

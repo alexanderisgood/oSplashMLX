@@ -37,9 +37,8 @@ void requireLoopShape(HyperShape shape) {
     throw std::invalid_argument("no loop adapter kernel for the shape");
 }
 
-void requireInt8Scratch(const LinearScratch &scratch, uint32_t width, uint32_t rows) {
+void requireInt8Scratch(const LinearScratch &scratch, uint32_t width, uint32_t storage) {
   if (width % GGUF_PREFILL_INT8_GROUP) throw std::invalid_argument("incomplete hyper INT8 group");
-  const uint32_t storage = gguf_prefill_storage_rows(rows);
   requireBytes(scratch.input, gguf_prefill_int8_table_bytes(width, storage), "hyper INT8 codes");
   requireBytes(scratch.sums, gguf_prefill_int8_scale_bytes(width, storage), "hyper INT8 scales");
 }
@@ -85,11 +84,11 @@ PreparedInput HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalB
   // An injecting mix of decode's few rows runs a threadgroup of a quarter per
   // stream each, the rest one of kThreads (kernels/shared/hyper_connection.metal).
   if (layout == LinearInput::PrefillInt8) {
-    requireInt8Scratch(scratch, shape.width(), rows);
+    requireInt8Scratch(scratch, shape.width(), gguf_prefill_storage_rows(rows));
     bindings.push_back(scratch.input);
     bindings.push_back(scratch.sums);
     graph.add(hyperNormKernel(false, shape.hidden, combines) + "_int8", std::move(bindings), hyperParams(shape, rows, injects),
-              {rows, 1, 1}, {kThreads, 1, 1});
+              {rows, 1, 1}, {kThreads / 4, 1, 1});
     return {normalized, layout};
   }
   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
@@ -109,7 +108,7 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
     return {};
   }
   if (layout == LinearInput::PrefillInt8) {
-    requireInt8Scratch(scratch, shape.rank, rows);
+    requireInt8Scratch(scratch, shape.rank, gguf_prefill_storage_rows(rows));
     graph.add("hyper_connection_low_int8", {low, scratch.input, scratch.sums}, hyperParams(shape, rows),
               {rows, 1, 1}, {kThreads, 1, 1});
     return {low, layout};
@@ -122,7 +121,7 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
 
 PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBuffer normalized,
                                       metal::MetalBuffer gate, metal::MetalBuffer mixed, HyperShape shape,
-                                      uint32_t rows, LinearScratch scratch, LinearInput layout) {
+                                      uint32_t rows, LinearScratch scratch, LinearInput layout, uint32_t scaleRows) {
   requireShape(shape);
   requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
   requireBytes(gate, bfloat16Bytes(rows, shape.width()), "hyper-connection gate");
@@ -133,8 +132,10 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
     return {};
   }
   if (layout == LinearInput::PrefillInt8) {
-    requireInt8Scratch(scratch, shape.hidden, rows);
-    graph.add("hyper_connection_mix_int8", {normalized, gate, mixed, scratch.input, scratch.sums}, hyperParams(shape, rows),
+    if (!scaleRows) scaleRows = gguf_prefill_storage_rows(rows);
+    if (scaleRows < rows) throw std::invalid_argument("short hyper INT8 scale stride");
+    requireInt8Scratch(scratch, shape.hidden, scaleRows);
+    graph.add("hyper_connection_mix_int8", {normalized, gate, mixed, scratch.input, scratch.sums}, HyperMixInt8Params{hyperParams(shape, rows), scaleRows},
               {rows, groups(shape.hidden / 2), 1}, {kThreads, 1, 1});
     return {mixed, layout};
   }
@@ -166,7 +167,7 @@ bool HyperConnection::addUpMix(metal::CommandGraph &graph, metal::MetalBuffer lo
   requireBytes(mixed, bfloat16Bytes(workload.rows, shape.hidden), "hyper up mix");
   const auto kernel = tile == LinearTile::GgufColumn ? "hyper_up_mix_column_af8g64" : "hyper_up_mix_af8g64";
   graph.add(kernel, {low, w.plane0, w.meta, normalized, mixed}, hyperParams(shape, workload.rows),
-            {shape.hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+            {shape.hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {tile == LinearTile::GgufColumn ? GGUF_COLUMN_THREADS : 4u * 32, 1, 1});
   return true;
 }
 

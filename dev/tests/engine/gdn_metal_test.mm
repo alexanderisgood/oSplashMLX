@@ -204,16 +204,17 @@ void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
                    const GdnShape &shape, uint32_t tokens,
                    const std::string &label,
                    GdnHeadOrder order = GdnHeadOrder::Grouped,
-                   GdnStateFormat state = GdnStateFormat::Float32) {
+                   GdnStateFormat state = GdnStateFormat::Float32,
+                   splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
   CommandGraph graph;
-  GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order);
+  GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order, {}, true, scan);
   require(graph.dispatches().size() == 3,
           label + "prefill is not three dispatches");
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 
 void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
-             bool float32) {
+             bool float32, splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
   const uint32_t keyHeads = shape.keyHeads, valueHeads = shape.valueHeads;
   const uint32_t convDim = shape.convolutionDimension;
   const uint32_t packedWidth = shape.packedWidth;
@@ -232,7 +233,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const auto *aScale = data<float>(buffers.decayWeights);
   const auto *dtBias = data<uint16_t>(buffers.timeBias);
   const auto *stateIn = data<float>(buffers.recurrentIn);
-  submitPrefill(backend, buffers, shape, tokens, label);
+  submitPrefill(backend, buffers, shape, tokens, label, GdnHeadOrder::Grouped, GdnStateFormat::Float32, scan);
 
   // Prepare pass: convolution + SiLU per channel, q/k RMS normalisation.
   auto convolved = [&](uint32_t token, uint32_t channel) {
@@ -484,7 +485,7 @@ void runSplitCase(MetalBackend &backend, const GdnShape &shape,
 // byte for byte, and the state it stores is the fp32 scan's rounded to
 // nearest even.
 void runBfloatStateCase(MetalBackend &backend, const GdnShape &shape,
-                        uint32_t tokens) {
+                        uint32_t tokens, splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) +
                             " tokens=" + std::to_string(tokens) +
                             " bf16 state: ";
@@ -501,9 +502,9 @@ void runBfloatStateCase(MetalBackend &backend, const GdnShape &shape,
       backend, shape, tokens, wide.packed, wide.convolutionIn, narrowIn,
       wide.convolutionWeights, wide.decayWeights, wide.timeBias,
       wide.mixerNorm);
-  submitPrefill(backend, wide, shape, tokens, label);
+  submitPrefill(backend, wide, shape, tokens, label, GdnHeadOrder::Grouped, GdnStateFormat::Float32, scan);
   submitPrefill(backend, narrow, shape, tokens, label, GdnHeadOrder::Grouped,
-                GdnStateFormat::BFloat16);
+                GdnStateFormat::BFloat16, scan);
   requireSameBytes(narrow.recurrentRows, wide.recurrentRows, 0,
                    wide.recurrentRows.sizeBytes(),
                    label + "recurrent rows differ from the fp32 scan's");
@@ -545,7 +546,8 @@ struct RaggedRun final {
 // carry byte for byte and its recurrent state's codes as the CPU makes them
 // of the split's state, and the whole command equals the split; with an fp32
 // state, whose segments are invisible, it also equals the single pass.
-void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
+void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format,
+                           splash::ops::GdnScan scan = splash::ops::GdnScan::Sequential) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) + " " +
                             std::string(splash::ops::formatName(format)) + " captured states: ";
   const std::vector<RaggedLane> lanes{
@@ -611,13 +613,13 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     GDN::addPrefill(capturing, backend,
                     rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
                          captured.convolution[lane], captured.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane]);
+                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane], true, scan);
     const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
     dispatches += 2 * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + ragged.captures.size();
     GDN::addPrefill(whole, backend,
                     rows(single, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
                          single.convolution[lane], single.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped);
+                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, {}, true, scan);
     MetalBuffer convolution = source.convolutionIn, recurrent = source.recurrentIn;
     uint32_t begin = 0;
     const size_t splitParts = ragged.captures.size() - (atEnd ? 1 : 0) + 1;
@@ -629,7 +631,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
       GDN::addPrefill(parts, backend,
                       rows(split, ragged.rowBegin + begin, end - begin, convolution, recurrent, convolutionOut,
                            recurrentOut),
-                      shape, end - begin, format, GdnHeadOrder::Grouped);
+                      shape, end - begin, format, GdnHeadOrder::Grouped, {}, true, scan);
       convolution = convolutionOut;
       recurrent = recurrentOut;
       begin = end;
@@ -689,7 +691,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     GDN::addPrefill(exactCapturing, backend,
                     rows(exact, lanes[lane].rowBegin, lanes[lane].tokens, source.convolutionIn, source.recurrentIn,
                          exact.convolution[lane], exact.recurrent[lane]),
-                    shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped, exact.captures[lane], false);
+                    shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped, exact.captures[lane], false, scan);
   }
   submit(exactCapturing);
   for (size_t lane = 0; lane < lanes.size(); ++lane)
@@ -700,10 +702,11 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
                std::to_string(lanes[lane].captures[index]));
     }
   sameRows(captured, split, "the split");
-  if (format == GdnStateFormat::Float32)
+  const bool invariant = format == GdnStateFormat::Float32 && scan == splash::ops::GdnScan::Sequential;
+  if (invariant)
     sameRows(captured, single, "the single pass");
   std::cout << label << "each captured state is the split's, and the command "
-            << (format == GdnStateFormat::Float32 ? "the single pass\n" : "the split\n");
+            << (invariant ? "the single pass\n" : "the split\n");
 }
 
 // The tiled head order only moves each value head's output block: over the
@@ -816,6 +819,24 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                                 });
 }
 
+void timeScan(MetalBackend &backend) {
+  require(backend.capabilities().appleGpuFamily >= 10, "WY timing requires Apple10 or later");
+  constexpr uint32_t tokens = 2048;
+  const GdnShape shape{16, 32, 128, 8192, 12544};
+  auto buffers = randomPrefill(backend, shape, tokens);
+  for (const auto scan : {splash::ops::GdnScan::Sequential, splash::ops::GdnScan::ChunkedWY}) {
+    CommandGraph graph;
+    GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32, GdnHeadOrder::Grouped,
+                    {}, true, scan);
+    (void)backend.submitCommandAsync(graph.dispatches()).wait();
+    const auto &dispatch = graph.dispatches()[1];
+    std::array<double, 7> times;
+    for (auto &ms : times) ms = 1000 * backend.submitCommandAsync(std::span(&dispatch, 1)).wait().gpuSeconds;
+    std::sort(times.begin(), times.end());
+    std::cout << dispatch.pipelineName << " 2048 tokens, median GPU ms " << times[times.size() / 2] << '\n';
+  }
+}
+
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
@@ -828,14 +849,22 @@ void run(const std::string &metallib) {
     for (bool float32 : norms)
       for (uint32_t tokens : {1u, 37u, 1000u, 2048u})
         runCase(backend, shape, tokens, float32);
+    if (backend.capabilities().appleGpuFamily >= 10)
+      for (uint32_t tokens : {1u, 15u, 32u, 33u, 64u, 127u, 256u, 2048u}) {
+        runCase(backend, shape, tokens, true, splash::ops::GdnScan::ChunkedWY);
+        runBfloatStateCase(backend, shape, tokens, splash::ops::GdnScan::ChunkedWY);
+      }
     runSplitCase(backend, shape, 2048, 1000);
     runSplitCase(backend, shape, 37, 17);
     for (uint32_t tokens : {1u, 37u, 1000u})
       runTiledCase(backend, shape, tokens);
     for (uint32_t tokens : {1u, 37u, 1000u})
       runBfloatStateCase(backend, shape, tokens);
-    for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
+    for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16}) {
       runCapturedStatesCase(backend, shape, format);
+      if (backend.capabilities().appleGpuFamily >= 10)
+        runCapturedStatesCase(backend, shape, format, splash::ops::GdnScan::ChunkedWY);
+    }
   }
   std::cout << "gdn_metal_test passed\n";
 }
@@ -844,12 +873,18 @@ void run(const std::string &metallib) {
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: gdn_metal_test <metallib>\n";
+    const bool timing = argc == 3 && std::string(argv[2]) == "timing";
+    if (argc != 2 && !timing) {
+      std::cerr << "usage: gdn_metal_test <metallib> [timing]\n";
       return 2;
     }
     try {
-      run(argv[1]);
+      if (timing) {
+        MetalBackend backend(argv[1]);
+        timeScan(backend);
+      } else {
+        run(argv[1]);
+      }
     } catch (const std::exception &error) {
       std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
       return 1;
