@@ -12,6 +12,18 @@ with serving and mixed-quantization techniques inspired by [oMLX](https://github
   tokens or more. Other changes include a lean M32 INT8 prefill tile for dense
   and MoE projections, one-pass fused `hyper_up_mix_af8g64`, a four-simdgroup
   in-place MoE expert matrix kernel, and a 256-thread, 4 KiB `hyper_norm_int8`.
+- **Rounds 5 and 6 kernel optimizations.** Apple10+ INT8 NAX dense and MoE
+  prefill covers all 167 `af6g64` modules in `Qwen4-35B-A3B-oQ5e-mtp`. GDN gate,
+  sparse and dense attention reduce, and MoE gate+up producers now fuse 80
+  standalone prefill INT8 activation quantization dispatches. Round 6 adds
+  bit-exact `uchar4` → `float4` fast dequantization for `af8g32`, `af8g64`, and
+  `af8g128`, plus 4-column burst load pipelining in `matrix_sums`. Compile-time
+  codebook-free `moe_gguf` removes 2 KiB of unused shared memory and the init
+  barrier from affine and K-quant MoE dispatches. The two-fragment
+  `hyper_up_mix_m32` reads weights once for `17..32` rows on `af8g64` and
+  `af6g64`. Other updates eliminate bank conflicts in `moe_int8`, vectorize
+  loads in `gguf_prefill_int8_tile`, hoist branch loads in `hyper_norm_int8`,
+  and vectorize `moe_combine` with `bfloat4`.
 - **Speculative decoding and scheduling.** Nucleus-aligned DFlash2 verification
   and EWMA-adaptive `StepCosts` guide decoding and scheduling. Draft selection
   checks attention geometry and the causal mask, pairing Qwen4-35B-A3B with the
@@ -51,11 +63,12 @@ make -j10 osplashmlx
   --served-model-name qwen4 --port 18080
 ```
 
-Substitute the two local model paths. The launcher starts the server and
-prepares its Python environment. The build produces `build/osplashmlx` and
-`build/osplashmlx.metallib` alongside the original `build/splash` and
-`build/splash.metallib` paths. For upstream setup and the desktop app, see the
-[Splash documentation](docs/README.md).
+Substitute the two local model paths. `Qwen4-35B-A3B-oQ5e-mtp` is the recommended
+5-bit mixed-precision checkpoint for Macs with 48 GiB or more. The launcher
+starts the server and prepares its Python environment. The build produces
+`build/osplashmlx` and `build/osplashmlx.metallib` alongside the original
+`build/splash` and `build/splash.metallib` paths. For upstream setup and the
+desktop app, see the [Splash documentation](docs/README.md).
 
 ## Verified Benchmarks (Apple M5 Pro · 20-core GPU · 48 GiB)
 
@@ -63,6 +76,11 @@ Round 4 measurements used `Qwen4-35B-A3B-oQ4e-mtp` on an idle M5 Pro with the
 official lossless Qwen4 sampling settings (`temp=1.0`, `top_p=0.95`,
 `top_k=20`, and `xhigh` reasoning effort) and `--seed 42`. Dashes mark
 unrecorded measurements.
+
+With batched concurrency (`--max-concurrent-requests 4`), Round 4 warmup steps
+took 24.52 ms at one lane, 29.85 ms at two, 40.49 ms at three, and 45.66 ms at
+four. The multi-lane timings imply about 1.65×–2.15× the aggregate decode
+throughput of one lane for parallel agent workloads.
 
 | Scenario | Metric | oSplashMLX | Splash 1.7.7 | oMLX 0.8.5 |
 | --- | --- | ---: | ---: | ---: |
@@ -82,10 +100,24 @@ unrecorded measurements.
 | | Decode | **150.0 tok/s** | 133.6 tok/s | 55.7 tok/s |
 | | Physical footprint | **24.04 GiB** | — | 27.61 GiB |
 
-With batched concurrency (`--max-concurrent-requests 4`), M5 Pro warmup steps
-took 24.52 ms at one lane, 29.85 ms at two, 40.49 ms at three, and 45.66 ms at
-four. The multi-lane timings imply about 1.65×–2.15× the aggregate decode
-throughput of one lane for parallel agent workloads.
+### Round 6 vs Round 4 (`Qwen4-35B-A3B-oQ5e-mtp`, `--max-concurrent-requests 4`)
+
+**Live HTTP server on an idle M5 Pro**
+
+- Cold 16K prefill (`~16.0K` prompt tokens) — `2,702.2 → 2,814.9 tok/s` (**+4.2%**)
+- Cold 64K prefill (`63,905` prompt tokens) — `25.370 s` (`2,518.9 tok/s`) →
+  `24.645 s` (`2,593.0 tok/s`) (**+2.9%**, `-725 ms`)
+- 4-lane aggregate decode (4 concurrent × 256 tokens) — `215.0 → 221.7 tok/s`
+  (**+3.1%**), with mean per-lane decode `59.7 → 64.1 tok/s` (**+7.4%**)
+
+**Deterministic fused GPU `decode-profile --attribute off`** (reverse-order
+A/B, 2,048 prompt tokens, `fp32` state)
+
+- Prefill 2,048 rows — `618.60 ms → 605.26 ms` (**+2.2%**)
+- B1 decode cycle median fused GPU — `28.94 ms → 26.94 ms` (**-6.9%**)
+- B2 decode cycle median fused GPU — `33.26 ms → 26.27 ms` (**-21.0%**)
+- B3 decode cycle median fused GPU — `40.64 ms → 34.88 ms` (**-14.2%**)
+- B4 `28-32` row step class (`hyper_up_mix_m32`) — `48.54 ms → 44.33 ms` (**-8.7%**)
 
 ## Compare live servers
 
@@ -282,9 +314,12 @@ ship precompiled in the upstream distribution.
 
 ## Verification
 
-Round 4 passed the Metal GPU kernel tests in normal and bitwise modes, the C++
-engine suite (530/530 in normal, ASan/UBSan, and TSan runs), the engine simulator
-(9/9 plus sanitizer runs), and the Python server tests (177/177).
+Round 6 passed a full `-Wall -Wextra -Werror` build, `make test-engine-cpu`
+(59/59 CPU test targets), `make test-sanitizers` (ASan/UBSan + TSan), and the
+Python server tests. Metal verification covered `kernel-selection --library`
+(1,445 pipelines and 5,490 golden groups), `gguf-dequant` (all 48 formats
+bit-exact), `qwen4-kernels`, `linear-plan`, `gdn-metal`, `gdn-decode`,
+`paged-attention-plan`, `attention-variants`, `gguf-moe`, and `gguf-projection`.
 
 ## More
 
