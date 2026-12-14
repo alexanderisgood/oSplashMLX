@@ -31,7 +31,7 @@ for value in 0 2049 -1 1x '' '64,'; do
     reject '--rows requires integers' --rows "$value"
 done
 for value in typo '' '27b,' '27b,typo' ',35b' flint 'flint-window,' inkling 'inkling-full,'; do
-    reject '--shapes takes 27b, 35b, 122b, fn, flint-window, flint-full, inkling-window or inkling-full' --shapes "$value"
+    reject '--shapes takes 27b, 35b, 122b, fn, qwen4, flint-window, flint-full, inkling-window or inkling-full' --shapes "$value"
 done
 for value in 0 16384 -1 1x ''; do
     reject '--extent-pages requires integers' --extent-pages "$value"
@@ -41,8 +41,9 @@ for option in --histories --rows --lanes --repeat --shapes --phases --compare-me
 done
 reject '--phases takes both, verify or prefill' --phases typo
 reject '--qsa takes shared, independent, overlapping, pages or indexer' --qsa typo
-reject '--qsa needs --shapes with fn' --qsa shared --shapes 27b,35b
+reject '--qsa needs --shapes with fn or qwen4' --qsa shared --shapes 27b,35b
 reject '--located needs --qsa' --located --shapes fn
+reject '--located needs --qsa' --located --shapes qwen4
 reject 'unknown option --unknown' --unknown 1
 # The 27B's INT8 extents hold whole 128-page alignment units.
 reject 'does not hold whole alignment units' --shapes 27b --extent-pages 448

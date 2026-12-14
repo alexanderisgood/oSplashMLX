@@ -1,5 +1,6 @@
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
+#include "Checked.hpp"
 #include "Supervision.hpp"
 #include "engine/EngineAllocate.hpp"
 
@@ -147,6 +148,15 @@ void Engine::submit(EngineRequest value) {
     requests_.erase(found);
   }
   Request requestState;
+  if (config_.midpointPairBytes) {
+    requestState.isolated = requests_.empty();
+    // A short-lived peer can leave again before a donor publishes.
+    if (requests_.size() == 1) {
+      Request &peer = requests_.begin()->second;
+      peer.isolated = false;
+      peer.midpointTokens = 0;
+    }
+  }
   requestState.exactTokens = std::move(value.prompt);
   requestState.promptTokens = static_cast<uint32_t>(requestState.exactTokens.size());
   requestState.lastDurableReplyCheckpointTokens = requestState.promptTokens;
@@ -707,9 +717,9 @@ bool Engine::admitQueued(double now) {
   // date, or as its last probe found for a start this pass does not try.
   const auto cachedTokens = [&](Request &active, bool refresh) -> uint32_t {
     if (!active.admissionProbe)
-      active.admissionProbe = cache_.probe(active.exactTokens, promptIdentity(active.request));
-    else if (refresh)
-      cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request));
+      active.admissionProbe = cache_.probe(active.exactTokens, promptIdentity(active.request), coldMidpointLimit(active));
+    else if (refresh || config_.midpointPairBytes)
+      cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request), coldMidpointLimit(active));
     return active.admissionProbe->cachedTokens();
   };
   // A request starts only in a free lane. While every lane is resident,
@@ -984,12 +994,27 @@ uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) const {
   return awaited;
 }
 
+uint32_t Engine::coldMidpointLimit(const Request &active) const {
+  if (!config_.midpointPairBytes || !active.isolated || requests_.size() != 1 ||
+      active.waitedForMemory || scheduler_.suspended(active.request.id) ||
+      config_.spill.capable || !active.request.images.empty() || headBoundary(active) ||
+      config_.prefillCheckpointTokens != kPrefillCheckpointTokens || !governor().admitsReplyCheckpoint(0))
+    return 0;
+  // Require the cold reader to plan the donor's complete draft window.
+  constexpr auto chunk = model::ExecutionLimits::prefillTokenBudget;
+  const uint32_t replay = promptReplayBoundary(active);
+  if (replay < kPrefillCheckpointTokens + chunk || !scheduler_.fitsColdGroups(active.promptTokens))
+    return 0;
+  return replay - chunk;
+}
+
 bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
+  const uint32_t coldLimit = coldMidpointLimit(active);
   CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
+                                     active.admissionProbe ? &*active.admissionProbe : nullptr, coldLimit);
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
   if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
@@ -1132,8 +1157,11 @@ bool Engine::admit(Request &active, double now) {
   // Admitted, it waits for nothing.
   active.resourceWait = {};
   governor().ledger().setWaiting(active.claim.id, false);
-  DraftContextPlan draft = configureDraftStatePlan(
-      active, resumeBoundary, lookup.junctionBoundary);
+  DraftContextPlan draft = configureDraftStatePlan(active, lookup);
+  // Even a KV-only partial hit can substitute an older computation in
+  // the skipped prefix. Require a genuinely cold, uninterrupted donor.
+  if (active.midpointTokens && (droppedLease || lookup.kvBoundary || active.midpointTokens > coldLimit))
+    active.midpointTokens = 0;
   std::unique_ptr<StateRestore> transfer;
   if (lookup.state) {
     transfer = model_.beginRestore(requestId, resumeBoundary, lookup.state->state(),
@@ -1164,14 +1192,22 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   if (resuming)
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
   active.latestCheckpoint = {};
-  active.unprovenState.reset();
+  active.promoteMidpoint = false;
+  active.alignColdGroup = false;
+  active.unprovenState = {};
   // A start shows whether its conversation renders replies back; a
   // suspended lane's resume, through its own reply, shows nothing.
   if (!resuming)
     active.rendersReplies = lookup.rendersReply;
   if (lookup.state) {
-    active.unprovenState = lookup.state->kvBlock();
-    active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
+    active.unprovenState = {lookup.state->kvBlock(), lookup.midpointPublication};
+    active.latestCheckpoint = lookup.midpointPublication ? active.unprovenState
+                                                        : cache_.checkpointState(lookup.state->kvBlock());
+    // A midpoint is at least a chunk before replay. Its only possible
+    // promotion is an exact junction after a successful first command.
+    active.alignColdGroup = lookup.midpointPublication != 0;
+    active.promoteMidpoint = active.alignColdGroup && lookup.kvBoundary == resumeBoundary &&
+                             resumeBoundary >= kMinimumJunctionGain;
     // A restored replay point of the prompt already has the ordinary state
     // the lane needs, in whichever tier holds it: a promotion that found no
     // cache slot leaves it on disk. Other restored progress points, the end of
@@ -1289,9 +1325,8 @@ std::shared_ptr<const CompositeState> Engine::promotedCopy(Request &active, Stat
   return state;
 }
 
-DraftContextPlan Engine::configureDraftStatePlan(Request &active,
-                                                 uint32_t stateBoundary,
-                                                 uint32_t junctionBoundary) {
+DraftContextPlan Engine::configureDraftStatePlan(Request &active, const CacheLookup &lookup) {
+  const uint32_t stateBoundary = lookup.resumeBoundary();
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
@@ -1299,12 +1334,17 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   // Plan draft windows before prefill; arbitrary chunk ends do not carry a
   // complete draft state, the point the lane resumes from does. Progress
   // points remain disposable after restoration.
-  for (const uint32_t checkpoint : plannedCheckpoints(
-           stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens)) {
+  const auto checkpoints = plannedCheckpoints(stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens);
+  for (const uint32_t checkpoint : checkpoints)
     addStateBoundary(active, stateBoundary, checkpoint, true, true);
-  }
-  if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
-    addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
+
+  active.midpointTokens = config_.midpointPairBytes && checkpoints.size() >= 2
+                              ? checkpoints[(checkpoints.size() - 1) / 2]
+                              : 0;
+  // A spare must not suppress the junction a second edit would have used.
+  const uint32_t baseline = lookup.midpointPublication ? 0 : stateBoundary;
+  if (lookup.junctionBoundary >= baseline + kMinimumJunctionGain)
+    addStateBoundary(active, stateBoundary, lookup.junctionBoundary, false, true);
   // The head's end, so that the next conversation sharing the head resumes there on first use. An ordinary state,
   // which a reclaim writes to the SSD as any other; it keeps the lane's last checkpoint cached (keepsCheckpoint) for
   // a head differing inside its last page. Its gain is the whole head, so a head under the 2048-token window keeps one.
@@ -1367,7 +1407,11 @@ DraftContextPlan Engine::pendingDraftStatePlan(const Request &active,
   boundaries.reserve(active.stateBoundaries.size() - active.stateBoundaryCursor);
   for (size_t i = active.stateBoundaryCursor; i < active.stateBoundaries.size(); ++i)
     boundaries.push_back(active.stateBoundaries[i].tokens);
-  return planDraftContext(stateBoundary, active.replayTokens, boundaries);
+  auto plan = planDraftContext(stateBoundary, active.replayTokens, boundaries);
+  // The prompt suffix must select the same scan it would after a restore.
+  // Only states the command actually captures split its recurrent scan.
+  plan.selectScanPerRun = true;
+  return plan;
 }
 
 void Engine::discardPendingStateBoundaries(Request &active) noexcept {
@@ -1375,8 +1419,7 @@ void Engine::discardPendingStateBoundaries(Request &active) noexcept {
   active.stateBoundaryCursor = 0;
 }
 
-bool Engine::checkpointShared(const Request &active) const {
-  const auto point = active.latestCheckpoint;
+bool Engine::checkpointShared(const Request &active, StateCheckpoint point) const {
   return point && std::any_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
            const auto &peer = entry.second;
            return &peer != &active && !peer.finalized &&
@@ -1488,8 +1531,20 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // rebuilt replay point counts as a replay-state publication, not a
   // junction.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-  // It and the head's state keep the lane's checkpoint cached.
-  const bool keeps = keepsCheckpoint(active, objective);
+  // Keep one midpoint only beside a successor with buffers of its own.
+  // Budget this pair independently of unrelated conversations' rolling points.
+  uint64_t spare = 0;
+  if (checkpoint && active.midpointTokens && state && !fromLane && !recycled && !active.replaying &&
+      !active.waitedForMemory && active.request.images.empty() && requests_.size() == 1 &&
+      objective.tokens < promptReplayBoundary(active) && checkpointReclaimable(active) &&
+      cache_.stateDepth(active.latestCheckpoint.kvBlock) == active.midpointTokens) {
+    const uint64_t bytes = state->residentBytes();
+    const auto growth = saturatingAdd(laneDemandBytes(), cache_.bytesPerBlock() * cache_.extentPages());
+    if (bytes && bytes < config_.midpointPairBytes && !drainingForRecovery() &&
+        governor().admitsPromptMidpoint(saturatingAdd(bytes, growth)))
+      spare = config_.midpointPairBytes - bytes;
+  }
+  const bool keeps = spare || keepsCheckpoint(active, objective);
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
                                   : counters_.junctionMaterializationFailures;
@@ -1503,6 +1558,18 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   if (!cache_.stateTailPresent(block, active.request.id)) {
     ++failures;
     return false;
+  }
+  // A reader that bypassed the spare has now recomputed its depth,
+  // possibly from a different chunk origin. Reusing the old state here
+  // could promote it to an ordinary head, junction or replay point.
+  // Keep a busy publication intact and skip this capture in that case.
+  if (config_.midpointPairBytes) {
+    const StateCheckpoint prior = cache_.checkpointState(block);
+    if (cache_.isMidpoint(prior) &&
+        (cache_.stateInUse(block) || checkpointShared(active, prior) || !cache_.retireCheckpointState(prior))) {
+      ++failures;
+      return false;
+    }
   }
   // The state is in use before any of the ways below keeps it, so each of
   // them makes room as work in use.
@@ -1538,9 +1605,13 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       recycled = allocate(
                      [&] {
                        state = model_.snapshot(active.request.id);
-                       if (!state && std::exchange(first, false) && keeps && resident &&
-                           !checkpointShared(active) && retireCheckpoint(active))
-                         state = model_.snapshot(active.request.id);
+                       if (!state && std::exchange(first, false) && keeps && resident && !checkpointShared(active)) {
+                         // Only a committed command can spend a cached point here.
+                         if (config_.midpointPairBytes && cache_.yieldIdleMidpoint())
+                           state = model_.snapshot(active.request.id);
+                         if (!state && retireCheckpoint(active))
+                           state = model_.snapshot(active.request.id);
+                       }
                        return StateBuffers{.ok = state != nullptr};
                      },
                      stateClaim(active,
@@ -1576,14 +1647,14 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     }
   }
   // The previous recovery point, if the lane still holds one, retires now,
-  // except at the prompt's replay point and the head's state: there it
+  // except for the spare, the prompt's replay point and the head. There it
   // stays cached, as disposable as any checkpoint, for a later request that
   // shares the prompt up to it but not up to that state, as a conversation
   // whose head ends in text of its own does not share the head's last
   // page. The lane holds it until this state is published; a refused
   // publication leaves it the lane's recovery point, unless it retired
   // above to give this state its buffers.
-  if (!keeps)
+  if (!keeps || (spare && !cache_.keepMidpoint(active.latestCheckpoint, spare)))
     static_cast<void>(retireCheckpoint(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
@@ -1756,6 +1827,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     const uint32_t end = awaitedBoundary(active, item.promptOffset + item.tokenCount);
     if (end != item.promptOffset + item.tokenCount) {
       active.rowCap = end - item.promptOffset;
+      active.midpointTokens = 0;
       ++counters_.captureCuts;
       cut = true;
     }
@@ -1779,6 +1851,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     const uint32_t rows = reserveCaptures(active, item, states[index], captures[index], supersedes);
     if (rows != item.tokenCount) {
       active.rowCap = rows;
+      active.midpointTokens = 0;
       ends[index] = item.promptOffset + rows;
       ++counters_.captureCuts;
       cut = true;
@@ -1840,7 +1913,8 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
                         .gainsIndexPages = gainsIndexPages(active.kvMode, scheduler_.promptProcessed(id)),
                         .rowCap = active.rowCap.value_or(std::numeric_limits<uint32_t>::max()),
                         .spill = spills(active.kvMode) || cache_.holdsIndexPages(id),
-                        .ended = active.pendingEnd.has_value()});
+                        .ended = active.pendingEnd.has_value(),
+                        .alignColdGroup = active.alignColdGroup});
   for (const PrefillAdmission &candidate : candidates) {
     const Request &active = requests_.at(candidate.requestId);
     const KvMode mode = placement(active);
@@ -1942,8 +2016,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
                         result.unreadableKvBlocks.end());
       deferEnd(active, {LaneOutcome::KvUnreadable, std::string(kKvUnreadableMessage)});
     } else if (!invalid.empty()) {
-      if (active.unprovenState)
-        cache_.invalidateState(*active.unprovenState);
+      cache_.invalidateRestoredState(active.unprovenState);
       deferEnd(active, {LaneOutcome::ModelResultInvalid, std::move(invalid)});
     }
     // A lane that ended meanwhile stays in the command to its last pass.
@@ -1951,7 +2024,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       schedulerResults.push_back({active.request.id, 0, false, result.nextDecodeStage});
       continue;
     }
-    active.unprovenState.reset();
+    active.unprovenState = {};
+    active.alignColdGroup = false;
     if (active.pendingEnd) {
       // An in-flight Metal command cannot be revoked safely. Its provisional
       // writes remain invisible, but a cancelled, deadline-expired or
@@ -1979,6 +2053,11 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const bool fromLane = !reached.empty() && reached.back().fromLane;
       if (result.capturedStates.size() + fromLane != reached.size())
         throw std::logic_error("model returned mismatched captured states");
+      if (std::exchange(active.promoteMidpoint, false) && cache_.isMidpoint(active.latestCheckpoint) &&
+          cache_.reuseStoredState(active.latestCheckpoint.kvBlock)) {
+        ++counters_.deduplicatedStatePublications;
+        active.latestCheckpoint = {};
+      }
       publishCommittedBlocks(active, promptProcessed);
       publishReachedStateBoundaries(active, promptProcessed, captures[index],
                                     result.capturedStates, now);
@@ -2037,7 +2116,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       if (!result.capturedStates.empty()) {
         const uint32_t tokens = reached.front().tokens;
         const uint64_t block = cache_.blockAt(active.request.id, tokens);
-        const bool fresh = !cache_.checkpointState(block);
+        const auto previous = cache_.checkpointState(block);
+        const bool fresh = !previous || (config_.midpointPairBytes && cache_.isMidpoint(previous));
         const auto &state = result.capturedStates.front();
         // Only mark a fresh disposable publication as an opportunistic reply.
         if (publishStateBoundary(active, {.tokens = tokens, .disposable = true},

@@ -2,7 +2,7 @@
 // parity checks against another engine fed the same token ids.
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
-//                  [--kv-format int8|bf16] [--state-format fp32|bf16] [--activations auto|bf16]
+//                  [--kv-format int8|bf16] [--state-format fp32|bf16] [--activations auto|bf16|auto-streamed]
 //                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
       if (argc < 5) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
                      "[--window END:ROWS...] [--kv-format int8|bf16] [--state-format fp32|bf16] "
-                     "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                     "[--activations auto|bf16|auto-streamed] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
         return 2;
@@ -304,9 +304,10 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--state-format takes fp32 or bf16");
           stateFormat = value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
         } else if (option == "--activations") {
-          if (value != "auto" && value != "bf16")
-            throw std::invalid_argument("--activations requires auto or bf16");
-          int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+          if (value == "auto") int8Activations = ops::Int8Activations::On;
+          else if (value == "bf16") int8Activations = ops::Int8Activations::Off;
+          else if (value == "auto-streamed") int8Activations = ops::Int8Activations::OnStreamed;
+          else throw std::invalid_argument("--activations requires auto or bf16 or auto-streamed");
         } else if (!tools::takeLoadOption(option, value, loadOptions))
           throw std::invalid_argument("unknown option " + std::string(option));
       }

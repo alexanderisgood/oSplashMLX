@@ -138,7 +138,7 @@ std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, co
     for (const Projection *projection : {layer.gate, layer.up, layer.down})
       key += " " + std::to_string(projection->outputSize) + "x" + std::to_string(projection->inputSize) + ":g" +
              std::to_string(projection->blocks().segments.front().formatId);
-  return key + " int8-activations " + (linear.int8Activations() == Int8Activations::On ? "on" : "off");
+  return key + " int8-activations " + (linear.int8Activations() != Int8Activations::Off ? "on" : "off");
 }
 
 namespace {

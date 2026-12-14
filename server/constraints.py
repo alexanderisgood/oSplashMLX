@@ -168,7 +168,8 @@ def validate_tokenizer(tokenizer, chat_format):
     which stop tokens, once the engine names them). Refuse too one whose
     added tokens the server could not keep out of the text a client sent
     (tokenization.added_tokens), which would serve a prompt that quotes a tag
-    with the tag as its control token."""
+    with the tag as its control token. Return the minimum vocabulary size
+    the native model must have to cover every token id."""
     try:
         added_tokens(tokenizer)
     except ValueError as error:
@@ -201,6 +202,21 @@ def validate_tokenizer(tokenizer, chat_format):
             raise TokenizerContractError(
                 f"tokenizer must encode the stop text {stop!r} as one token"
             )
+    # The tokenizer is fixed for the life of the server. Saving this bound
+    # avoids building the entire Python vocabulary again at Ready.
+    return _required_vocabulary(vocabulary)
+
+
+def _required_vocabulary(vocabulary):
+    # IDs may be sparse. An added token can exceed the native size even
+    # where the number of entries fits.
+    if not vocabulary or any(
+        type(token) is not int or token < 0 for token in vocabulary.values()
+    ):
+        raise TokenizerContractError(
+            "tokenizer vocabulary does not fit the native model"
+        )
+    return max(vocabulary.values()) + 1
 
 
 def stop_token_ids(tokenizer, chat_format):
@@ -212,16 +228,14 @@ def stop_token_ids(tokenizer, chat_format):
     )
 
 
-def check_capabilities(tokenizer, chat_format, ready):
+def check_capabilities(tokenizer, chat_format, ready, *, required_vocabulary=None):
     """Once the engine is Ready, refuse a tokenizer that does not fit what it
     serves: its vocabulary must fit the engine's, its stop texts encode as
     exactly the engine's stop tokens, its EOS be one of them, and, where the
     engine serves images, the format's image placeholder be one token."""
-    vocabulary = tokenizer.get_vocab()
-    if not vocabulary or any(
-        type(token_id) is not int or not 0 <= token_id < ready.vocabulary_size
-        for token_id in vocabulary.values()
-    ):
+    if required_vocabulary is None:
+        required_vocabulary = _required_vocabulary(tokenizer.get_vocab())
+    if required_vocabulary > ready.vocabulary_size:
         raise TokenizerContractError(
             "tokenizer vocabulary does not fit the native model"
         )

@@ -212,32 +212,46 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
 
 HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
 
-template <uint Hidden, bool Combines>
-kernel void hyper_norm_int8(HYPER_NORM_ARGUMENTS, device char *codes [[buffer(6)]], device float2 *scales [[buffer(7)]],
-    constant HyperConnectionParams &p [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+enum class HyperWrite { Direct, Defer, Replay };
+
+// A deferred update must round in FP32 before the next update. Keep
+// multiply-add contraction as in hyper_combined, but forbid reassociation
+// across the two successive additions.
+inline float hyper_pair_update(float x, float branch, float weight) {
+#pragma clang fp reassociate(off)
+  return x + branch * weight;
+}
+
+template <uint Hidden, bool Combines, HyperWrite Write>
+inline void hyper_norm_int8_row(
+    device float *streams, device const float *norm, device const float *inject, device bfloat *normalized,
+    device float *weights, device const bfloat *branch, device char *codes, device float2 *scales,
+    device float *mixer_weights, device const bfloat *mixer_output, constant HyperConnectionParams &p,
+    uint row, uint tid, uint lane, uint sg, threadgroup float *scratch, threadgroup bfloat *rounded) {
   constexpr uint width = Hidden * kStreams, values = Hidden / kRowThreads;
   static_assert(Hidden % kRowThreads == 0);
   if (row >= p.rows) return;
-  threadgroup float scratch[kSimdgroups * kStreams];
-  // Keep the loaded norm's lane order for both reductions. The quantizer
-  // reads contiguous 64-value groups from the rounded stream.
-  threadgroup bfloat rounded[Hidden];
-  float b[values];
+  float b[values], mixer[values];
   if constexpr (Combines)
-    for (uint i = 0; i < values; ++i) b[i] = float(branch[ulong(row) * Hidden + tid + i * kRowThreads]);
+    for (uint i = 0; i < values; ++i) {
+      const ulong at = ulong(row) * Hidden + tid + i * kRowThreads;
+      b[i] = float(branch[at]);
+      if constexpr (Write == HyperWrite::Replay) mixer[i] = float(mixer_output[at]);
+    }
   float dots[kStreams] = {};
   for (uint s = 0; s < kStreams; ++s) {
     const ulong base = ulong(row) * width + s * Hidden;
     const float w = Combines ? weights[row * kStreams + s] : 0.0f;
+    const float mw = Write == HyperWrite::Replay ? mixer_weights[row * kStreams + s] : 0.0f;
     float xs[values], sum = 0;
     for (uint i = 0; i < values; ++i) {
       const uint c = tid + i * kRowThreads;
       xs[i] = streams[base + c];
       if constexpr (Combines) {
-        xs[i] = hyper_combined(xs[i], b[i], w);
-        streams[base + c] = xs[i];
+        if constexpr (Write == HyperWrite::Direct) xs[i] = hyper_combined(xs[i], b[i], w);
+        else xs[i] = hyper_pair_update(xs[i], b[i], w);
+        if constexpr (Write == HyperWrite::Replay) xs[i] = hyper_pair_update(xs[i], mixer[i], mw);
+        if constexpr (Write != HyperWrite::Defer) streams[base + c] = xs[i];
       }
       sum += xs[i] * xs[i];
     }
@@ -264,8 +278,23 @@ kernel void hyper_norm_int8(HYPER_NORM_ARGUMENTS, device char *codes [[buffer(6)
   }
   if (p.inject) {
     reduce_streams(dots, kStreams, scratch, lane, sg);
-    if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
+    device float *out = Write == HyperWrite::Defer ? mixer_weights : weights;
+    if (tid < kStreams) out[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
   }
+}
+
+template <uint Hidden, bool Combines>
+kernel void hyper_norm_int8(HYPER_NORM_ARGUMENTS, device char *codes [[buffer(6)]], device float2 *scales [[buffer(7)]],
+    constant HyperConnectionParams &p [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  // Keep the loaded norm's lane order for both reductions. The quantizer
+  // reads contiguous 64-value groups from the rounded stream.
+  threadgroup bfloat rounded[Hidden];
+  hyper_norm_int8_row<Hidden, Combines, HyperWrite::Direct>(
+      streams, norm, inject, normalized, weights, branch, codes, scales, weights, branch,
+      p, row, tid, lane, sg, scratch, rounded);
 }
 using HyperNormInt8 = void(device float *, device const float *, device const float *, device bfloat *, device float *,
                            device const bfloat *, device char *, device float2 *, constant HyperConnectionParams &,
@@ -275,6 +304,29 @@ using HyperNormInt8 = void(device float *, device const float *, device const fl
   template [[host_name("hyper_connection_combine_norm_loaded_" #w "_int8")]] kernel HyperNormInt8 hyper_norm_int8<w, true>;
 HYPER_CONNECTION_NORM_WIDTHS(HYPER_INT8_WIDTH)
 #undef HYPER_INT8_WIDTH
+
+template <uint Hidden, HyperWrite Write>
+kernel void hyper_norm_int8_pair(HYPER_NORM_ARGUMENTS, device char *codes [[buffer(6)]], device float2 *scales [[buffer(7)]],
+    device float *mixer_weights [[buffer(8)]], device const bfloat *mixer_output [[buffer(9)]],
+    constant HyperConnectionParams &p [[buffer(10)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  threadgroup bfloat rounded[Hidden];
+  hyper_norm_int8_row<Hidden, true, Write>(
+      streams, norm, inject, normalized, weights, branch, codes, scales, mixer_weights, mixer_output,
+      p, row, tid, lane, sg, scratch, rounded);
+}
+using HyperNormInt8Pair = void(device float *, device const float *, device const float *, device bfloat *, device float *,
+                               device const bfloat *, device char *, device float2 *, device float *, device const bfloat *,
+                               constant HyperConnectionParams &, uint, uint, uint, uint);
+#define HYPER_INT8_PAIR(w) \
+  template [[host_name("hyper_connection_combine_norm_loaded_" #w "_int8_defer")]] \
+      kernel HyperNormInt8Pair hyper_norm_int8_pair<w, HyperWrite::Defer>; \
+  template [[host_name("hyper_connection_combine_norm_loaded_" #w "_int8_replay")]] \
+      kernel HyperNormInt8Pair hyper_norm_int8_pair<w, HyperWrite::Replay>;
+HYPER_CONNECTION_NORM_WIDTHS(HYPER_INT8_PAIR)
+#undef HYPER_INT8_PAIR
 
 #undef HYPER_NORM_KERNELS
 #undef HYPER_NORM_KERNEL_PAIR
@@ -337,26 +389,15 @@ kernel void hyper_connection_mix(device const bfloat *normalized [[buffer(0)]],
       hyper_mix_value(normalized + base, p, [&](uint s) { return gate[base + s * p.hidden]; });
 }
 
-kernel void hyper_connection_mix_int8(device const bfloat *normalized [[buffer(0)]], device const bfloat *gate [[buffer(1)]],
-    device bfloat *mixed [[buffer(2)]], device char *codes [[buffer(3)]], device float2 *scales [[buffer(4)]],
+kernel void hyper_connection_mix_int8(device const bfloat2 *normalized [[buffer(0)]], device const bfloat2 *gate [[buffer(1)]],
+    device bfloat2 *mixed [[buffer(2)]], device char *codes [[buffer(3)]], device float2 *scales [[buffer(4)]],
     constant HyperMixInt8Params &params [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const auto p = params.mix;
   const uint row = group.x, g = group.y * kSimdgroups + sg;
   if (g >= p.hidden / 64) return;
-  const ulong at = ulong(row) * p.hidden + g * 64;
-  bfloat values[2];
-  for (uint i = 0; i < 2; ++i) {
-    const uint d = g * 64 + i * 32 + lane;
-    float sum = 0.0f;
-    for (uint s = 0; s < p.streams; ++s) {
-      const ulong c = (ulong(row) * p.streams + s) * p.hidden + d;
-      sum += float(normalized[c]) * splash_sigmoid(float(gate[c]));
-    }
-    values[i] = bfloat(sum / p.streams);
-    mixed[at + i * 32 + lane] = values[i];
-  }
-  prefill_int8_write(values[0], values[1], lane, codes + at, scales + ulong(g) * params.scale_rows + row);
+  hyper_mix_int8_write(normalized, mixed, codes, scales, params, row, g, lane,
+                       [&](uint, ulong c) { return gate[c]; });
 }
 
 // The mix with the next projection's table (a decode step's rows, hidden a

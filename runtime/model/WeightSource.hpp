@@ -34,6 +34,9 @@ public:
   // (seconds, nanoseconds), which checkUnchanged holds it to; equal for every
   // source open on the same unchanged file.
   [[nodiscard]] std::array<int64_t, 5> identity() const noexcept;
+  // A separate open of this same file for sparse reads through the system
+  // cache, without read-ahead. Null when the open or its checks fail.
+  [[nodiscard]] std::unique_ptr<const WeightSource> openCachedForRandomReads() const;
   void setDataOffset(uint64_t offset);
   [[nodiscard]] uint64_t dataOffset() const noexcept;
   // Bytes [offset, offset + size) of the tensor data.
@@ -44,6 +47,7 @@ public:
 
 private:
   struct Impl;
+  explicit WeightSource(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
 

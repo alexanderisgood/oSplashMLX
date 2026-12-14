@@ -46,8 +46,7 @@ enum class RuntimeResourceStage {
   StorageAllocation,
 };
 
-[[nodiscard]] std::string_view
-runtimeResourceStageName(RuntimeResourceStage stage);
+[[nodiscard]] std::string_view runtimeResourceStageName(RuntimeResourceStage stage);
 
 // What /status reports of the loaded model, the build and the KV pages.
 // Both digests are SHA-256 in lowercase hex.
@@ -56,13 +55,11 @@ struct RuntimeCacheIdentity {
   std::string modelLayoutSha256;
   std::string buildId;
   kv::Layout kvLayout;
-  // The target's RoPE scaling, which every key the KV pages hold went
-  // through.
+  // Every cached key uses the target's RoPE scaling.
   model::RopeScaling ropeScaling;
   // The target model's manifest.
   std::string targetModelSha256;
-  // --cached-states (none without GDN layers) and --activations, which
-  // every cached page and state was computed at.
+  // Precision of cached data. Models without GDN layers use "none" for states.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
 };
@@ -72,35 +69,27 @@ struct RuntimeCacheIdentity {
                                                             std::string_view buildId, kv::Layout targetKvLayout,
                                                             model::RopeScaling ropeScaling);
 
-// The name of the directory a persistent cache tier keeps its files in:
-// what its copies hold, from the models that computed them, the KV and
-// state layouts, the target's RoPE scaling, bf16 activations and the format
-// of the cache's files. The build is not part of it; a change to what a copy holds bumps
-// the cache's format instead.
+// Persistent cache directories depend on model identity, KV and state layouts, RoPE scaling,
+// activation policy and file format. Builds share a directory until the format changes.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
 
-// A persistent cache tier's directory, and the files of its KV copies, one
-// for each component of a block (kv::Component), base first, and of its
-// states there.
+// The persistent tier has one file per kv::Component (base first) and one for states.
 struct PersistentCacheFiles final {
   std::unique_ptr<CacheDirectory> directory;
   std::vector<std::shared_ptr<model::SlotFile>> kv;
   std::shared_ptr<model::SlotFile> states;
 };
 
-// A start refused for want of memory, by the host's reserve or a command out of
-// GPU memory (RuntimeBootstrapReport::commandOutOfMemory): why, and what to do.
+// Explain a host reserve or GPU memory refusal and how to recover.
 [[nodiscard]] std::string startMemoryRefusal(std::string_view why);
 
 // The memory plan counts each weight category from the loaded model, so
 // every category the model has must report its allocation and identity.
 void requireLoadedModel(const model::LoadedModel &loaded);
 
-// The disk quota cached KV pages and states share (--max-cache-disk):
-// automatic, the tier sized by its volume up to kAutomaticCacheDiskBytes,
-// its staging set aside only where the memory plan has room for it and its
-// files opened only where their volume has, or `bytes`, zero for no tier.
+// KV pages and states share --max-cache-disk. Auto needs room for staging and files,
+// up to kAutomaticCacheDiskBytes on the volume. An explicit zero disables both.
 struct CacheDiskQuota final {
   bool automatic = false;
   uint64_t bytes = 0;
@@ -116,91 +105,54 @@ struct RuntimeResourcesConfig {
   model::ModelDescriptor model;
   std::string buildId;
   uint64_t maximumMemoryBytes = 0;
-  // No tier unless set.
   CacheDiskQuota cacheDisk;
-  // The tier's write budget, the most it writes a day on average
-  // (--max-cache-disk-writes, model::DiskBudget::setWriteBudget); zero for
-  // none, when every write passes.
+  // --max-cache-disk-writes limits daily average writes. Zero is unlimited.
   uint64_t cacheDiskWritesPerDay = 0;
-  // How far apart sparse history writes a conversation's earlier turns
-  // (--cache-history-spacing, Cache::sparseHistory).
+  // --cache-history-spacing controls the spacing of older turns in Cache::sparseHistory.
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
-  // Where persistent caches live, one directory per persistentCacheNamespace():
-  // every start removes those nobody used for two weeks. Empty for none.
+  // One directory per persistentCacheNamespace(). Empty disables the root.
+  // Startup removes directories unused for two weeks.
   std::filesystem::path cacheRoot;
-  // The tier keeps its files under cacheRoot for the next process to take
-  // back (--persistent-cache), instead of temporary files that go with the
-  // process.
+  // --persistent-cache keeps files under cacheRoot across restarts. Otherwise they are temporary.
   bool persistentCache = false;
-  // The volume a directory lives on (volumeOf), which the automatic quota
-  // reads for each place the tier may keep its files before it opens them,
-  // and the tier at each measure for the place they opened in (DiskSpace).
-  std::function<std::optional<DiskVolume>(const std::filesystem::path &directory)> diskVolume =
-      volumeOf;
-  // Patches per image, from --max-image-patches: the engine admits images up
-  // to it when the model loaded vision and none otherwise. The wire parser
-  // keeps the protocol ceiling.
+  // Auto probes each candidate volume before opening files. DiskSpace then tracks the chosen one.
+  std::function<std::optional<DiskVolume>(const std::filesystem::path &directory)> diskVolume = volumeOf;
+  // --max-image-patches applies only with vision loaded. The wire parser keeps its own ceiling.
   uint32_t maximumImagePatches = ops::kMaximumImagePatches;
-  // How long the engine keeps its memory without work (--idle-release): every
-  // buffer stays wired that long after the last command (the backend's
-  // residency keep-alive), and the weights' memory is freed once that long
-  // passes without a request (NativeRuntime::releaseIdleWeights). Infinite
-  // keeps both while the engine runs.
+  // --idle-release sets both the wired buffer lifetime after the last command and the idle
+  // time without requests before NativeRuntime releases weights and arenas. Infinity keeps both.
   double idleReleaseSeconds = metal::kResidencyKeepAliveSeconds;
   // Reclaimable host memory, sampled at every Metal operation during startup
   // and by the governor afterwards.
   MemoryGovernor::HostMemoryProvider hostMemory = queryHostMemory;
-  // --ple-memory: a target's PLE n-gram table, which its GGUF holds, streams
-  // from the file through a row cache of a size, or loads (off); auto leaves
-  // it to the memory plan (planStreamedMemory). Ignored, with a warning, for
-  // a target without one, and a size that holds the whole table loads it.
+  // --ple-memory sizes the GGUF n-gram row cache. Off or room for the entire table loads it.
+  // Auto uses planStreamedMemory. A target without a table ignores the setting with a warning.
   StreamedSetting pleMemory;
-  // --expert-memory: a MoE target's routed experts stream from their files
-  // through a store of exactly a size (its slots, staging and tables), all
-  // of it its floor, so it neither grows nor gives memory back; or load with
-  // their layers (off); auto leaves them to the memory plan, the floor to the
-  // store. A size that holds every expert loads them with their layers and
-  // says it is ignored, and so does a dense target.
+  // --expert-memory fixes the stream store's floor and cap, including staging and tables.
+  // Auto lets the plan choose the cap and the store choose the floor. Off loads all experts.
+  // A size large enough to load them all or a dense model reports the setting as ignored.
   StreamedSetting expertMemory;
-  // --sparse-kv-memory: the target of a spill-capable target's hot block
-  // cache, at least its floor; none (auto) keeps its floor.
+  // --sparse-kv-memory sizes the spill reader's hot block cache. Auto keeps its floor.
   std::optional<uint64_t> sparseKvMemory;
-  // --kv-spill always: every request of a spill-capable target spills, for
-  // validation (EngineSpillConfig::always).
+  // --kv-spill always exercises spill on every eligible request for validation.
   bool kvSpillAlways = false;
-  // --verify-rows: the rows a decode cycle verifies (reportVerifyRows); a
-  // benchmark round verifies every row of a draft's block a lane (all) so
-  // that rounds repeat one another.
+  // --verify-rows all makes benchmark rounds repeatable by verifying each lane's full draft.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
   // --max-concurrent-requests: the lanes the runtime runs and plans for.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
-  // --activations: whether the plans may round activations to int8 where
-  // an int8-activation path takes them (ops::Int8Activations), for the
-  // engine's life; none, not given, is ModelDescriptor::activations.
+  // --activations fixes the eligible int8 paths for the engine's life. Defaults to ModelDescriptor::activations.
   std::optional<ops::Int8Activations> int8Activations;
-  // --weights: whether the target's 16-bit projections load as Q8_0 or as
-  // their files store them (model::gguf::float16Planes), which the sizing,
-  // the planned geometry and the load all take, and so the weights' manifest
-  // and the persistent cache's namespace.
+  // --weights chooses published 16-bit projections or Q8_0 for sizing, geometry and loading.
+  // The choice also enters the manifest and persistent cache namespace.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
-  // The prefill FFN's Neural Engine split (startAneFfn): off with
-  // --disable-ane, and a benchmark round runs the split of the first so that
-  // rounds repeat one another.
+  // --disable-ane disables the prefill FFN split. Benchmark rounds reuse the first split.
   AneFfnSetting aneFfn;
-  // A relaunch's context (--relaunch-context): the context the server's
-  // first engine served, which the server passes to its relaunches. The
-  // relaunch decides the rest as that engine did, for --max-context or as
-  // an automatic start, the SSD cache's staging among it, but the room the
-  // SSD cache's volume has left bounds its plan only above this context, and
-  // where its plan spills its SSD cache opens whatever room the volume has
-  // (RuntimeResources::create); without --max-context its split takes at
-  // most the units whose plan holds this context, the GPU alone where none
-  // does (startAneFfn); and it serves this context where its plan holds it
-  // (ServingRuntime::start). Zero for none.
+  // --relaunch-context preserves the first engine's context if it still fits. Zero is a fresh start.
+  // Plan staging normally, but constrain context by free disk space only above this point. Spill
+  // opens what the volume can hold. Without --max-context, limit the Neural Engine split to units
+  // that leave this context, falling back to GPU alone when none do.
   uint32_t relaunchContext = 0;
-  // The process's existing pressure observer runs before resource assembly;
-  // it only publishes a level. Bootstrap checks it at Metal operation
-  // boundaries; after Ready the transport control handler keeps it current.
+  // Sample the process pressure observer at startup Metal boundaries, then on transport control passes.
   std::function<MemoryPressure()> memoryPressure;
   std::function<bool()> cancelled;
 };
@@ -226,38 +178,23 @@ enum class RuntimeResourceFailure {
   }
 }
 
-// A step of resource assembly that failed, with what() its message. Startup
-// reports it with its step (RuntimeBootstrapReport::describe).
+// RuntimeBootstrapReport::describe reports the failing stage and what().
 class RuntimeResourcesError final : public std::runtime_error {
 public:
   RuntimeResourcesError(RuntimeResourceStage stage, std::string message,
                         std::string budgetDescription = {},
-                        RuntimeResourceFailure failure =
-                            RuntimeResourceFailure::Other,
-                        std::optional<protocol::StartShortfall> shortfall =
-                            std::nullopt);
-  // A step whose Metal command failed, with whether for want of GPU memory.
+                        RuntimeResourceFailure failure = RuntimeResourceFailure::Other,
+                        std::optional<protocol::StartShortfall> shortfall = std::nullopt);
   RuntimeResourcesError(RuntimeResourceStage stage, const metal::MetalBackendError &error,
                         std::string budgetDescription = {});
 
   [[nodiscard]] RuntimeResourceStage stage() const noexcept { return stage_; }
-  [[nodiscard]] RuntimeResourceFailure failure() const noexcept {
-    return failure_;
-  }
-  [[nodiscard]] const std::string &budgetDescription() const noexcept {
-    return budgetDescription_;
-  }
-  // What the plan's floors require against the budget, for a plan the budget
-  // cannot hold (stage MemoryPlanning, failure EngineCapacity).
-  [[nodiscard]] const std::optional<protocol::StartShortfall> &
-  shortfall() const noexcept {
-    return shortfall_;
-  }
-  // A Metal command of the step failed, as before any warmup the Neural
-  // Engine split's setup and calibration or the expert store's fill may: the
-  // start fails as Internal, whatever the step, or as CommandMemory, which it
-  // never retries, where the command failed for want of GPU memory
-  // (metal::MetalBackendError::outOfMemory).
+  [[nodiscard]] RuntimeResourceFailure failure() const noexcept { return failure_; }
+  [[nodiscard]] const std::string &budgetDescription() const noexcept { return budgetDescription_; }
+  // MemoryPlanning reports the minimum required budget on EngineCapacity failures.
+  [[nodiscard]] const std::optional<protocol::StartShortfall> &shortfall() const noexcept { return shortfall_; }
+  // Metal commands can fail even before warmup (ANE setup or expert fill). Startup reports
+  // Internal or, for GPU memory exhaustion, CommandMemory, which it never retries.
   [[nodiscard]] bool commandFailed() const noexcept { return commandFailed_; }
   [[nodiscard]] bool commandOutOfMemory() const noexcept { return commandOutOfMemory_; }
 
@@ -270,8 +207,7 @@ private:
   bool commandOutOfMemory_ = false;
 };
 
-// The bound of a Metal memory budget: --max-memory where it set the budget,
-// else this Mac's own.
+// Attribute the limit to --max-memory only when it set the budget.
 [[nodiscard]] constexpr protocol::ShortfallBound
 memoryBound(uint64_t configuredLimitBytes, uint64_t hardBudgetBytes) noexcept {
   return configuredLimitBytes && hardBudgetBytes == configuredLimitBytes
@@ -296,11 +232,8 @@ memoryBound(uint64_t configuredLimitBytes, uint64_t hardBudgetBytes) noexcept {
 // cache lets go of stay for the next process.
 class RuntimeResources final {
 public:
-  // `requestedContextTokens` is the context the engine is asked to hold
-  // (--max-context), zero for the automatic context (AneFfnOutcome::context),
-  // which the Neural Engine split must leave, as it must a relaunch's
-  // (RuntimeResourcesConfig::relaunchContext). A persistent tier takes back
-  // what the last process left before create() returns.
+  // The ANE split must leave --max-context (zero for AneFfnOutcome::context) and any
+  // relaunch context intact. A persistent tier restores the previous cache before returning.
   [[nodiscard]] static std::unique_ptr<RuntimeResources>
   create(const RuntimeResourcesConfig &config, uint32_t requestedContextTokens);
 
@@ -308,35 +241,21 @@ public:
   RuntimeResources &operator=(const RuntimeResources &) = delete;
   ~RuntimeResources();
 
-  // The engine is Ready: what the start allocated under its Floor claim is
-  // in place, so the claim's scope ends and the claim closes, and a
-  // persistent tier's directory marks this process serving, on probation for
-  // its first minute (CacheDirectory::beginServing).
+  // Ready closes the startup Floor claim and begins the persistent directory's one-minute probation.
   void beginServing();
-  // The engine reported its own failure: within probation, the next start
-  // finds a persistent tier emptied (CacheDirectory::engineFailed).
+  // An engine failure during probation clears the persistent tier on the next start.
   void engineFailed() noexcept;
-  // At a clean stop, after the engine's flush (Engine::flushRestorePoints):
-  // the cache closes its tier (Cache::closePersistentTier), both files reach
-  // the drive and the directory records a clean end. False when they did
-  // not; true at once without a persistent tier.
+  // After Engine::flushRestorePoints, close the tier, sync files and record a clean end.
+  // Returns false on failure, true immediately if there is no persistent tier.
   [[nodiscard]] bool closePersistentCache();
 
   [[nodiscard]] metal::MetalBackend &backend() noexcept { return *backend_; }
-  [[nodiscard]] const EngineMemoryPlan &memoryPlan() const noexcept {
-    return memoryPlan_;
-  }
-  [[nodiscard]] MemoryGovernor &memoryGovernor() noexcept {
-    return *memoryGovernor_;
-  }
-  [[nodiscard]] engine::Cache &cache() noexcept {
-    return *cache_;
-  }
+  [[nodiscard]] const EngineMemoryPlan &memoryPlan() const noexcept { return memoryPlan_; }
+  [[nodiscard]] MemoryGovernor &memoryGovernor() noexcept { return *memoryGovernor_; }
+  [[nodiscard]] engine::Cache &cache() noexcept { return *cache_; }
   // Startup warmup holds its runway (KvPool::RunwayHold).
   [[nodiscard]] KvPool &kvPool() noexcept { return *kvPool_; }
-  [[nodiscard]] const RuntimeCacheIdentity &cacheIdentity() const noexcept {
-    return cacheIdentity_;
-  }
+  [[nodiscard]] const RuntimeCacheIdentity &cacheIdentity() const noexcept { return cacheIdentity_; }
   // The larger share the prefill FFN's Neural Engine split runs at, of one
   // step or two, and the least rows of a command it takes; 0 for none.
   [[nodiscard]] double aneFfnShare() const noexcept {
@@ -346,11 +265,8 @@ public:
   [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept { return aneFfn_ ? aneFfn_->minimumRows() : 0; }
   // How the start's split came out, and the automatic context.
   [[nodiscard]] const AneFfnOutcome &aneFfnOutcome() const noexcept { return aneFfnOutcome_; }
-  // Whether the start left the split to set up once `runtime`, the engine's,
-  // has prefilled a full chunk on the GPU alone; and setting it up then, on
-  // `runtime`'s prefill buffers, with that prefill's `prefillMilliseconds`
-  // of GPU time (engine::finishAneFfn), which `runtime` takes from its next
-  // command on (model::RuntimeModel::setAneFfn).
+  // A pending split calibrates on the runtime's prefill buffers with the GPU time of its
+  // first full chunk. RuntimeModel::setAneFfn applies the split from the next command.
   [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value(); }
   void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
   // The split as it stands now, for /status.
@@ -371,7 +287,8 @@ public:
 
   [[nodiscard]] model::RuntimeContext modelContext();
   // What the engine gives back while idle (NativeLoopConfig::weights): the
-  // weight images, and the Neural Engine split's program if it runs one.
+  // weight images, any expert store, the runtime arenas once the start
+  // attaches them, and the Neural Engine split's program if it runs one.
   [[nodiscard]] ReleasableMemory &releasableMemory() noexcept { return releasableMemory_; }
   [[nodiscard]] ActualMemoryReport
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;

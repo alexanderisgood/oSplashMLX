@@ -1,4 +1,5 @@
 #include "engine/Engine.hpp"
+#include "Checked.hpp"
 #include "engine/EngineAllocate.hpp"
 
 #include <algorithm>
@@ -723,17 +724,18 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     if (keepsCheckpoint(active, boundaries[index]) && !states.empty() && boundaries[index - 1].disposable) {
       // The prompt's replay point and the head's state keep the checkpoint
       // captured before them beside buffers of their own, in their claim.
-      // Refused the pool and the admission, each takes that checkpoint's
-      // buffers, as it takes its lane's after a command: nothing is freed
-      // for it.
+      // Before repurposing the buffered checkpoint, try once with the
+      // idle spare's buffers. Never take a reader's recovery point.
       std::shared_ptr<StateReservation> buffers;
-      static_cast<void>(allocate(
-          [&] {
-            metal::AllocationFailure refusal = metal::AllocationFailure::None;
-            buffers = model_.reserveState(active.request.id, tokens, refusal);
-            return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
-          },
-          stateClaim(active, kind, supersedes), Refusal::SettledOnce));
+      const auto attempt = [&] {
+        metal::AllocationFailure refusal = metal::AllocationFailure::None;
+        buffers = model_.reserveState(active.request.id, tokens, refusal);
+        return StateBuffers{.ok = buffers != nullptr, .allocationFailure = refusal};
+      };
+      const auto spec = stateClaim(active, kind, supersedes);
+      static_cast<void>(allocate(attempt, spec, Refusal::SettledOnce));
+      if (!buffers && config_.midpointPairBytes && cache_.yieldIdleMidpoint())
+        static_cast<void>(allocate(attempt, spec, Refusal::SettledOnce));
       if (buffers) {
         states.push_back({tokens, std::move(buffers)});
         captures.push_back({tokens});
@@ -753,6 +755,7 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     captures.push_back({tokens, reservation.recycled});
     return true;
   };
+  uint32_t midpointSuccessor = 0;
   for (size_t index = active.stateBoundaryCursor;
        index < boundaries.size() && boundaries[index].tokens <= end; ++index) {
     const uint32_t tokens = boundaries[index].tokens;
@@ -763,6 +766,8 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     const bool passed = boundaries[index].disposable && index + 1 < boundaries.size() &&
                         boundaries[index + 1].tokens <= end &&
                         !keepsCheckpoint(active, boundaries[index + 1]);
+    if (passed && tokens == active.midpointTokens && boundaries[index + 1].disposable)
+      midpointSuccessor = boundaries[index + 1].tokens;
     if (!passed && !reserve(index))
       return tokens - start;
     if (tokens == end)
@@ -796,6 +801,29 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
       if (passed)
         static_cast<void>(reserve(index));
       return tokens - start;
+    }
+  }
+  // A streamed command can pass the midpoint on its way to the next
+  // checkpoint. Give all normal captures and KV first claim. Only a
+  // buffered successor can justify adding the skipped capture back.
+  if (midpointSuccessor && requests_.size() == 1 && !active.replaying && !active.waitedForMemory &&
+      active.request.images.empty() && midpointSuccessor < promptReplayBoundary(active) && !drainingForRecovery()) {
+    const auto next = std::ranges::find(captures, midpointSuccessor, &LaneCapture::tokens);
+    // The lane's earlier text checkpoint prices both states. Publication
+    // checks the actual pair and re-samples the host after the command.
+    const uint64_t bytes = cache_.midpointStateBytes(active.latestCheckpoint);
+    if (next != captures.end() && !next->fromLane && !next->recycled && bytes &&
+        bytes <= config_.midpointPairBytes / 2) {
+      const auto growth = saturatingAdd(laneDemandBytes(), cache_.bytesPerBlock() * cache_.extentPages());
+      if (governor().admitsPromptMidpoint(saturatingAdd(2 * bytes, growth))) {
+        // The live, unpinned predecessor makes reserveCapture a single
+        // attempt (SettledOnce). Refusal leaves the original command intact.
+        Reservation extra = reserveCapture(active, StateClass::Checkpoint, active.midpointTokens, true, supersedes);
+        if (extra.buffers) {
+          states.insert(states.begin() + (next - captures.begin()), StateCapture{active.midpointTokens, std::move(extra.buffers)});
+          captures.insert(next, LaneCapture{active.midpointTokens});
+        }
+      }
     }
   }
   return end - start;
@@ -1366,10 +1394,10 @@ void Engine::collectLandings(double now) {
     if (active.lane || active.finalized)
       continue;
     if (active.admissionProbe) {
-      cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request));
+      cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request), coldMidpointLimit(active));
       chains.push_back(active.admissionProbe->restoredChain());
     } else {
-      probes.push_back(cache_.probe(active.exactTokens, promptIdentity(active.request)));
+      probes.push_back(cache_.probe(active.exactTokens, promptIdentity(active.request), coldMidpointLimit(active)));
     }
   }
   for (const CacheProbe &probe : probes)

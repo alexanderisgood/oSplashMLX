@@ -40,6 +40,7 @@
 #include "TestStderr.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "model/ExpertLoadPolicy.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
@@ -55,12 +56,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -196,8 +199,9 @@ std::array<std::vector<uint8_t>, 3> mlxPlanes(int f, const std::vector<uint8_t> 
 // with `mlx` the planes an MLX checkpoint stores each projection of an MLX
 // format as (stacked [experts, rows, ...], as switch_mlp's tensors).
 struct ExpertFile {
-  ExpertFile(const Model &m, std::filesystem::path file, bool mlx = false) : path(std::move(file)) {
-    std::vector<uint8_t> bytes;
+  ExpertFile(const Model &m, std::filesystem::path file, bool mlx = false, uint32_t prefix = 0)
+      : path(std::move(file)) {
+    std::vector<uint8_t> bytes(prefix, 0xa5);
     std::array<uint64_t, 3> offsets{};
     std::array<std::array<uint64_t, 3>, 3> planeOffsets{};
     std::array<std::array<std::vector<uint8_t>, 3>, 3> planes;
@@ -279,12 +283,13 @@ void growToCap(ExpertStore &store) {
 }
 
 // Whether a load of `rows` rows is a long chunk's (ExpertStore.cpp's
-// kLongChunkRoutes), which reads every expert of its next block ahead.
+// kLongChunkRoutes), which reads ahead into the full staging buffer.
 bool longChunk(const MoeShape &shape, uint32_t rows) {
   return uint64_t{rows} * shape.expertsPerToken >= 3ULL * shape.experts;
 }
 
-// The host steps of a load of `rows` rows, a round each: the staging places
+// Host steps with standard staging. Compact AF5G64 staging is checked
+// separately in compactMlxStaging. The standard staging places
 // the experts of a block a decode cycle's rows may route, and at least two; a
 // load of at most a cycle's rows, which they hold, stages them all in one
 // round, any other load half of them a round. A long chunk's load whose next
@@ -319,13 +324,25 @@ void verifyLanes(MetalBackend &backend, Buffers &b, const StepPlan &step) {
 // The output rows of one MoE dispatch of `weights` over the first rows of a
 // step's input, routing a decode step's lanes' verify blocks.
 std::vector<uint16_t> runWeights(MetalBackend &backend, const BlockMoeWeights &weights, Buffers &b,
-                                 const StepPlan &step) {
+                                 const StepPlan &step, const char *expectedLoad = nullptr) {
   const MoePlan &plan = step.plan;
   allocate(backend, b, plan);
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
   verifyLanes(backend, b, step);
   CommandGraph graph;
   splash::test::addMoeStep(graph, b.moe, weights, plan);
+  if (expectedLoad) {
+    bool found = false;
+    for (const auto &dispatch : graph.dispatches()) {
+      if (!dispatch.pipelineName.starts_with("moe_expert_load")) continue;
+      require(dispatch.pipelineName == expectedLoad && dispatch.indirectThreadgroups.buffer &&
+                  dispatch.addresses.writes && dispatch.threadgroups.x == 32 && dispatch.threadgroups.y == 8 &&
+                  dispatch.threadgroups.z == 3 && dispatch.threadsPerThreadgroup.x == MOE_EXPERT_LOAD_THREADS,
+              std::string("expected the 35B expert load grid for ") + expectedLoad + ", got " + dispatch.pipelineName);
+      found = true;
+    }
+    require(found, "the streamed AF5 step did not schedule an expert load");
+  }
   static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
   const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
   return {output, output + uint64_t{plan.rows()} * plan.shape().hiddenSize};
@@ -359,7 +376,9 @@ bool slotsHoldTheirExperts(const Model &m, const BlockMoeWeights &streamed, cons
   for (uint64_t route = 0; route < uint64_t{plan.rows()} * m.shape.routesPerToken(); ++route) {
     const uint32_t expert = selected[route];
     if (expert >= m.shape.experts || !routed(route / m.shape.routesPerToken())) continue;
+    if (table[expert] >= streamed.slots) return false;
     const auto [chunk, local] = chunkOf(streamed.chunks, table[expert]);
+    if (chunk >= streamed.chunks.liveChunks()) return false;
     for (size_t p = 0; p < 3; ++p) {
       const QuantizedSegment &experts = resident[p]->routed;
       const uint64_t rows = experts.outputSize / m.shape.experts;
@@ -585,6 +604,15 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
     for (const uint32_t rows : kRows) plans.push_back(prefillStep(shape, rows));
     const int before = failures;
     for (uint32_t turn = 0; turn < 4; ++turn) {
+      // Qwen4-35B reuses the gathered rows for expert output, and each
+      // chunk's FFN input for the combined branch. Keep the resident
+      // reference separate. The last turn mixes M64, M8 and narrow steps.
+      const bool reuse = turn >= 2 && shape.experts == 256 && shape.expertsPerToken == 8;
+      if (reuse && turn == 3) {
+        plans[0].plan = MoE::plan(shape, kRows[0], {.expertTile = MoeExpertTile::M64});
+        for (size_t i = 1; i < plans.size(); ++i)
+          plans[i].plan = MoE::plan(shape, kRows[i], {.expertTile = MoeExpertTile::M8});
+      }
       const uint32_t block = turn % 2;
       std::vector<std::vector<uint16_t>> want;
       std::vector<MoeLoadPart> parts;
@@ -594,6 +622,15 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
         want.push_back(runWeights(backend, m.weights, b, plans[step]));
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
         parts.push_back({&b.moe, &plans[step].plan});
+      }
+      if (reuse) {
+        for (auto &b : steps) b.moe.output = b.moe.input;
+        auto &scratch = steps[0].moe.scratch;
+        const auto live = scratch.expertOutput.sizeBytes();
+        require(live < scratch.groupedInput.sizeBytes(), "the staged gather needs a padded fragment");
+        scratch.expertOutput = backend.view(scratch.groupedInput, 0, live);
+        std::memset(static_cast<uint8_t *>(scratch.groupedInput.contents()) + live, 0x7b,
+                    scratch.groupedInput.sizeBytes() - live);
       }
       // The first step's, of the most rows, is the scratch they share.
       for (size_t step = 1; step < steps.size(); ++step)
@@ -611,6 +648,13 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
         MoE::addRouted(graph, steps[step].moe, streamed[block], plans[step].plan);
       }
       static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      if (reuse) {
+        const auto &s = steps[0].moe.scratch;
+        const auto *bytes = static_cast<const uint8_t *>(s.groupedInput.contents());
+        require(std::all_of(bytes + s.expertOutput.sizeBytes(), bytes + s.groupedInput.sizeBytes(),
+                            [](uint8_t value) { return value == 0x7b; }),
+                "a staged expert wrote past its live gathered rows");
+      }
       for (size_t step = 0; step < steps.size(); ++step) {
         const auto *output = static_cast<const uint16_t *>(steps[step].moe.output.contents());
         if (!std::equal(want[step].begin(), want[step].end(), output) ||
@@ -635,6 +679,115 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
            fmtName(f), failures > before ? "FAIL" : "ok");
   }
   return failures;
+}
+
+// The AF5G64 routed and AF8G128 shared experts of a smaller Qwen-shaped
+// block. Two chunks route before a single load and reuse expert scratch.
+// The first tests the usual M32 descriptors, the second both M64 strips.
+void streamedInt8(MetalBackend &backend, const std::filesystem::path &directory) {
+  const splash::ops::Linear linear(backend.capabilities(), splash::ops::Int8Activations::On,
+                                  splash::ops::StepKind::Prefill);
+  require(linear.calibration().projection.prefillInt8, "INT8 prefill is unavailable");
+  constexpr MoeShape shape{.hiddenSize = 256, .experts = 16, .expertsPerToken = 4,
+                           .expertIntermediateSize = 512, .int8Experts = true};
+  const auto af5 = fmtNamed("af5g64"), af8 = fmtNamed("af8g128");
+  const auto m = makeModel(backend, shape, std::array{af5, af5, af5, af8, af8, af8});
+  ExpertFile file(m, directory / "int8-experts.bin", true);
+  ExpertStore store(backend, file.blocks, shape,
+                    storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape));
+  growToCap(store);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t b = 0; b < streamed.size(); ++b) store.bind(b, streamed[b]);
+  const std::array plans{
+      StepPlan{MoE::plan(shape, kMaximumRows, {.expertTile = MoeExpertTile::M32, .int8Passes = true})},
+      StepPlan{MoE::plan(shape, 77, {.expertTile = MoeExpertTile::M64, .int8Passes = true})}};
+  std::array<Buffers, 2> steps;
+  std::array<MoeScratch, 2> reference;
+  std::array<std::vector<uint16_t>, 2> expected;
+  std::array<MoeLoadPart, 2> parts;
+  for (size_t i = 0; i < steps.size(); ++i) {
+    freshRows(backend, steps[i], shape);
+    expected[i] = runWeights(backend, m.weights, steps[i], plans[i]);
+    reference[i] = steps[i].moe.scratch;
+    parts[i] = {&steps[i].moe, &plans[i].plan};
+  }
+  constexpr std::array blocks{0u, 0u, 1u, 0u, 0u};
+  for (size_t turn = 0; turn < blocks.size(); ++turn) {
+    const uint32_t block = blocks[turn];
+    const auto &weights = streamed[block];
+    CommandGraph graph;
+    for (size_t i = 0; i < steps.size(); ++i) {
+      auto &b = steps[i].moe;
+      allocate(backend, steps[i], plans[i].plan);
+      std::memset(b.output.contents(), 0xff, b.output.sizeBytes());
+      if (i)
+        for (const auto field : {&MoeScratch::groupedInput, &MoeScratch::expertIntermediate, &MoeScratch::expertOutput})
+          b.scratch.*field = steps[0].moe.scratch.*field;
+      b.inputQuantized = (turn + i) % 2;
+      // On the partial and warm splits combine over the BF16 input.
+      // The following turn needs the original BF16 values again.
+      if (turn >= 3) b.output = b.input;
+      if (b.inputQuantized) {
+        // Keep the reference independent so the post-dispatch comparison catches writes to a prepared table.
+        for (const auto field : {&MoeScratch::inputCodes, &MoeScratch::inputScales}) {
+          const auto &expectedTable = reference[i].*field;
+          const auto &prepared = b.scratch.*field;
+          require(prepared.sizeBytes() == expectedTable.sizeBytes(), "prepared input table size differs");
+          std::memcpy(prepared.contents(), expectedTable.contents(), prepared.sizeBytes());
+        }
+      }
+      MoE::addRouting(graph, b, weights, plans[i].plan);
+    }
+    auto &first = steps[0].moe;
+    auto &count = *static_cast<MoeTileCount *>(first.scratch.tileCount.contents());
+    if (!turn) {
+      // Even a cold block normally has its shared tiles in the first
+      // range. Move them into the second for this run alone. Keep the
+      // descriptors, rows and full count intact for the real store.
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      graph = CommandGraph{};
+      count.resident = count.resident_gate_up_grid[1] = count.resident_down_grid[1] = 0;
+      count.loaded_gate_up_grid[1] = count.loaded_down_grid[1] = count.tiles;
+    }
+    store.addLoad(graph, parts, block, [&] { MoE::addResident(graph, first, weights, plans[0].plan); });
+    for (size_t i = 0; i < steps.size(); ++i) {
+      if (i) MoE::addResident(graph, steps[i].moe, weights, plans[i].plan);
+      MoE::addRouted(graph, steps[i].moe, weights, plans[i].plan);
+    }
+    const auto command = graph.command();
+    const auto &load = command.events.front();
+    const auto passes = command.dispatches;
+    require(load.beside == (first.inputQuantized ? 2u : 3u), "unexpected resident dispatch count");
+    require(std::ranges::count(passes, "gguf_prefill_int8_quantize", &splash::metal::ComputeDispatch::pipelineName) == 1,
+            "the one unprepared chunk needs exactly one quantization");
+    const size_t gate = load.before + load.beside - 2;
+    require(passes[gate].buffers[10].buffer.sameView(first.scratch.expertSlots) &&
+                passes[gate + 1].buffers[6].buffer.sameView(first.scratch.expertSlots) &&
+                passes[gate].indirectThreadgroups.offsetBytes == offsetof(MoeTileCount, resident_gate_up_grid) &&
+                passes[gate + 1].indirectThreadgroups.offsetBytes == offsetof(MoeTileCount, resident_down_grid),
+            "resident grids or slot snapshot differ");
+    if (!first.inputQuantized)
+      require(passes[load.before].pipelineName == "gguf_prefill_int8_quantize", "input not prepared before grid");
+    static_cast<void>(backend.submitCommandAsync(command).wait());
+    const uint32_t shared = (kMaximumRows + 31) / 32;
+    if (!turn) require(count.resident == 0, "synthetic empty resident grid");
+    if (turn == 1 || turn == 4) require(count.resident == count.tiles, "warm block missed an expert");
+    if (turn == 2) require(count.resident == shared && count.tiles > shared, "cold grid split");
+    if (turn == 3) require(count.resident > shared && count.resident < count.tiles, "partial grid split");
+    for (size_t i = 0; i < steps.size(); ++i) {
+      const auto &b = steps[i].moe;
+      const auto &s = b.scratch;
+      require(!std::memcmp(s.inputCodes.contents(), reference[i].inputCodes.contents(), s.inputCodes.sizeBytes()) &&
+                  !std::memcmp(s.inputScales.contents(), reference[i].inputScales.contents(), s.inputScales.sizeBytes()),
+              "streamed input table differs");
+      require(std::equal(expected[i].begin(), expected[i].end(), static_cast<const uint16_t *>(b.output.contents())),
+              "streamed INT8 output differs from resident");
+      require(slotsHoldTheirExperts(m, weights, steps[i], plans[i].plan), "streamed INT8 slot contents differ");
+      if (turn == 3) steps[i].moe.input = bfloatBuffer(backend, steps[i].input, "moe-input");
+    }
+    printf("INT8 step %zu, %u/%u resident tiles, %s first chunk, two outputs bitwise equal\n",
+           turn, count.resident, count.tiles, first.inputQuantized ? "prepared" : "quantized");
+  }
 }
 
 // Once armed, the command buffer that raises a command's first host step's
@@ -1586,6 +1739,598 @@ int streamedMlxLayouts(MetalBackend &backend, const MoeShape &shape, const std::
   return failures;
 }
 
+// The 35B's full expert shape with three chunks of 3, 3, 2 slots.
+// Shift every stored plane by a half word, then to the last byte of a
+// page. The second decode brings just one expert, the third none.
+void directMlxAf5(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{2048, 8, 4, 512};
+  Model m = makeModel(backend, shape, GGUF_FMT_AF5G64, true, true);
+  std::vector<float> router(shape.experts * shape.hiddenSize, 0.0f);
+  for (uint32_t e = 0; e < shape.experts; ++e) router[e * shape.hiddenSize + e] = 1.0f;
+  m.weights.router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  Buffers b;
+  freshRows(backend, b, shape);
+  const StepPlan decode = decodeStep(shape, 1, 8), prompt = prefillStep(shape, 64);
+  // The same dimensions and quantization also occur in native rows.
+  // Only the separate MLX planes qualify for the direct load.
+  for (const auto &[mlx, prefix] : {std::pair{false, 0u}, std::pair{true, 2u}, std::pair{true, 16383u}}) {
+    ExpertFile file(m, directory / "direct-mlx-af5.bin", mlx, prefix);
+    const char *expectedLoad = mlx ? "moe_expert_load_af5g64" : "moe_expert_load";
+    auto options = storeOptions(arenaBytes(m, shape.experts), file.blocks, shape);
+    options.bufferBytes = arenaBytes(m, 3);
+    ExpertStore store(backend, file.blocks, shape, options);
+    require(store.stats().chunks == 3, "the direct AF5 fixture did not split its slots");
+    std::array<BlockMoeWeights, 2> blocks{m.weights, m.weights};
+    for (uint32_t i = 0; i < 2; ++i) store.bind(i, blocks[i]);
+    const auto check = [&](uint32_t block, const StepPlan &step, uint32_t first, uint32_t misses) {
+      std::ranges::fill(b.input, 0.0f);
+      for (uint32_t row = 0; row < step.plan.rows(); ++row)
+        for (uint32_t k = 0; k < 4; ++k)
+          b.input[row * shape.hiddenSize + (step.lanes ? first : 4 * (row % 2)) + k] = (k + 1) * 0.25f;
+      b.moe.input = bfloatBuffer(backend, b.input, "direct-mlx-af5-input");
+      const auto want = runWeights(backend, m.weights, b, step);
+      const auto before = store.stats().uses[step.lanes != 0].read;
+      require(runWeights(backend, blocks[block], b, step, expectedLoad) == want &&
+                  slotsHoldTheirExperts(m, blocks[block], b, step.plan),
+              "a direct AF5 projection changed its slot planes or output");
+      require(store.stats().uses[step.lanes != 0].read - before == misses, "unexpected direct AF5 job count");
+    };
+    check(0, decode, 0, 4);
+    if (!mlx) continue;
+    check(0, decode, 1, 1);
+    check(0, decode, 1, 0);
+    check(0, prompt, 0, 3);
+    check(1, prompt, 0, 8);
+  }
+}
+
+// The next block decides whether to predict. Three layers read AF5G64
+// planes directly. Two read the same weights as native rows and two
+// read MLX planes with only the down projection in a different format.
+void onDemandMlxDecode(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{256, 16, 4, 512};
+  Model m = makeModel(backend, shape, GGUF_FMT_AF5G64, true, true);
+  auto formats = m.formats;
+  formats[2] = Fmt(GGUF_FMT_AF4G64);
+  Model other = makeModel(backend, shape, formats);
+  std::vector<float> router(shape.experts * shape.hiddenSize, 0.0f);
+  for (uint32_t e = 0; e < shape.experts; ++e) router[e * shape.hiddenSize + e] = 1.0f;
+  m.weights.router = other.weights.router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  ExpertFile direct(m, directory / "demand-mlx.bin", true), native(m, directory / "demand-native.bin"),
+      mixed(other, directory / "demand-mixed.bin", true);
+  const std::array layers{&direct, &native, &direct, &mixed, &native, &mixed, &direct};
+  StreamedBlocks blocks;
+  for (const auto *file : layers) blocks.blocks.push_back(file->blocks.blocks.front());
+  for (const auto *file : {&direct, &native, &mixed}) blocks.checks.push_back(file->blocks.checks.front());
+  auto options = storeOptions(arenaBytes(m, 24) + arenaBytes(m, 16) + arenaBytes(other, 16), blocks, shape);
+  options.floorBytes = ExpertStore::minimumBytes(blocks, shape);
+  options.readers = std::make_shared<splash::model::SsdReaders>(1);
+  ExpertStore store(backend, blocks, shape, options);
+  std::array<BlockMoeWeights, 7> streamed;
+  for (uint32_t i = 0; i < layers.size(); ++i) {
+    streamed[i] = layers[i] == &mixed ? other.weights : m.weights;
+    store.bind(i, streamed[i]);
+  }
+  Buffers b;
+  freshRows(backend, b, shape);
+  const auto decode = decodeStep(shape, 1, 8);
+  const auto predicts = [&](ExpertStore &target, uint32_t from, const StepPlan &step) {
+    allocate(backend, b, step.plan);
+    verifyLanes(backend, b, step);
+    CommandGraph graph;
+    const MoeLoadPart part{&b.moe, &step.plan};
+    target.addLoad(graph, {&part, 1}, from);
+    return std::ranges::any_of(graph.dispatches(), [](const auto &d) {
+      return d.pipelineName == "moe_route_select_f32";
+    });
+  };
+  require(store.stats().slots == 48 && predicts(store, 1, decode), "the floor used the cap's AF5G64 slots");
+  growToCap(store);
+  require(store.stats().slots == 56 && !predicts(store, 1, decode) &&
+              !predicts(store, 1, decodeStep(shape, 1, 1)) && predicts(store, 1, prefillStep(shape, 8)) &&
+              predicts(store, 1, decodeStep(shape, 1, 9)),
+          "the AF5G64 store skipped prediction for the wrong phase or row count");
+
+  const auto pass = [&](uint32_t first, uint32_t misses, bool floor) {
+    std::ranges::fill(b.input, 0.0f);
+    for (uint32_t row = 0; row < decode.plan.rows(); ++row)
+      for (uint32_t k = 0; k < shape.expertsPerToken; ++k)
+        b.input[row * shape.hiddenSize + first + k] = (k + 1) * 0.25f;
+    b.moe.input = bfloatBuffer(backend, b.input, "demand-mlx-input");
+    const auto expected = runWeights(backend, m.weights, b, decode);
+    const auto mixedExpected = runWeights(backend, other.weights, b, decode);
+    for (uint32_t i = 0; i < layers.size(); ++i) {
+      const auto &weights = streamed[i];
+      const bool predict = i + 1 < layers.size() && (floor || layers[i + 1] != &direct);
+      const auto before = store.stats().uses[1];
+      allocate(backend, b, decode.plan);
+      std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+      CommandGraph graph;
+      splash::test::addMoeStep(graph, b.moe, weights, decode.plan);
+      // The real selector always runs. Only the next block's is optional.
+      require(std::ranges::count(graph.dispatches(), "moe_route_select_f32",
+                                 &splash::metal::ComputeDispatch::pipelineName) == (predict ? 2 : 1),
+              "the load predicted the wrong layout");
+      // The runner starts the read-ahead after releasing the GPU. A
+      // subsequent host step orders that start before the marker below.
+      graph.host([] {});
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      // One background reader takes batches in order. Every predicted
+      // expert has finished reading by the time this marker runs.
+      std::promise<void> ready;
+      const auto marker = options.readers->start(1, [&](size_t) { ready.set_value(); }, 1);
+      const auto status = ready.get_future().wait_for(std::chrono::seconds(5));
+      options.readers->stop(*marker);
+      require(status == std::future_status::ready, "the expert reader did not reach the marker");
+
+      const auto after = store.stats().uses[1];
+      const uint32_t ahead = i && (floor || layers[i] != &direct) ? misses : 0;
+      require(after.read - before.read == misses && after.routed - before.routed == 4 &&
+                  after.readAhead - before.readAhead == ahead && after.prefetched - before.prefetched == ahead,
+              "a follower lost a prediction, read a resident expert or missed a demand load");
+      if (!floor && layers[i] == &direct) {
+        // Both runs start at a multiple of four. Each projection reads
+        // five code pages per expert, one scale page and one bias page.
+        const uint64_t pages = misses ? 3 * (5 * misses + 2) : 0;
+        require(after.readBytes - before.readBytes == pages * 16384, "incorrect AF5G64 demand byte count");
+      }
+      const auto &tiles = *static_cast<const MoeTileCount *>(b.moe.scratch.tileCount.contents());
+      require(tiles.tiles == 5 && tiles.resident == 5 - misses, "incorrect resident and staged tile split");
+      const auto *slots = static_cast<const uint32_t *>(weights.slotTable.contents());
+      const auto *loaded = static_cast<const uint32_t *>(weights.loadSlotTable.contents());
+      for (uint32_t e = first; e < first + 4; ++e)
+        require(slots[e] < (floor ? 16u : weights.slots) && slots[e] == loaded[e], "invalid routed slot");
+      const auto &want = layers[i] == &mixed ? mixedExpected : expected;
+      require(std::equal(want.begin(), want.end(), static_cast<const uint16_t *>(b.moe.output.contents())) &&
+                  slotsHoldTheirExperts(layers[i] == &mixed ? other : m, weights, b, decode.plan),
+              "a streamed decode changed the resident output or an expert's planes");
+    }
+  };
+  pass(0, 4, false);
+  pass(2, 2, false);
+  pass(2, 0, false);
+  require(store.releaseToFloor() && store.stats().slots == 48, "could not shrink the AF5G64 store");
+  pass(8, 4, true);
+
+  // Eight rows can also be a long chunk, exactly three routes per expert.
+  constexpr MoeShape wide{256, 16, 6, 512};
+  ExpertStore longStore(backend, direct.blocks, wide, storeOptions(arenaBytes(m, 16), direct.blocks, wide));
+  auto pair = std::array{m.weights, m.weights};
+  for (uint32_t i = 0; i < pair.size(); ++i) longStore.bind(i, pair[i]);
+  require(predicts(longStore, 0, decodeStep(wide, 1, 8)), "a long chunk lost its prediction");
+}
+
+// Each AF5G64 scale or bias takes 4 KiB per expert. All sixteen fit in
+// four pages of one plane. With no background readers every ahead group is
+// untouched, both within block 0 and for the whole next block. Each plane
+// must be read only once per page. A block's 16 jobs still fit in one
+// takeover of its predicted places after block 0's last repack.
+void untouchedMlxPlanes(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{256, 16, 4, 512};
+  const Model m = makeModel(backend, shape, GGUF_FMT_AF5G64, true, true);
+  ExpertFile file(m, directory / "untouched-mlx.bin", true);
+  auto options = storeOptions(arenaBytes(m, shape.experts), file.blocks, shape);
+  options.readers = std::make_shared<splash::model::SsdReaders>(0);
+  std::atomic<unsigned> checked = 0;
+  file.blocks.checks.push_back([&] { ++checked; });
+  ExpertStore store(backend, file.blocks, shape, options);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t i = 0; i < 2; ++i) store.bind(i, streamed[i]);
+  Buffers b;
+  freshRows(backend, b, shape);
+  const StepPlan step = prefillStep(shape, kMaximumRows);
+  const auto want = runWeights(backend, m.weights, b, step);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto before = store.stats().uses[0];
+    checked = 0;
+    require(runWeights(backend, streamed[i], b, step) == want &&
+                slotsHoldTheirExperts(m, streamed[i], b, step.plan),
+            "an untouched MLX prediction changed the routed weights or output");
+    const auto after = store.stats().uses[0];
+    require(after.read - before.read == shape.experts && !after.prefetched && !after.readAhead,
+            "the all-miss MLX fixture did not route the full layer without background reads");
+    require(after.readBytes - before.readBytes == file.source->bytes(),
+            "untouched MLX predictions read the same boundary pages more than once");
+    require(checked.load() == (i ? 1u : 2u), "MLX coalescing deferred jobs to an extra staging round");
+  }
+}
+
+// Three layers share 32 slots. Each routes its sixteen experts in four
+// groups, on 32, 16, 8 and 8 of the 64 prompt rows. The third block
+// takes sixteen slots. Both earlier layers should keep their four
+// busiest experts (12-15), all the following decode step needs.
+void sharedMlxScans(MetalBackend &backend, const std::filesystem::path &directory, bool warmup = false) {
+  constexpr MoeShape shape{256, 16, 4, 512};
+  Model m = makeModel(backend, shape, GGUF_FMT_AF5G64, true, true);
+  std::vector<float> router(shape.experts * shape.hiddenSize, 0.0f);
+  for (uint32_t e = 0; e < shape.experts; ++e) router[e * shape.hiddenSize + e] = 1.0f;
+  m.weights.router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  ExpertFile file(m, directory / (warmup ? "warm-mlx.bin" : "shared-mlx.bin"), true);
+  file.blocks.blocks.push_back(file.blocks.blocks.front());
+  auto options = storeOptions(arenaBytes(m, 32), file.blocks, shape);
+  options.readers = std::make_shared<splash::model::SsdReaders>(0);
+  ExpertStore store(backend, file.blocks, shape, options);
+  growToCap(store);
+  require(store.stats().slots == 32, "the shared MLX fixture needs exactly 32 slots");
+  std::array<BlockMoeWeights, 3> streamed{m.weights, m.weights, m.weights};
+  for (uint32_t i = 0; i < 3; ++i) store.bind(i, streamed[i]);
+  Buffers b;
+  freshRows(backend, b, shape);
+  if (warmup) {
+    // Synthetic steps twice route four cold experts per early layer.
+    // If they stayed in T2 there would only be room to rank three hot
+    // scan keys per layer. The real prompt needs four.
+    std::ranges::fill(b.input, 0.0f);
+    for (uint32_t row = 0; row < 8; ++row)
+      for (uint32_t k = 0; k < 4; ++k) b.input[row * shape.hiddenSize + k] = (k + 1) * 0.25f;
+    b.moe.input = bfloatBuffer(backend, b.input, "warm-mlx-input");
+    const auto step = decodeStep(shape, 1, 8);
+    const auto output = runWeights(backend, m.weights, b, step);
+    for (int pass = 0; pass < 2; ++pass)
+      for (uint32_t i = 0; i < 2; ++i)
+        require(runWeights(backend, streamed[i], b, step) == output, "a warmup decode differed");
+    const auto bytes = store.readBytes();
+    store.finishWarmup();
+    require(store.stats().resident == 8 && store.readBytes() == bytes, "warmup reread or discarded weights");
+    for (uint32_t i = 0; i < 2; ++i)
+      require(slotsHoldTheirExperts(m, streamed[i], b, step.plan), "warmup changed expert planes or slots");
+  }
+  std::ranges::fill(b.input, 0.0f);
+  for (uint32_t row = 0; row < 64; ++row) {
+    const uint32_t group = row < 32 ? 3 : row < 48 ? 1 : row < 56 ? 2 : 0;
+    for (uint32_t k = 0; k < 4; ++k) b.input[row * shape.hiddenSize + 4 * group + k] = (k + 1) * 0.25f;
+  }
+  b.moe.input = bfloatBuffer(backend, b.input, "shared-mlx-input");
+  const auto prompt = prefillStep(shape, 64);
+  const auto want = runWeights(backend, m.weights, b, prompt);
+  for (const auto &weights : streamed)
+    require(runWeights(backend, weights, b, prompt) == want &&
+                slotsHoldTheirExperts(m, weights, b, prompt.plan),
+            "ranking a scan changed the prompt's output or expert planes");
+  require(store.stats().uses[0].read == (warmup ? 40u : 48u), "the three layers missed their warmup hits");
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto *table = static_cast<const uint32_t *>(streamed[i].slotTable.contents());
+    for (uint32_t e = 12; e < shape.experts; ++e)
+      require(table[e] != MOE_SLOT_ABSENT, "a prompt layer lost its hottest experts");
+  }
+  const auto decode = decodeStep(shape, 1, 8);
+  const auto decoded = runWeights(backend, m.weights, b, decode);
+  for (const auto &weights : streamed)
+    require(runWeights(backend, weights, b, decode) == decoded &&
+                slotsHoldTheirExperts(m, weights, b, decode.plan),
+            "retaining a hot expert changed the decoded output or expert planes");
+  require(store.stats().uses[1].read == (warmup ? 8u : 0u), "decode missed a layer's hot experts");
+}
+
+// Block 0 routes two experts. Its input predicts the lower 64 of block
+// 1, leaving one reader up to 62 places to fill. Block 1 routes the
+// upper 64 instead and needs every place in its single round.
+void saturatedCycle(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{256, 128, 2, 256};
+  const Model m = makeModel(backend, shape, GGUF_FMT_AF5G64, true, true);
+  ExpertFile file(m, directory / "saturated-mlx.bin", true);
+  auto options = storeOptions(arenaBytes(m, shape.experts), file.blocks, shape);
+  const StepPlan step = decodeStep(shape, 4, 8);
+  std::array<BlockMoeWeights, 2> resident{m.weights, m.weights};
+  std::vector<float> router(shape.experts * shape.hiddenSize, 0.0f);
+  resident[0].router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  for (uint32_t e = 0; e < shape.experts; ++e) router[e * shape.hiddenSize + e] = 1.0f;
+  resident[1].router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  std::array<Buffers, 2> b;
+  std::array<std::vector<uint16_t>, 2> want;
+  for (uint32_t i = 0; i < 2; ++i) {
+    freshRows(backend, b[i], shape);
+    std::ranges::fill(b[i].input, 0.0f);
+    for (uint32_t e = 0; e < 64; ++e)
+      b[i].input[(e / 2) * shape.hiddenSize + i * 64 + e] = 1.0f;
+    b[i].moe.input = bfloatBuffer(backend, b[i].input, "saturated-mlx-input");
+    want[i] = runWeights(backend, resident[i], b[i], step);
+  }
+  for (unsigned workers : {0u, 1u}) {
+    options.readers = std::make_shared<splash::model::SsdReaders>(workers);
+    ExpertStore store(backend, file.blocks, shape, options);
+    auto streamed = resident;
+    CommandGraph graph;
+    for (uint32_t i = 0; i < 2; ++i) {
+      store.bind(i, streamed[i]);
+      allocate(backend, b[i], step.plan);
+      std::memset(b[i].moe.output.contents(), 0xff, b[i].moe.output.sizeBytes());
+    }
+    for (uint32_t i = 0; i < 2; ++i)
+      splash::test::addMoeStep(graph, b[i].moe, streamed[i], step.plan);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    for (uint32_t i = 0; i < 2; ++i)
+      require(std::equal(want[i].begin(), want[i].end(), static_cast<const uint16_t *>(b[i].moe.output.contents())) &&
+                  slotsHoldTheirExperts(m, streamed[i], b[i], step.plan),
+              "a saturated cycle changed the output or a routed expert's planes");
+    const auto use = store.stats().uses[1];
+    require(use.loads == 2 && use.work.count == 2 && use.routed == 66 && use.read == 66 && !use.prefetched,
+            "the disjoint predictions must leave 66 cold routes in two rounds");
+    // Each projection holds 40 KiB of codes plus two 2 KiB planes per
+    // expert. Demand spans 7 pages then 176. An isolated prediction spans
+    // 5 pages. Only one prediction can have been partly read at halt.
+    constexpr uint64_t page = 16384;
+    constexpr uint64_t demand = 3 * (7 + 176) * page, prediction = 3 * 5 * page;
+    const uint64_t whole = demand + use.readAhead * prediction;
+    require(use.readAhead <= 62 && use.readBytes >= whole && use.readBytes < whole + prediction &&
+                (workers || use.readBytes == demand),
+            "the saturated cycle miscounted demand or halted predictions");
+    store.release();
+    require(store.readBytes() == use.readBytes, "a saturated cycle left uncounted reads at release");
+  }
+}
+
+// Use compactMlxStaging's identity router and a single block of slots.
+// The first load routes every expert, so all eight high IDs the next
+// block needs are absent. The ordinary 132 predictions miss them all.
+void promptReadAhead(MetalBackend &backend, const Model &m, const StreamedBlocks &source) {
+  const auto &shape = m.shape;
+  StreamedBlocks layers = source;
+  layers.blocks.resize(40, source.blocks.front());
+  auto options = storeOptions(arenaBytes(m, shape.experts), layers, shape);
+  options.readers = std::make_shared<splash::model::SsdReaders>(1);
+  ExpertStore store(backend, std::move(layers), shape, options);
+  std::array<BlockMoeWeights, 2> blocks{m.weights, m.weights};
+  store.bind(38, blocks[0]);
+  store.bind(39, blocks[1]);
+  constexpr uint32_t rows = 128;
+  const StepPlan step = prefillStep(shape, rows);
+  Buffers b;
+  freshRows(backend, b, shape);
+  using History = std::shared_ptr<ExpertStore::PromptRoutes>;
+  History one, other;
+  const auto group = [&](History *owner, uint64_t first, uint32_t high, uint32_t predictions, uint32_t hits) {
+    for (uint32_t i = 0; i < 2; ++i) {
+      store.selectPromptRoutes(owner, first, rows);
+      std::ranges::fill(b.input, 0.0f);
+      for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t start = i ? high : (row % 32) * 8;
+        for (uint32_t k = 0; k < 8; ++k) b.input[row * shape.hiddenSize + start + k] = (k + 1) * 0.25f;
+      }
+      b.moe.input = bfloatBuffer(backend, b.input, "prompt-route-input");
+      const auto want = runWeights(backend, m.weights, b, step);
+      allocate(backend, b, step.plan);
+      std::memset(b.moe.output.contents(), 0xff, b.moe.output.sizeBytes());
+      const auto before = store.stats().uses[0];
+      CommandGraph graph;
+      splash::test::addMoeStep(graph, b.moe, blocks[i], step.plan);
+      graph.host([] {}); // The preceding step's read-ahead has started by now.
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      require(std::equal(want.begin(), want.end(), static_cast<const uint16_t *>(b.moe.output.contents())) &&
+                  slotsHoldTheirExperts(m, blocks[i], b, step.plan),
+              "prompt read-ahead changed demand output or slot planes");
+      const auto after = store.stats().uses[0];
+      if (!i) {
+        require(after.routed - before.routed == 256 && store.stats().resident == 256,
+                "the first block did not fill the slot pool");
+        // The sole worker drains all predictions before this marker.
+        std::promise<void> ready;
+        const auto marker = options.readers->start(1, [&](size_t) { ready.set_value(); }, 1);
+        const auto status = ready.get_future().wait_for(std::chrono::seconds(10));
+        options.readers->stop(*marker);
+        require(status == std::future_status::ready, "the read-ahead did not finish");
+      } else {
+        require(after.routed - before.routed == 8 && after.read - before.read == 8 &&
+                    after.readAhead - before.readAhead == predictions && after.prefetched - before.prefetched == hits,
+                "the following block read the wrong experts");
+      }
+    }
+  };
+  group(&one, 0, 248, 132, 0);
+  require(!one, "warmup retained prompt history");
+  store.finishWarmup();
+  group(&one, 0, 248, 132, 0);
+  group(&one, 128, 248, 8, 8);
+  group(&other, 256, 232, 132, 0);
+  group(&one, 256, 232, 8, 0); // A changed route loads on demand.
+  group(&one, 384, 232, 8, 8);
+  group(nullptr, 512, 248, 132, 0);
+  group(&one, 512, 232, 8, 8); // A mixed command taught neither request.
+  group(&one, 768, 232, 132, 0); // Gap.
+  group(&other, 384, 232, 8, 8);
+  const std::weak_ptr<ExpertStore::PromptRoutes> ended = other;
+  other.reset();
+  require(ended.expired(), "the store kept an ended request's history alive");
+  store.release();
+  require(store.restore(splash::test::admitAll), "prompt read-ahead store failed to restore");
+  group(&one, 896, 232, 132, 0);
+}
+
+// Check the 35B's actual dimensions without staging a block of its weights.
+void compactLoadPolicy() {
+  MoeShape shape{2048, 256, 8, 512};
+  splash::DeviceCapabilities device;
+  device.appleGpuFamily = 10;
+  device.gpuCoreCount = 20;
+  struct Size {
+    uint32_t blocks = 40, live = 0;
+    bool direct = true;
+    uint32_t liveSlots() const { return live; }
+    bool isDirectAf5() const { return direct; }
+  } size;
+  const uint32_t half = size.blocks * shape.experts / 2;
+  bool compact = true;
+  const auto check = [&](uint32_t rows, bool decode, bool demand, bool wait) {
+    const splash::model::detail::ExpertLoadPolicy policy{device, shape, rows, compact, decode,
+                                                         rows <= ExpertStore::cycleRows(), longChunk(shape, rows)};
+    require(policy.onDemand(size) == demand && policy.waitForSignal(size) == wait,
+            "unexpected expert load policy for " + std::to_string(rows) + (decode ? " decode" : " prompt") +
+                " rows on Apple" + std::to_string(device.appleGpuFamily) + "/" + std::to_string(device.gpuCoreCount) +
+                " with " + std::to_string(size.live) + " live slots");
+  };
+  for (uint32_t live : {half - 1, half, half + 1}) {
+    size.live = live;
+    const bool enough = live >= half;
+    check(3, true, enough, false);
+    for (uint32_t rows : {4u, 8u, 9u, 16u, 17u, 24u, 32u}) {
+      check(rows, false, false, false);
+      check(rows, true, enough, enough);
+    }
+    check(33, true, false, false);
+    check(33, false, false, true);
+    check(128, false, false, true);
+  }
+  size.live = half;
+  const auto fallback = [&] {
+    check(8, true, true, false);
+    check(9, true, false, false);
+    check(32, true, false, false);
+    check(33, false, false, false);
+  };
+  for (const auto &[family, cores] : {std::pair{9u, 20u}, {11u, 20u}, {10u, 16u}, {10u, 32u}, {10u, 0u}}) {
+    device.appleGpuFamily = family;
+    device.gpuCoreCount = cores;
+    fallback();
+  }
+  device.appleGpuFamily = 10;
+  device.gpuCoreCount = 20;
+  shape.hiddenSize = 256;
+  fallback();
+  shape.hiddenSize = 2048;
+  shape.expertIntermediateSize = 640;
+  fallback();
+  shape.expertIntermediateSize = 512;
+  compact = false;
+  fallback();
+  size.direct = false;
+  check(8, true, false, false);
+}
+
+// Exercise the 128-job boundary and both halves of a cold block. The
+// second block's decode prediction comes from the first block's input.
+// Rotate the second block's input so that the 128-job case needs exactly
+// the other half while its read-ahead may still be writing.
+void compactMlxStaging(MetalBackend &backend, const std::filesystem::path &directory) {
+  compactLoadPolicy();
+  constexpr MoeShape shape{256, 256, 8, 512};
+  Model m = makeModel(backend, shape, GGUF_FMT_AF5G64, true, true);
+  std::vector<float> router(shape.experts * shape.hiddenSize, 0.0f);
+  for (uint32_t e = 0; e < shape.experts; ++e) router[e * shape.hiddenSize + e] = 1.0f;
+  m.weights.router = floatSegment(backend, router, shape.experts, shape.hiddenSize);
+  ExpertFile file(m, directory / "compact-mlx.bin", true);
+  promptReadAhead(backend, m, file.blocks);
+  auto options = storeOptions(arenaBytes(m, shape.experts), file.blocks, shape);
+  require(options.memoryBytes == ExpertStore::minimumBytes(file.blocks, shape),
+          "compact staging changed the minimum independently of the fixed bytes");
+  Buffers b;
+  freshRows(backend, b, shape);
+  {
+    // Same 40 weight images, different numbers of applications. A
+    // five-pass loop over [12, 28) would use 520 command buffers for
+    // expert loads alone if a 32-row cycle took two awake rounds.
+    StreamedBlocks looped = file.blocks;
+    looped.blocks.resize(40, file.blocks.blocks.front());
+    looped.applications = 72;
+    const uint64_t compact = ExpertStore::minimumBytes(looped, shape);
+    looped.applications = 92;
+    require(ExpertStore::minimumBytes(looped, shape) == compact, "a fitting loop lost compact staging");
+    looped.applications = 96;
+    const uint64_t standard = compact + (256 - 132) * 3ULL * 10 * 16384;
+    require(ExpertStore::minimumBytes(looped, shape) == standard, "a loop left no room for spilled KV");
+    looped.applications = 104;
+    const auto full = storeOptions(arenaBytes(m, shape.experts), looped, shape);
+    require(full.memoryBytes == standard, "the loop's fixed bytes omitted the extra places");
+    ExpertStore store(backend, looped, shape, full);
+    require(store.stats().stagingBytes == 256ULL * 3 * 10 * 16384 && store.stats().slots == shape.experts,
+            "the loop did not allocate a full cycle");
+    const StepPlan step = decodeStep(shape, 4, 8);
+    allocate(backend, b, step.plan);
+    verifyLanes(backend, b, step);
+    auto weights = m.weights;
+    store.bind(39, weights);
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b.moe, weights, step.plan);
+    require(graph.command().events.size() == 1, "a deep loop scheduled a second cycle round");
+  }
+  const auto inputs = [&](uint32_t offset) {
+    std::ranges::fill(b.input, 0.0f);
+    for (uint32_t row = 0; row < kMaximumRows; ++row)
+      for (uint32_t k = 0; k < 8; ++k)
+        b.input[row * shape.hiddenSize + ((row + offset) % 32) * 8 + k] = (k + 1) * 0.25f;
+    b.moe.input = bfloatBuffer(backend, b.input, "compact-mlx-input");
+  };
+  for (unsigned workers : {0u, 4u}) {
+    options.readers = std::make_shared<splash::model::SsdReaders>(workers);
+    for (const StepPlan &step : {decodeStep(shape, 1, 8), decodeStep(shape, 2, 8), prefillStep(shape, 17),
+                                 decodeStep(shape, 4, 8), prefillStep(shape, 128)}) {
+      ExpertStore store(backend, file.blocks, shape, options);
+      // Five code pages plus a scale and bias page, each plane with
+      // one page of slack, for each of the three projections.
+      require(store.stats().stagingBytes == 132ULL * 3 * 10 * 16384 && store.stats().slots == shape.experts,
+              "the compact store did not use exactly 132 places beside a block of slots");
+      std::array<BlockMoeWeights, 2> blocks{m.weights, m.weights};
+      for (uint32_t i = 0; i < 2; ++i) store.bind(i, blocks[i]);
+      const auto use = step.lanes ? 1u : 0u;
+      const uint32_t routed = std::min(step.plan.rows(), 32u) * 8;
+      for (uint32_t i = 0; i < 2; ++i) {
+        inputs(i * 16);
+        const auto before = store.stats().uses[use];
+        const auto want = runWeights(backend, m.weights, b, step);
+        require(runWeights(backend, blocks[i], b, step) == want && slotsHoldTheirExperts(m, blocks[i], b, step.plan),
+                "a compact round changed an output or a routed expert's planes");
+        const auto after = store.stats().uses[use];
+        require(after.routed - before.routed == routed && after.read - before.read == routed,
+                "the compact fixture did not demand every distinct route");
+        const uint32_t rounds = step.plan.rows() <= 16 ? 1 : 2;
+        require(after.work.count - before.work.count == rounds + (!i && longChunk(shape, step.plan.rows())),
+                "a compact load used the wrong number of host steps");
+        if (!workers)
+          require(after.readBytes - before.readBytes == file.source->bytes() / shape.experts * routed,
+                  "compact staging read a boundary page twice with untouched read-ahead");
+        if (i && rounds == 2 && step.plan.rows() <= ExpertStore::cycleRows()) {
+          require(runWeights(backend, blocks[i], b, step) == want && slotsHoldTheirExperts(m, blocks[i], b, step.plan),
+                  "a warm compact cycle changed its output or a routed expert's planes");
+          const auto warm = store.stats().uses[use];
+          require(warm.loads == after.loads + 1 && warm.routed == after.routed + routed &&
+                      warm.read == after.read && warm.work.count == after.work.count + (step.lanes ? 1u : rounds),
+                  "a warm compact cycle reread experts or used the wrong number of host steps");
+        }
+      }
+    }
+  }
+  // Cold 24- and 32-row decodes with no preceding predictions. The same
+  // final dispatch consumes 128 jobs, one overflow job or no jobs.
+  options.readers = std::make_shared<splash::model::SsdReaders>(0);
+  for (uint32_t lanes : {3u, 4u})
+    for (uint32_t distinct : {128u, 129u}) {
+      const StepPlan step = decodeStep(shape, lanes, 8);
+      std::ranges::fill(b.input, 0.0f);
+      for (uint32_t row = 0; row < step.plan.rows(); ++row)
+        for (uint32_t k = 0; k < 8; ++k)
+          b.input[row * shape.hiddenSize + (8 * row + k) % distinct] = (k + 1) * 0.25f;
+      b.moe.input = bfloatBuffer(backend, b.input, "compact-boundary-input");
+      const auto want = runWeights(backend, m.weights, b, step);
+      ExpertStore store(backend, file.blocks, shape, options);
+      auto block = m.weights;
+      store.bind(1, block);
+      // This smaller hidden size keeps prediction. The two rounds are
+      // still conditional, with independent work beside the first only.
+      {
+        auto first = m.weights;
+        store.bind(0, first);
+        CommandGraph graph;
+        splash::test::addMoeStep(graph, b.moe, first, step.plan);
+        const auto events = graph.command().events;
+        require(std::ranges::count(graph.dispatches(), "moe_route_select_f32",
+                                   &splash::metal::ComputeDispatch::pipelineName) == 2 &&
+                    events.size() == 2 && events[0].omitNext && !events[1].omitNext &&
+                    events[0].beside && !events[1].beside && !events[0].waitForSignal && !events[1].waitForSignal,
+                "compact fallback lost prediction or changed its conditional host pair");
+      }
+      for (bool warm : {false, true}) {
+        const auto before = store.stats().uses[1];
+        require(runWeights(backend, block, b, step) == want && slotsHoldTheirExperts(m, block, b, step.plan),
+                "a conditional repack changed the compact output or slot planes");
+        const auto after = store.stats().uses[1];
+        const uint32_t rounds = !warm && distinct > 128 ? 2 : 1;
+        require(after.loads - before.loads == 1 && after.routed - before.routed == distinct &&
+                    after.read - before.read == (warm ? 0u : distinct) && after.work.count - before.work.count == rounds &&
+                    after.pickup.count - before.pickup.count == rounds && after.resume.count - before.resume.count == rounds,
+                "a compact load chose the wrong side of the 128-job boundary");
+      }
+    }
+}
+
 int streamedElasticSizes(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
   using splash::model::ExpertChunkLayout;
   const Model big = makeModel(backend, shape, Q80, true), small = makeModel(backend, shape, Q5K, true),
@@ -1912,13 +2657,17 @@ int streamedSourceChanges(const std::string &metallibPath, const MoeShape &shape
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: expert_store_test <metallib>\n";
+    const bool int8Only = argc == 3 && !std::strcmp(argv[2], "--int8-stream");
+    if (argc != 2 && !int8Only) {
+      std::cerr << "usage: expert_store_test <metallib> [--int8-stream]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
+      if (int8Only || splash::ops::KernelCalibration::of(backend.capabilities()).projection.prefillInt8)
+        streamedInt8(backend, directory.path());
+      if (int8Only) return 0;
       int failures = 0;
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
@@ -1944,6 +2693,13 @@ int main(int argc, const char *argv[]) {
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);
       failures += streamedExperts(backend, kFlashNextExperts, directory.path(), {{Q20, false}});
+      sharedMlxScans(backend, directory.path());
+      sharedMlxScans(backend, directory.path(), true);
+      untouchedMlxPlanes(backend, directory.path());
+      onDemandMlxDecode(backend, directory.path());
+      compactMlxStaging(backend, directory.path());
+      saturatedCycle(backend, directory.path());
+      directMlxAf5(backend, directory.path());
       if (failures) {
         std::cerr << "expert_store_test: " << failures << " failures\n";
         return 1;

@@ -401,6 +401,7 @@ bool wideInt8Dispatches(std::vector<ComputeDispatch> &dispatches) {
     if (!d.pipelineName.starts_with("gguf_prefill_int8_af8g")) continue;
     const auto &p = *static_cast<const GgufPrefillInt8Params *>(d.bytes.front().data);
     const uint32_t tiles = p.column_tiles * ((p.rows + 63) / 64);
+    if (d.pipelineName.ends_with("_panel")) d.pipelineName.resize(d.pipelineName.size() - 6);
     d.pipelineName += "_m64";
     d.threadgroups.y = (tiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK;
     d.threadsPerThreadgroup.x = 2 * GGUF_PREFILL_INT8_THREADS;
@@ -2278,6 +2279,61 @@ void gatherExtents(MetalBackend &backend) {
           "extent and refused one element short");
 }
 
+// The panel walk remaps whole output tiles. Replay the same dispatches
+// with the original kernel and the same grid, including a leading narrow segment,
+// the packed output stride, and padding. Empty and other core counts must not
+// inherit the measured 20-core selection.
+void prefillInt8Panels(MetalBackend &backend) {
+  for (const auto &[family, cores] : {std::pair{9u, 20u}, std::pair{10u, 0u}, std::pair{10u, 16u},
+                                      std::pair{10u, 32u}, std::pair{11u, 20u}, std::pair{10u, 20u}}) {
+    DeviceCapabilities device;
+    device.appleGpuFamily = family;
+    device.gpuCoreCount = cores;
+    if (KernelCalibration::of(device).projection.prefillInt8Panels != (family == 10 && cores == 20))
+      fail("INT8 panel calibration selected a different device");
+  }
+  // Only submit a panel on the GPU whose calibration selected it.
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  if (!linear.calibration().projection.prefillInt8Panels) return;
+  constexpr uint32_t rows = 2048;
+  for (const auto &[n, k] : {std::pair{8192u, 2048u}, std::pair{4096u, 2048u},
+                             std::pair{2048u, 4096u}, std::pair{256u, 8192u}}) {
+    const Tensor prefix = tensor(backend, fmtNamed("af8g64"), 64, k);
+    const Tensor part = tensor(backend, fmtNamed(k == 4096 ? "af6g64" : "af8g64"), n, k);
+    const uint32_t columns = prefix.N + n + kPadding;
+    const Projection p = projection({&prefix, &part}, columns);
+    const auto plan = linear.plan(p, rows);
+    if (plan.configuration().tile != LinearTile::GgufPrefillInt8)
+      throw std::logic_error("expected INT8 prefill for a dense panel");
+    std::vector<uint16_t> x(uint64_t{rows} * k);
+    for (uint32_t i = 0; i < x.size(); ++i)
+      x[i] = floatToBf16(float(int32_t((i * 2654435761u) >> 24) - 128) / 128.0f);
+    const Scratch scratch(backend, plan.scratchSize());
+    const Operands o(backend, plan, x, {});
+    for (const uint32_t live : {rows - 1, rows}) {
+      const auto active = linear.plan(p, live);
+      CommandGraph graph;
+      static_cast<void>(linear.add(graph, o.bindings(active, scratch), p, active));
+      const auto &ds = graph.dispatches();
+      if (ds.size() != 3 || ds[1].pipelineName.ends_with("_panel") ||
+          ds.back().pipelineName.ends_with("_panel") != (live == rows) ||
+          ds.back().threadgroups.x != 16 || ds.back().threadgroups.z != 1 ||
+          ds.back().threadgroups.y != 4 * (n / 64))
+        throw std::logic_error("unexpected INT8 panel walk or grid");
+      if (live != rows) continue;
+      static_cast<void>(backend.submitCommandAsync(ds).wait());
+      const auto expected = o.output.halves();
+      std::fill_n(static_cast<uint16_t *>(o.output.view.contents()), o.output.bytes / 2, kUnwritten);
+      std::vector<ComputeDispatch> flat(ds.begin(), ds.end());
+      auto &name = flat.back().pipelineName;
+      name.resize(name.size() - 6);
+      static_cast<void>(backend.submitCommandAsync(flat).wait());
+      if (o.output.halves() != expected || !scratch.intact() || !o.output.intact() || !o.input.intact())
+        fail("INT8 panel differs from the ordinary row walk");
+    }
+  }
+}
+
 void timeInt8Tiles(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t n = 12544, k = 2048, rows = 2048;
   const Tensor weights = tensor(backend, fmtNamed("af8g64"), n, k);
@@ -2363,6 +2419,7 @@ int main(int argc, char **argv) {
         decodeInt8(backend, linear);
         prefillInt8(backend, linear);
         prefillInt8Edges(backend, linear);
+        prefillInt8Panels(backend);
       }
       if (wants("leading")) leadingInputs(backend, linear);
       if (wants("row-views")) rowViews(backend, linear);

@@ -24,6 +24,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -193,12 +194,30 @@ def parse_draft_model(value: str) -> str:
         ) from None
 
 
+def open_regular_file(path, mode, buffering=-1):
+    # No assembly record or hint should wait on a pipe under the installation
+    # lock. A worker blocked in open cannot observe digest cancellation
+    # either. Check the opened file, following ordinary model symlinks.
+    def opener(name, flags):
+        fd = os.open(name, flags | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"expected a regular file: {path}")
+            os.set_blocking(fd, True)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    return open(path, mode, buffering=buffering, opener=opener)
+
+
 def hash_file(path: Path, digest) -> str:
     """The hex digest of path's content fed to digest, a hashlib object."""
-    with path.open("rb") as file:
-        while chunk := file.read(8 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+    # Reuse one buffer per reader, including when several shards are read
+    # in parallel. A Git blob digest already includes the object's header.
+    with open_regular_file(path, "rb", buffering=0) as file:
+        return hashlib.file_digest(file, lambda: digest).hexdigest()
 
 
 def sha256(path: Path) -> str:
@@ -207,10 +226,13 @@ def sha256(path: Path) -> str:
 
 def read_json(path: Path):
     try:
-        if path.stat().st_size > MAX_JSON_BYTES:
-            raise ModelError(f"JSON metadata is too large: {path}")
-        value = json.loads(path.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        with open_regular_file(path, "r") as file:
+            if os.fstat(file.fileno()).st_size > MAX_JSON_BYTES:
+                raise ModelError(f"JSON metadata is too large: {path}")
+            value = json.loads(file.read())
+    except (OSError, ValueError, RecursionError) as error:
+        # json.loads also rejects an oversized integer with ValueError
+        # and excessive nesting with RecursionError.
         raise ModelError(f"could not read {path}: {error}") from error
     if not isinstance(value, dict):
         raise ModelError(f"expected a JSON object in {path}")

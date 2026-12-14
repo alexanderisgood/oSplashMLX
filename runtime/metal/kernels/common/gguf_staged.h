@@ -25,6 +25,24 @@ inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *t
     static_assert(F::Zero == 0);
     lo = half4(fma(float4(as_type<uchar4>(q.x)), float4(k.s.x), float4(k.m.x)));
     hi = half4(fma(float4(as_type<uchar4>(q.y)), float4(k.s.y), float4(k.m.y)));
+  } else if constexpr (quant_affine_format(F::Id) && F::P0 == 16) {
+    // The four bytes hold pairs 0 and 2 in their low nibbles, 1 and 3 in their high nibbles.
+    // Keep four codes packed through the high-bit merge, then restore pair order in registers.
+    constexpr uint bits = quant_affine_bits(F::Id);
+    static_assert(bits >= 4 && bits <= 6);
+    uint word;
+    if constexpr (bits == 4) word = q;
+    else word = q.x;
+    const auto unpack = [&](uint step) {
+      uint codes = (word >> (4 * step)) & 0x0F0F0F0Fu;
+      if constexpr (bits == 5)
+        codes |= (((q.y >> (2 * step)) & 0x00110011u) * 0x110u) & 0x10101010u;
+      if constexpr (bits == 6) codes |= ((q.y << (4 - 4 * step)) & 0x30303030u);
+      return as_type<uchar4>(codes);
+    };
+    const float4 even = float4(unpack(0)), odd = float4(unpack(1));
+    lo = half4(fma(float4(even.xz, odd.xz), float4(k.s.x), float4(k.m.x)));
+    hi = half4(fma(float4(even.yw, odd.yw), float4(k.s.y), float4(k.m.y)));
   } else if constexpr (F::Kind == QuantLinear) {
     const uint4 p = F::codes(q);
     lo = half4(staged_linear<F>(p.x, k.s.x, k.m.x), staged_linear<F>(p.y, k.s.x, k.m.x));

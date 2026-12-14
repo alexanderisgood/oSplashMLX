@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">oSplashMLX 1.8.0 · Local Qwen4 on Apple M5 Pro</title>
+  <desc id="desc">140.5 generation tokens per second across six completed requests using 2,088 output tokens, with 560 ms mean time to first output, 18.17 seconds total request time and 22.7 GiB peak sampled native memory. M5 Pro, 20 GPU cores, 48 GiB, 28 GiB engine limit, fixed verification.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop stop-color="#071221"/><stop offset="0.68" stop-color="#0b192c"/><stop offset="1" stop-color="#12253d"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#124d79" stop-opacity=".65"/><stop offset="1" stop-color="#071221" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="swell" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop stop-color="#3467e6" stop-opacity="0"/><stop offset=".28" stop-color="#4384f6" stop-opacity=".55"/><stop offset=".61" stop-color="#70eadf"/><stop offset="1" stop-color="#a8ffca"/>
+    </linearGradient>
+    <linearGradient id="spray" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop stop-color="#60b8ff" stop-opacity="0"/><stop offset=".5" stop-color="#538afa"/><stop offset="1" stop-color="#8e85f8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <ellipse cx="1079" cy="256" rx="490" ry="360" fill="url(#glow)"/>
+  <g fill="none" stroke="url(#spray)" stroke-width="1.7" opacity=".61">
+    <path d="M730 305 C876 345 961 132 1099 218 S1256 439 1325 199"/>
+    <path d="M730 309 C876 347 961 143 1099 221 S1256 437 1325 206"/>
+    <path d="M730 314 C876 348 961 155 1099 223 S1256 434 1325 212"/>
+    <path d="M730 318 C876 350 961 166 1099 226 S1256 432 1325 219"/>
+    <path d="M730 323 C876 351 961 177 1099 229 S1256 429 1325 226"/>
+    <path d="M730 327 C876 353 961 189 1099 231 S1256 427 1325 232"/>
+    <path d="M730 332 C876 354 961 200 1099 234 S1256 424 1325 239"/>
+    <path d="M730 336 C876 356 961 211 1099 236 S1256 422 1325 246"/>
+    <path d="M730 341 C876 357 961 223 1099 239 S1256 419 1325 252"/>
+    <path d="M730 345 C876 359 961 234 1099 242 S1256 417 1325 259"/>
+    <path d="M730 350 C876 360 961 245 1099 244 S1256 414 1325 266"/>
+    <path d="M730 354 C876 362 961 257 1099 247 S1256 412 1325 272"/>
+    <path d="M730 359 C876 364 961 268 1099 250 S1256 409 1325 279"/>
+    <path d="M730 363 C876 365 961 279 1099 252 S1256 407 1325 286"/>
+    <path d="M730 367 C876 367 961 291 1099 255 S1256 404 1325 292"/>
+    <path d="M730 372 C876 368 961 302 1099 257 S1256 402 1325 299"/>
+    <path d="M730 376 C876 370 961 313 1099 260 S1256 399 1325 306"/>
+    <path d="M730 381 C876 371 961 325 1099 263 S1256 397 1325 312"/>
+    <path d="M730 385 C876 373 961 336 1099 265 S1256 394 1325 319"/>
+    <path d="M730 390 C876 374 961 347 1099 268 S1256 392 1325 326"/>
+    <path d="M730 394 C876 376 961 359 1099 271 S1256 389 1325 332"/>
+    <path d="M730 399 C876 377 961 370 1099 273 S1256 387 1325 339"/>
+    <path d="M730 403 C876 379 961 381 1099 276 S1256 384 1325 346"/>
+    <path d="M730 408 C876 380 961 393 1099 278 S1256 382 1325 352"/>
+    <path d="M730 412 C876 382 961 404 1099 281 S1256 379 1325 359"/>
+  </g>
+  <g fill="none" transform="scale(1 .965)" stroke="url(#swell)" stroke-width="1.65">
+    <path d="M690 352 C824 344 869 77 1010 129 S1210 408 1340 124"/>
+    <path d="M690 354 C824 347 869 90 1010 136 S1210 395 1340 126"/>
+    <path d="M690 356 C824 349 869 102 1010 143 S1210 383 1340 129"/>
+    <path d="M690 358 C824 352 869 115 1010 150 S1210 370 1340 131"/>
+    <path d="M690 360 C824 355 869 127 1010 157 S1210 357 1340 133"/>
+    <path d="M690 362 C824 357 869 140 1010 164 S1210 344 1340 136"/>
+    <path d="M690 364 C824 360 869 153 1010 171 S1210 332 1340 138"/>
+    <path d="M690 366 C824 363 869 165 1010 178 S1210 319 1340 140"/>
+    <path d="M690 368 C824 365 869 178 1010 185 S1210 306 1340 143"/>
+    <path d="M690 370 C824 368 869 191 1010 192 S1210 294 1340 145"/>
+    <path d="M690 372 C824 370 869 203 1010 199 S1210 281 1340 147"/>
+    <path d="M690 374 C824 373 869 216 1010 206 S1210 268 1340 150"/>
+    <path d="M690 376 C824 376 869 228 1010 213 S1210 256 1340 152"/>
+    <path d="M690 378 C824 378 869 241 1010 220 S1210 243 1340 154"/>
+    <path d="M690 380 C824 381 869 254 1010 227 S1210 230 1340 157"/>
+    <path d="M690 382 C824 384 869 266 1010 234 S1210 217 1340 159"/>
+    <path d="M690 384 C824 386 869 279 1010 241 S1210 205 1340 161"/>
+    <path d="M690 387 C824 389 869 292 1010 248 S1210 192 1340 164"/>
+    <path d="M690 389 C824 392 869 304 1010 254 S1210 179 1340 166"/>
+    <path d="M690 391 C824 394 869 317 1010 261 S1210 167 1340 168"/>
+    <path d="M690 393 C824 397 869 329 1010 268 S1210 154 1340 170"/>
+    <path d="M690 395 C824 400 869 342 1010 275 S1210 141 1340 173"/>
+    <path d="M690 397 C824 402 869 355 1010 282 S1210 128 1340 175"/>
+    <path d="M690 399 C824 405 869 367 1010 289 S1210 116 1340 177"/>
+    <path d="M690 401 C824 408 869 380 1010 296 S1210 103 1340 180"/>
+    <path d="M690 403 C824 410 869 392 1010 303 S1210 90 1340 182"/>
+    <path d="M690 405 C824 413 869 405 1010 310 S1210 78 1340 184"/>
+    <path d="M690 407 C824 415 869 418 1010 317 S1210 65 1340 187"/>
+    <path d="M690 409 C824 418 869 430 1010 324 S1210 52 1340 189"/>
+    <path d="M690 411 C824 421 869 443 1010 331 S1210 40 1340 191"/>
+    <path d="M690 413 C824 423 869 456 1010 338 S1210 27 1340 194"/>
+    <path d="M690 415 C824 426 869 468 1010 345 S1210 14 1340 196"/>
+    <path d="M690 417 C824 429 869 481 1010 352 S1210 1 1340 198"/>
+    <path d="M690 419 C824 431 869 493 1010 359 S1210 -11 1340 201"/>
+    <path d="M690 421 C824 434 869 506 1010 366 S1210 -24 1340 203"/>
+  </g>
+  <g fill="none" stroke="#70eadf" stroke-linecap="round" stroke-width="4.5">
+    <path d="M62 77c7 0 10-21 17-21s9 21 16 21 9-9 13-13"/>
+    <path d="M62 90c7 0 10-21 17-21s9 21 16 21 9-9 13-13" opacity=".6"/>
+  </g>
+  <g font-family="Helvetica Neue,Arial,sans-serif" fill="#f4f9ff">
+    <text x="124" y="85" font-size="36" font-weight="700" letter-spacing="-1">oSplashMLX</text>
+    <rect x="363" y="52" width="94" height="40" rx="20" fill="#123e48"/>
+    <text x="410" y="80" text-anchor="middle" font-weight="700" font-size="22" fill="#92f5db">1.8.0</text>
+    <text x="1218" y="80" font-size="22" text-anchor="end" fill="#c6d6e7">M5 Pro  ·  20-core GPU  ·  48 GiB</text>
+    <text x="61" y="173" font-size="28" font-weight="500" fill="#96f5df">Qwen4-35B-A3B  ·  oQ5e + DFlash2</text>
+    <text x="50" y="327" font-size="174" font-weight="700" letter-spacing="-2">140.5</text>
+    <text x="503" y="324" font-size="44" font-weight="500" letter-spacing="-1" fill="#dfebf6">tokens/s</text>
+    <text x="61" y="390" font-size="26" fill="#c3d2e4">Generation across six completed requests</text>
+    <path stroke="#30425a" stroke-width="1.5" d="M62 449H1218 M434 478V555 M836 478V555"/>
+    <g font-size="44" font-weight="700" letter-spacing="-1" fill="#e9f5fc">
+      <text x="61" y="510">560 ms</text>
+      <text x="482" y="510">18.17 s</text>
+      <text x="883" y="510">22.7 GiB</text>
+    </g>
+    <g font-size="22" fill="#bfd0e4">
+      <text x="62" y="550">Mean time to first token</text>
+      <text x="483" y="550">Total request time</text>
+      <text x="884" y="550">Peak native memory</text>
+    </g>
+    <text x="62" y="609" font-size="19.5" fill="#9bb2cd">2,088 output tokens  ·  28 GiB engine budget  ·  Fixed verification  ·  Generation excludes the wait for each first token</text>
+  </g>
+</svg>

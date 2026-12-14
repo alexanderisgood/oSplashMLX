@@ -273,6 +273,9 @@ public:
   // A durable reply state uses room the next rolling capture could reuse.
   // Waiting claims and pools below their growth targets have first use of it.
   [[nodiscard]] bool admitsReplyCheckpoint(uint64_t residentBytes) const;
+  // The optional prompt state outlives the command that reserved its successor.
+  // Recheck the host before keeping it, leaving the control pass's band intact.
+  [[nodiscard]] bool admitsPromptMidpoint(uint64_t projectedBytes) const;
   // Whether a temporary tier's copies ahead pay (MemoryLedger::copyDemand).
   [[nodiscard]] bool copyDemand() const noexcept;
   // Whether a claim waits for memory on its way back, which copies ahead

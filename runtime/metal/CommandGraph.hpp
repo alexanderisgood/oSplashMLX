@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -20,8 +21,8 @@
 
 namespace splash::metal {
 
-// The buffers one dispatch binds, in index order; inline up to the production
-// maximum, so building one from a braced list allocates nothing.
+// A caller assembling bindings in index order needs no allocation up to
+// the production maximum.
 using BufferList = InlineVector<MetalBuffer, kInlineBufferBindings>;
 
 // A dispatch's pipeline name, which the dispatch owns: a std::string the
@@ -34,9 +35,10 @@ struct PipelineName final {
   std::string value;
 };
 
-// Bindings a caller collected in a std::vector rather than a BufferList.
+// Bindings collected before the call to add().
 template <class Buffers>
-concept BufferVector = std::same_as<std::remove_cvref_t<Buffers>, std::vector<MetalBuffer>>;
+concept BufferVector = std::same_as<std::remove_cvref_t<Buffers>, std::vector<MetalBuffer>> ||
+                      std::same_as<std::remove_cvref_t<Buffers>, BufferList>;
 
 // An ordered dispatch list for one command, with the event steps that order
 // it against another agent or the CPU (EventStep); MetalBackend splits a
@@ -69,46 +71,48 @@ public:
     return scratch_;
   }
 
-  void add(PipelineName pipeline, BufferList buffers, DispatchSize groups,
+  // Take a braced list as an array of temporaries so each buffer moves
+  // into its binding. An initializer_list makes them const, costing a
+  // second shared reference per binding.
+  template <size_t Count>
+  void add(PipelineName pipeline, MetalBuffer (&&buffers)[Count], DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
     push(std::move(pipeline), std::move(buffers), groups, threads);
   }
 
-  template <class Params>
-  void add(PipelineName pipeline, BufferList buffers, const Params &params,
+  template <class Params, size_t Count>
+  void add(PipelineName pipeline, MetalBuffer (&&buffers)[Count], const Params &params,
            DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
     push(std::move(pipeline), std::move(buffers), params, groups, threads);
   }
 
   // A dispatch of the grid in `grid`, which an earlier dispatch writes
   // within `groups` (ComputeDispatch::indirectThreadgroups).
-  template <class Params>
-  void add(PipelineName pipeline, BufferList buffers, const Params &params,
+  template <class Params, size_t Count>
+  void add(PipelineName pipeline, MetalBuffer (&&buffers)[Count], const Params &params,
            DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
     push(std::move(pipeline), std::move(buffers), params, groups, threads)
         .indirectThreadgroups = std::move(grid);
   }
 
-  // The same dispatches with their bindings in a std::vector, moved or copied
-  // into the inline list; a braced list never deduces these.
-  template <BufferVector Buffers>
+  // The same dispatches with a caller's list, or {} for no bindings.
+  template <BufferVector Buffers = BufferList>
   void add(PipelineName pipeline, Buffers &&buffers, DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)), groups, threads);
+    push(std::move(pipeline), std::forward<Buffers>(buffers), groups, threads);
   }
 
-  template <BufferVector Buffers, class Params>
+  template <class Params, BufferVector Buffers = BufferList>
   void add(PipelineName pipeline, Buffers &&buffers, const Params &params,
            DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)), params, groups,
-        threads);
+    push(std::move(pipeline), std::forward<Buffers>(buffers), params, groups, threads);
   }
 
-  template <BufferVector Buffers, class Params>
+  template <class Params, BufferVector Buffers = BufferList>
   void add(PipelineName pipeline, Buffers &&buffers, const Params &params,
            DispatchSize groups, IndirectGrid grid, DispatchSize threads) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)), params, groups,
-        std::move(grid), threads);
+    push(std::move(pipeline), std::forward<Buffers>(buffers), params, groups, threads)
+        .indirectThreadgroups = std::move(grid);
   }
 
   // Gives the last dispatch the GPU addresses of `buffers` as a table at the
@@ -166,15 +170,22 @@ public:
   // writes (EventStep::beside).
   void host(std::function<void()> work, std::function<void(const HostStepTiming &)> timed = {},
             HostStepGpu gpu = HostStepGpu::Idle, std::function<void()> then = {},
-            const std::function<void()> &beside = {}, std::vector<MetalBuffer> writes = {}) {
+            const std::function<void()> &beside = {}, std::vector<MetalBuffer> writes = {},
+            bool waitForSignal = false) {
     joinHost();
     const size_t step = events_.size(), before = dispatches_.size();
     events_.push_back({before, {}, 0, EventStep::Kind::Host, std::move(work), std::move(timed), gpu,
-                       std::move(then), 0, std::move(writes)});
+                       std::move(then), 0, std::move(writes), waitForSignal});
     if (!beside) return;
     beside();
     if (events_.size() != step + 1) throw std::logic_error("a host step's beside work adds dispatches only");
     events_[step].beside = dispatches_.size() - before;
+  }
+  // Mark the host just added as the first of a pair (EventStep::omitNext).
+  void omitNextHostIf(std::function<bool()> test) {
+    if (events_.empty() || events_.back().kind != EventStep::Kind::Host)
+      throw std::logic_error("a conditional round requires a host step");
+    events_.back().omitNext = std::move(test);
   }
   // A host step as host() adds one, whose beside dispatches are those added
   // after it up to joinHost() or the next event step, whoever encodes them:
@@ -206,36 +217,25 @@ private:
   // One chunk holds the parameter payloads of a few hundred dispatches.
   static constexpr size_t kPayloadChunkBytes = 16 * 1024;
 
-  template <BufferVector Buffers>
-  static BufferList bufferList(Buffers &&buffers) {
-    BufferList list;
-    list.reserve(buffers.size());
-    for (auto &buffer : buffers) {
-      if constexpr (std::is_lvalue_reference_v<Buffers>)
-        list.push_back(buffer);
-      else
-        list.push_back(std::move(buffer));
-    }
-    return list;
-  }
-
-  // Takes the list by reference: passing an inline list by value moves each
-  // binding.
-  ComputeDispatch &push(PipelineName &&pipeline, BufferList &&buffers,
+  template <class Buffers>
+  ComputeDispatch &push(PipelineName &&pipeline, Buffers &&buffers,
                         DispatchSize groups, DispatchSize threads) {
     ComputeDispatch &dispatch = dispatches_.emplace_back();
     dispatch.pipelineName = std::move(pipeline.value);
     dispatch.threadgroups = groups;
     dispatch.threadsPerThreadgroup = threads;
-    dispatch.buffers.reserve(buffers.size());
-    for (uint32_t index = 0; index < buffers.size(); ++index) {
-      dispatch.buffers.push_back({index, std::move(buffers[index])});
+    dispatch.buffers.reserve(std::size(buffers));
+    for (uint32_t index = 0; index < std::size(buffers); ++index) {
+      if constexpr (std::is_lvalue_reference_v<Buffers>)
+        dispatch.buffers.emplace_back(index, buffers[index]);
+      else
+        dispatch.buffers.emplace_back(index, std::move(buffers[index]));
     }
     return dispatch;
   }
 
-  template <class Params>
-  ComputeDispatch &push(PipelineName &&pipeline, BufferList &&buffers, const Params &params,
+  template <class Params, class Buffers>
+  ComputeDispatch &push(PipelineName &&pipeline, Buffers &&buffers, const Params &params,
                         DispatchSize groups, DispatchSize threads) {
     static_assert(std::is_trivially_copyable_v<Params>,
                   "dispatch parameters must be plain data");
@@ -243,7 +243,7 @@ private:
                   "dispatch parameters exceed the payload chunk alignment");
     void *payload = storePayload(sizeof(Params), alignof(Params));
     std::memcpy(payload, &params, sizeof(Params));
-    ComputeDispatch &dispatch = push(std::move(pipeline), std::move(buffers), groups, threads);
+    ComputeDispatch &dispatch = push(std::move(pipeline), std::forward<Buffers>(buffers), groups, threads);
     dispatch.bytes.push_back({static_cast<uint32_t>(dispatch.buffers.size()), payload, sizeof(Params)});
     return dispatch;
   }

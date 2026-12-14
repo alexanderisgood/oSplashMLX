@@ -480,9 +480,37 @@ uint32_t Scheduler::groupRows(const Lane &lane) const {
   return groups(lane) ? config_.limits.commandRows : kChunk;
 }
 
+bool Scheduler::fitsColdGroups(uint32_t total) const {
+  const auto &limits = config_.limits;
+  if (!limits.streamsWeights || limits.commandRows != 4 * kChunk)
+    return false;
+  for (uint32_t start = 0; start < total;) {
+    const model::PrefillLane group{start, uncontendedRows(total - start, limits.commandRows)};
+    if (!withinPairs({&group, 1}))
+      return false;
+    start += group.rows;
+  }
+  return true;
+}
+
 uint32_t Scheduler::ownRows(const Lane &lane) const {
-  return std::min({uncontendedRows(lane.remaining(), groupRows(lane)), config_.limits.commandRows,
-                   lane.shape.rowCap});
+  const uint32_t group = groupRows(lane);
+  const auto rows = std::min({uncontendedRows(lane.remaining(), group), config_.limits.commandRows,
+                              lane.shape.rowCap});
+  // Resume the cold command that contained the checkpoint. This keeps the
+  // point where the shared KV pages replace their recomputed copies, and
+  // the grouping of later chunks. A pressure cut can still shorten it.
+  if (lane.shape.alignColdGroup && group > kChunk && lane.processed && !(lane.processed % kChunk)) {
+    const uint32_t total = lane.request->spec.prefillTokens;
+    uint32_t start = 0;
+    while (start < lane.processed) {
+      const uint32_t end = start + uncontendedRows(total - start, group);
+      if (end > lane.processed)
+        return std::min(rows, end - lane.processed);
+      start = end;
+    }
+  }
+  return rows;
 }
 
 bool Scheduler::contended(RequestPriority priority) const {
@@ -591,6 +619,10 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   for (auto view = ready.begin() + 1; view != ready.end(); ++view) {
     if (view->request->spec.priority != tier || lanes.size() == config_.limits.lanes)
       break;
+    // A retry after a higher-priority preemption still owns its first
+    // restored group. Joining another lane bypasses ownRows entirely.
+    if (leader.shape.alignColdGroup || view->shape.alignColdGroup)
+      continue;
     // A lane that runs in passes joins only a command that does.
     if (groups(*view) && !group)
       continue;

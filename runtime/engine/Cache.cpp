@@ -340,17 +340,33 @@ std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> c
   return chain.first(static_cast<size_t>(end - chain.begin()));
 }
 
-CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identity) {
+std::span<const uint64_t> Cache::admissionPrefix(std::span<const uint64_t> blocks,
+                                                  uint32_t coldLimit) const {
+  if (!isMidpoint(midpoint_))
+    return blocks;
+  const auto depth = kv_.chainLength(midpoint_.kvBlock);
+  if (!depth || depth > blocks.size() || blocks[depth - 1] != midpoint_.kvBlock ||
+      stateTokens(blocks.subspan(depth)))
+    return blocks;
+  const auto earlier = blocks.first(depth - 1);
+  if (depth <= coldLimit / KvCache::pageTokens && kv_.stateBelow(midpoint_.kvBlock) &&
+      !stateTokens(earlier))
+    return blocks;
+  return earlier;
+}
+
+CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identity,
+                        uint32_t coldLimit) {
   CacheProbe result;
   result.owner_ = this;
   result.kvGeneration_ = kv_.generation();
   lookup_.probeHashedBlocks += extendMatch(result.blocks_, prompt, identity);
-  result.cachedTokens_ = stateTokens(result.blocks_);
+  result.cachedTokens_ = stateTokens(admissionPrefix(result.blocks_, coldLimit));
   return result;
 }
 
 void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
-                    PromptIdentity identity) {
+                    PromptIdentity identity, uint32_t coldLimit) {
   if (probe.owner_ != this)
     throw std::logic_error("a scheduling probe belongs to another cache");
   if (probe.kvGeneration_ != kv_.generation()) {
@@ -360,12 +376,12 @@ void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
     probe.kvGeneration_ = kv_.generation();
   }
   // States come and go without a change of the KV graph.
-  probe.cachedTokens_ = stateTokens(probe.blocks_);
+  probe.cachedTokens_ = stateTokens(admissionPrefix(probe.blocks_, coldLimit));
 }
 
 CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
                           PromptIdentity identity,
-                          const CacheProbe *probe) {
+                          const CacheProbe *probe, uint32_t coldLimit) {
   CacheLookup result;
   std::vector<uint64_t> fallback;
   std::span<const uint64_t> blocks;
@@ -386,7 +402,9 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
     if (resident != blocks.rbegin() && resident != blocks.rend())
       kv_.touch(*resident);
     result.kvBoundary = static_cast<uint32_t>(blocks.size() * KvCache::pageTokens);
-    result.state = states_.acquireDeepest(blocks);
+    result.state = states_.acquireDeepest(admissionPrefix(blocks, coldLimit));
+    if (midpoint_ && result.state && result.state->kvBlock() == midpoint_.kvBlock && isMidpoint(midpoint_))
+      result.midpointPublication = midpoint_.publication;
     if (result.kvBoundary > result.resumeBoundary() && kv_.stateBelow(blocks.back()))
       result.junctionBoundary = result.kvBoundary;
   }
@@ -556,14 +574,6 @@ uint64_t Cache::blockAt(uint64_t requestId, uint32_t boundary) const {
   return active.cachedBlocks[index];
 }
 
-bool Cache::reuseCompositeState(uint64_t kvBlock, bool checkpoint) {
-  return states_.reuseCompositeState(kvBlock, checkpoint);
-}
-
-bool Cache::reuseStoredState(uint64_t kvBlock, bool checkpoint) {
-  return states_.reuseStoredState(kvBlock, checkpoint);
-}
-
 std::optional<KvCache::TailUnits> Cache::tailUnits(uint64_t kvBlock, std::optional<uint64_t> lane) const {
   KvCache::TailUnits units;
   if (!window_ || !kv_.unitPages())
@@ -614,16 +624,45 @@ bool Cache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write, bool 
   return states_.publishStateToDisk(kvBlock, write, checkpoint, *units);
 }
 
-StateCheckpoint Cache::checkpointState(uint64_t kvBlock) const noexcept {
-  return states_.checkpointState(kvBlock);
+uint64_t Cache::midpointStateBytes(StateCheckpoint point) const noexcept {
+  if (tier_ || diskBudget_ || spill_ || window_ || !point ||
+      checkpointState(point.kvBlock).publication != point.publication || !stateResident(point.kvBlock) ||
+      !states_.contains(point.kvBlock) || checkpointPinned(point))
+    return 0;
+  return states_.bytes(point.kvBlock);
 }
 
-bool Cache::stateResident(uint64_t kvBlock) const noexcept {
-  return states_.stateResident(kvBlock);
+bool Cache::keepMidpoint(StateCheckpoint point, uint64_t available) {
+  if (const uint64_t bytes = midpointStateBytes(point); !bytes || bytes > available)
+    return false;
+  // Neither an active reader nor a later publication may be a rotation victim.
+  if (midpoint_.kvBlock != point.kvBlock && isMidpoint(midpoint_) &&
+      (!kv_.stateBelow(midpoint_.kvBlock) || pool_.pageActive(kv_.page(midpoint_.kvBlock)) ||
+       certainReuse(midpoint_.kvBlock) ||
+       !retireCheckpointState(midpoint_)))
+    return false;
+  midpoint_ = point;
+  return true;
 }
 
-bool Cache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
-  return states_.retireCheckpointState(checkpoint);
+uint64_t Cache::idleMidpointBlock() const {
+  const uint64_t block = midpoint_.kvBlock;
+  if (!block || !midpointStateBytes(midpoint_) || states_.inUse(block) || !kv_.stateBelow(block))
+    return 0;
+  // A reader releases its lease before the first command. Until it has
+  // a deeper point of its own this one still protects its progress.
+  const uint32_t depth = kv_.chainLength(block);
+  for (const auto &[_, request] : requests_) {
+    const auto &chain = request.cachedBlocks;
+    if (chain.size() >= depth && chain[depth - 1] == block && stateTokens(chain) == depth * KvCache::pageTokens)
+      return 0;
+  }
+  return block;
+}
+
+bool Cache::yieldIdleMidpoint() {
+  const uint64_t block = idleMidpointBlock();
+  return block && !certainReuse(block) && retireCheckpointState(midpoint_);
 }
 
 // Page admission: pages come from the pool, which grows by an extent when
@@ -938,13 +977,20 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
         moveOn(phaseAfter(walk, Phase::Checkpoints));
         continue;
       }
+      // Offer the spare first, still subject to kept(). Resume at the
+      // oldest real checkpoint after it and skip it in the normal order.
+      // Leave recency intact for the moment a reader starts using it.
+      const uint64_t spare = midpoint_ ? idleMidpointBlock() : 0;
       if (!cursor.started) {
-        cursor.state = states_.checkpointCandidate();
         cursor.started = true;
+        if (spare)
+          return give(Unit::Checkpoint, {spare, states_.lastUsed(spare)});
+        cursor.state = states_.checkpointCandidate();
       } else if (last == Unit::Checkpoint) {
-        cursor.state = states_.checkpointCandidate(cursor.lastCandidate);
+        cursor.state = cursor.lastCandidate.id == spare ? states_.checkpointCandidate()
+                                                         : states_.checkpointCandidate(cursor.lastCandidate);
       }
-      while (cursor.state && recoveryPoint(cursor.state->id))
+      while (cursor.state && (cursor.state->id == spare || recoveryPoint(cursor.state->id)))
         cursor.state = states_.checkpointCandidate(cursor.state);
       if (cursor.state)
         return give(Unit::Checkpoint, *cursor.state);
@@ -1227,6 +1273,10 @@ bool Cache::freeHistory(uint64_t block, const std::unordered_set<uint64_t> &gone
 }
 
 bool Cache::recoveryPoint(uint64_t block) const {
+  // An extra state alone on the donor's chain must go before its newer
+  // recovery point. A reader that still needs this depth restores its priority.
+  if (midpoint_.kvBlock == block && idleMidpointBlock())
+    return false;
   return pool_.pageActive(kv_.page(block)) && !states_.onDisk(block) && !states_.reclaimWrites(block) &&
          !superseded(block);
 }

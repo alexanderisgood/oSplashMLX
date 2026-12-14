@@ -36,6 +36,7 @@ struct PrefillFfnBuffers;
 
 namespace model {
 class KvPageSources;
+class WeightMemory;
 } // namespace model
 
 enum class WorkKind : uint8_t { Prefill, Decode };
@@ -285,6 +286,9 @@ struct DraftContextPlan final {
   // whose first boundary is within one draft window of it. Otherwise the
   // restore skips the ring.
   bool restoresDraftState = false;
+  // A serving capture can become the start of a later prefill. Select the
+  // target scan separately on each side of a capture in that case.
+  bool selectScanPerRun = false;
 };
 
 struct DispatchDraftCaptureSpan final {
@@ -1042,6 +1046,10 @@ public:
 class RuntimeModel : public Model {
 public:
   ~RuntimeModel() override = default;
+
+  // Scratch the engine can give back with the weights while no request
+  // holds it. The runtime owns it for its lifetime.
+  [[nodiscard]] virtual WeightMemory *releasableArenas() noexcept { return nullptr; }
 
   // The fewest rows of each class of prefill chunk whose kernels the start
   // warms (ops::ExecutionPlans::prefillRowClasses, of the target's MoE

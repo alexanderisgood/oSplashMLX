@@ -223,11 +223,11 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
   requireQwen4Layout(layout);
   if (layout.looped() != (adapter != nullptr))
     throw WeightStoreError("a looped Qwen4 layout loads with its loop adapter, and only it");
-  // Its weight layers load as a layout without a loop does; the weights keep
-  // the layout its target runs.
+  // The store sizes its rounds for every application. Only the image
+  // reads use the shorter list of physical weight layers.
   const Qwen4ExpLayout weightLayout = layout.weightLayout();
   return loadQwenTarget<Qwen4ExpWeights>(
-      backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
+      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
         // The PLE hash first, from the GGUF's metadata or the checkpoint's

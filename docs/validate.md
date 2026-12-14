@@ -158,6 +158,25 @@ whose memory does not hold the experts beside the other 3336 MiB of weights and
 a check's need (any 24 GB Mac), the `--expert-memory` that the spill check
 names as well.
 
+### Streamed INT8 expert prefill
+
+On M5 and later, run the focused oracle with an eligible MLX checkpoint
+and a store smaller than its routed experts. For example, with
+`MODEL_ROOT` set to the prepared Qwen4-35B-A3B oQ5e model directory,
+the following checks compare grouped prefill with separate chunks.
+
+```sh
+make build/engine-tests/model-runtime-oracle build/splash.metallib
+build/engine-tests/model-runtime-oracle build/splash.metallib "$MODEL_ROOT" \
+  --expert-memory 12G --ple-memory 56M --activations auto-streamed --prefill-groups-only
+```
+
+The check requires the streamed INT8 path and verifies both sets of
+indirect grids, logits, KV, captured states and draft history. For an
+eligible block-sparse model, replace `--prefill-groups-only` with
+`--spill-only` to check spilled KV. Run these checks directly because
+`make test-real` also passes `ORACLE_ARGS` to incompatible scopes.
+
 The engine's `--kv-spill always`, which `splash serve` never passes, keeps
 the KV of every request of a block-sparse target on the SSD cache
 ([KV on the SSD](server.md#kv-on-the-ssd)), so that a run of `build/splash

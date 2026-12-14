@@ -1,12 +1,25 @@
 # oSplashMLX
 
-oSplashMLX is an open-source Apache-2.0 inference engine for local agentic coding
-workloads on Apple Silicon (M1–M5), with dedicated Metal 4 NAX kernels for Apple10
-(M5). It builds on the C++/Metal engine in [Splash 1.7.7](https://github.com/incoai/splash),
-with serving and mixed-quantization techniques inspired by [oMLX](https://github.com/jundot/omlx).
+Run local language models on Apple Silicon with a native C++ and Metal
+engine, DFlash2 speculative decoding and an OpenAI-compatible API.
+oSplashMLX builds on [Splash 1.7.7](https://github.com/incoai/splash)
+and draws on [oMLX](https://github.com/jundot/omlx) for ideas in serving
+and mixed quantization. The project is licensed under Apache 2.0.
+
+[![Qwen4 oQ5e on a 48 GiB M5 Pro. 140.5 generation tokens per second with the 28 GiB profile and fixed verification.](docs/release-notes/1.8.0.svg)](docs/performance.md#choosing-a-memory-budget)
+
+**[Get 1.8.0](https://github.com/alexanderisgood/oSplashMLX/releases/tag/1.8.0)** ·
+[Start a local server](#local-qwen4-profile-for-a-48-gib-mac) ·
+[Reproduce the results](docs/performance.md#repeating-the-http-comparison)
 
 ## What's New in oSplashMLX
 
+- **Less temporary GPU memory.** Prefill and decode share scratch space
+  while their commands run in sequence. The engine releases those buffers
+  along with the weights on an idle or explicit memory release.
+- **Long prompts and edits.** The server can tokenize independent chunks
+  of a Qwen prompt in parallel and reuse token IDs up to an unchanged word
+  boundary. See [long prompts and edits](docs/server.md#long-prompts-and-edits).
 - **Apple10+ (M5) Metal 4 NAX kernels.** The two-barrier register-response
   compact WY GDN path (`ChunkedWYCompact`) runs by default for chunks of 64
   tokens or more. Other changes include a lean M32 INT8 prefill tile for dense
@@ -33,20 +46,22 @@ with serving and mixed-quantization techniques inspired by [oMLX](https://github
   clients resume after a mid-reply edit. The memory governor manages these
   checkpoints according to memory pressure. Set
   `--reply-checkpoint-tokens` to a multiple of 32 to change the interval or to
-  zero to keep only the rolling policy. Prefill recovery points are spaced every
-  2,048 tokens. Qwen4 MLX affine checkpoints default to `--activations auto` for
+  zero to keep only the rolling policy. The default prefill recovery interval
+  is 4,096 tokens, or two full 2,048-token chunks.
+  Qwen4 MLX affine checkpoints default to `--activations auto` for
   eligible INT8 prefill, and Qwen4 GGUFs default to BF16 activations.
 
-## Apple Silicon Compatibility (M1–M5)
+## Apple Silicon compatibility
 
-oSplashMLX runs on macOS 26.4 or later across the M1, M2, M3, M4, and M5
-families. The `kernel-selection --library` test validated pipeline lookup for
-15 Apple Silicon GPU configurations.
+The [engine's device check](runtime/metal/DeviceCapabilities.hpp) requires
+macOS 26.4 or later and Apple GPU family 9 or later. The
+`kernel-selection --library` test checks pipeline lookup for 15 simulated
+GPU configurations on the local device.
 
-- **M1–M4 (Apple7–Apple9)** automatically select non-NAX Metal kernel plans and
+- **M3 and M4 (Apple9)** automatically select non-NAX Metal kernel plans and
   support reply checkpoints, geometry-checked draft selection, nucleus-aligned
   DFlash2, EWMA `StepCosts`, and `--activations auto`.
-- **M5, M5 Pro, M5 Max, and M5 Ultra (Apple10+)** also enable the Metal 4 NAX
+- **M5 and later (Apple10+)** also enable the Metal 4 NAX
   paths, including compact two-barrier WY GDN and fused Qwen4 hyper/MoE kernels.
 
 ## Build and serve
@@ -70,7 +85,82 @@ starts the server and prepares its Python environment. The build produces
 `build/splash` and `build/splash.metallib` paths. For upstream setup and the
 desktop app, see the [Splash documentation](docs/README.md).
 
+### Local Qwen4 profile for a 48 GiB Mac
+
+If oMLX already has `mlx-community/Qwen4-35B-A3B-oQ5e-mtp` and
+`RadixArk/Qwen4-35B-A3B-Dflash2` under `~/.omlx/models`, run
+
+```sh
+./dev/serve-qwen4
+```
+
+On each start the profile runs this checkout's `./splash`, which checks
+the engine and Metal build and prepares the Python environment. A bare
+`splash` command can select a different installation on `PATH`.
+First setup and dependency updates may need network access
+for Python packages. It loads the local models without contacting the
+Hugging Face Hub and starts the text-only server at
+`http://127.0.0.1:18080/v1`. Requests can use the alias `qwen4`.
+Responses report the full model ID by default. It uses a 30 GiB
+engine budget, up to four concurrent requests, a 72K context limit and
+an in-memory KV cache. It leaves the original weights in place. Its
+model links and thinking key live under
+`~/Library/Application Support/oSplashMLX` by default.
+
+Set `SPLASH_MODEL_DIR` and `SPLASH_DRAFT_DIR` for other local paths,
+`SPLASH_PORT` for another port or `SPLASH_DATA_DIR` for an absolute path
+to the data directory. Additional `serve` options go after the command.
+
+The 30 GiB profile normally keeps all routed experts in memory on a 48 GiB
+M5 Pro. Check for `"streamed_experts": null` in `/status`. To leave more
+room for other apps, try one of these smaller budgets. Each fixes the
+expert store at the chosen size and reads missing experts from the SSD.
+
+```sh
+./dev/serve-qwen4 --max-memory 26G --expert-memory 16G
+./dev/serve-qwen4 --max-memory 22G --expert-memory 12G --ple-memory 56M
+```
+
+On M5 and later, add `--activations auto-streamed` to either command to
+use INT8 arithmetic for eligible [streamed experts](docs/server.md#streamed-experts)
+during long prompts. Look for `streamed INT8 expert prefill enabled` at
+startup. This flag alone leaves expert placement unchanged.
+
+Switching between resident and streamed experts or changing activations
+can change answers. For A/B runs, keep both settings the same, add
+`--verify-rows all` and run one request at a time with the same seed and
+cache history. The default verification policy adapts to measured timings.
+
 ## Verified Benchmarks (Apple M5 Pro · 20-core GPU · 48 GiB)
+
+### Local Qwen4 oQ5e comparison
+
+With a 12 GiB expert cache and a 22 GiB engine budget, oSplashMLX 1.8.0
+finished six requests **7.7% sooner** than the [previous checkout](https://github.com/alexanderisgood/oSplashMLX/commit/2f2957f4757cea94ffca85beb5634ee0264871e3).
+Across eight fresh launches, all 48 replies matched, including tool arguments.
+
+| Six completed requests | Original | 1.8.0 |
+| --- | ---: | ---: |
+| Total request time | 25.47 s | 23.51 s |
+| Mean time to first output | 979 ms | 845 ms |
+| Generation after first output | 106.3 tokens/s | 112.9 tokens/s |
+| Server CPU time | 32.41 s | 17.48 s |
+| Peak native memory | 17.50 GiB | 16.73 GiB |
+
+The same six requests reached **131.4 tokens/s** with a 26 GiB engine
+budget and **140.5 tokens/s** with a 28 GiB budget on the optimized build.
+Both used fixed verification and generated 2,088 tokens. For the 28 GiB
+result, use the [local model setup](#local-qwen4-profile-for-a-48-gib-mac) and run
+
+```sh
+./dev/serve-qwen4 --max-memory 28G --expert-memory 18G --verify-rows all
+```
+
+See the [benchmark conditions and tradeoffs](docs/performance.md#local-qwen4-on-m5-pro)
+for the launch order, sampling settings, concurrent streams, long prompts
+and limits of these comparisons. The default profile uses adaptive verification.
+
+### Earlier oQ4e results
 
 Round 4 measurements used `Qwen4-35B-A3B-oQ4e-mtp` on an idle M5 Pro with the
 official lossless Qwen4 sampling settings (`temp=1.0`, `top_p=0.95`,
@@ -121,6 +211,9 @@ A/B, 2,048 prompt tokens, `fp32` state)
 
 ## Compare live servers
 
+Use a Git clone for the benchmark scripts and full test suite. GitHub's
+automatically generated source archives omit development files.
+
 Use the same Mac, target weights, tokenizer, chat template, context limit,
 sampling settings and idle machine conditions for each backend. Record the
 backend version, draft and precision settings with the results. Start each
@@ -140,8 +233,25 @@ and a sibling Markdown table. Compare the JSON files with
 
 ```sh
 python3 dev/benchmarks/osplashmlx_bench.py --compare runs/osplashmlx.json \
-  runs/splash-1.7.7.json runs/omlx-0.8.5.json --output runs/comparison.md
+  runs/splash-1.7.7.json runs/omlx-0.8.5.json
 ```
+
+Add `--output PATH` to save the comparison as a Markdown file.
+
+To compare two builds on identical requests, start both with the same weights,
+an empty cache and `--verify-rows all`. Use the same seed, scenarios and order.
+Add `--check-responses` to `--compare` to fail on sampling, prompt, token count,
+finish reason or response differences. This check requires `stop` or `length`
+and compares reasoning token counts when reported. The benchmark hashes reasoning and
+visible content separately within a single digest after timing ends. It saves
+neither text. Older results without this digest still work for timing comparisons.
+
+For a [four-run comparison](docs/performance.md#repeating-the-http-comparison),
+use `--abba` with `--compare` and pass the files in original, optimized,
+optimized, original order. This checks the responses and the number of cached
+prompt tokens reported for each request. It reports first-token time,
+generation time per token and elapsed time. The report marks timings
+as inconclusive when the gap between repeats exceeds 5% of their mean.
 
 Every request streams at temperature 1.0, top-p 0.95, top-k 20 and xhigh
 reasoning effort. TTFT runs from sending the request to the first nonempty
@@ -220,7 +330,7 @@ To serve files already on this Mac, pass the target's GGUF file or GGUF/MLX
 directory directly, and a compatible local DFlash2 draft:
 
 ```bash
-splash serve --model local/qwen \
+./splash serve --model local/qwen \
   --model-dir /models/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --draft-model /models/Qwen3.8-27B-DFlash2
 ```
@@ -233,7 +343,7 @@ See [local model files](docs/models.md#local-model-files) for details.
 ## Settings
 
 Memory and context are sized automatically, up to the model's native context
-window. To set your own limits or cache options, add these to `splash serve`:
+window. You can pass these limits and cache options to `./splash serve`.
 
 | Option | Purpose |
 | --- | --- |
@@ -244,7 +354,8 @@ window. To set your own limits or cache options, add these to `splash serve`:
 | `--kv-format bf16` | Use BF16 KV cache. Default: 8-bit (INT8). |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: 8-bit (INT8). |
-| `--activations bf16` | Use BF16 activations. Default: auto. |
+| `--activations bf16` | Keep GPU activations in BF16. Inkling-2 and non-affine Qwen4-35B-A3B checkpoints default to `bf16`. Other checkpoints default to `auto`. |
+| `--activations auto-streamed` | Extend `auto` to eligible [streamed experts](docs/server.md#streamed-experts) during prompt processing. This can change answers and uses a separate persistent cache. |
 | `--disable-ane` | Prefill on the GPU alone. Default: the 27B also uses the Neural Engine. |
 | `--max-cache-disk 16G` | Cap the SSD cache (default: auto, up to 32 GiB; `0` turns it off). |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
@@ -253,7 +364,7 @@ Use `--max-memory` to leave room for other applications.
 The server listens on localhost without authentication by default. For LAN
 access, authentication, browser apps on other origins, and other options, see
 [server configuration](docs/server.md#server-configuration) or
-`splash serve --help`.
+`./splash serve --help`.
 [KV precision](docs/server.md#kv-cache-precision) ·
 [SSD cache](docs/server.md#ssd-cache) ·
 [Advanced memory settings](docs/server.md#memory-and-context)
@@ -328,6 +439,8 @@ bit-exact), `qwen4-kernels`, `linear-plan`, `gdn-metal`, `gdn-decode`,
 - [Issues and feedback](https://github.com/alexanderisgood/oSplashMLX/issues)
 - Upstream projects include [Splash](https://github.com/incoai/splash)
   (Apache-2.0) and [oMLX](https://github.com/jundot/omlx).
+  [MTPLX v3](https://github.com/youssofal/MTPLX/releases/tag/v3.0.0)
+  also informed the work on streamed experts and table reads.
 - oSplashMLX uses Apache-2.0. GGUF kernels include MIT-licensed material from
   llama.cpp, and model weights carry their own licenses.
   [LICENSE](LICENSE) · [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)

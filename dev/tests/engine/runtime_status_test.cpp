@@ -426,6 +426,10 @@ void testCleanRuntimeStatus(const char *goldenPath) {
   require(json.find("\"cached_states\":\"int8\",\"activations\":\"auto\"") != std::string::npos &&
               exactStatus.find("\"cached_states\":\"exact\",\"activations\":\"bf16\"") != std::string::npos,
           "the cache identity did not report the cached states' storage and the activations a start ran at");
+  StatusInputs streamed = status;
+  streamed.identity.activations = ops::Int8Activations::OnStreamed;
+  require(streamed.json().find("\"cached_states\":\"int8\",\"activations\":\"auto-streamed\"") != std::string::npos,
+          "the cache identity lost the explicit streamed INT8 policy");
 
   StatusInputs unmeasuredInputs = status;
   unmeasuredInputs.sample.telemetry = {};
@@ -962,6 +966,11 @@ void testStreamedTableStatus() {
               json.find("\"schema_version\":8,") != std::string::npos &&
               json.find("\"weights_read_bytes\":22500,") != std::string::npos,
           "the streamed table's status is missing or inaccurate");
+  require(json.find("file_cache_payload_bytes") == std::string::npos,
+          "an uncached table reported file cache use");
+  table.fileCachePayloadBytes = 2560057344ULL;
+  require(status(table).find("\"file_cache_payload_bytes\":2560057344,") != std::string::npos,
+          "the streamed table did not report the source payload eligible for file caching");
 }
 
 // The prefill FFN's Neural Engine split: off with the start's reason and no

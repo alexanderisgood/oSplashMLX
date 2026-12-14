@@ -213,6 +213,11 @@ bool StateCache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write,
   return true;
 }
 
+uint64_t StateCache::publication(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  return found == entries_.end() || found->second.invalid ? 0 : found->second.publication;
+}
+
 StateCheckpoint StateCache::checkpointState(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   if (found == entries_.end() || !found->second.checkpoint)
@@ -728,6 +733,12 @@ StateCache::Entry &StateCache::entry(uint64_t kvBlock) {
   return found->second;
 }
 
+uint64_t StateCache::nextPublication() {
+  if (publicationSequence_ == std::numeric_limits<uint64_t>::max())
+    throw std::overflow_error("composite state publication id overflowed");
+  return ++publicationSequence_;
+}
+
 StateCache::Entry &StateCache::entryFor(uint64_t kvBlock) {
   auto found = entries_.find(kvBlock);
   if (found != entries_.end())
@@ -736,7 +747,7 @@ StateCache::Entry &StateCache::entryFor(uint64_t kvBlock) {
   fresh.ramNode = RecencyOrder::allocate();
   fresh.diskNode = RecencyOrder::allocate();
   fresh.writeNode = RecencyOrder::allocate();
-  fresh.publication = publications_ + 1;
+  fresh.publication = nextPublication();
   Entry &placed = entries_.emplace(kvBlock, std::move(fresh)).first->second;
   kv_.countState(kvBlock, true, inUse(kvBlock));
   reindex(kvBlock, placed);
@@ -749,6 +760,8 @@ StateCache::Entry &StateCache::publicationEntry(uint64_t kvBlock, bool checkpoin
   // A condemned entry gives up whatever copies it still holds; its readers
   // keep their own handle to them.
   if (entry.invalid) {
+    entry.publication = nextPublication();
+    entry.reply = Reply::None;
     discardRam(kvBlock, entry);
     discardDisk(kvBlock, entry);
     entry.invalid = false;

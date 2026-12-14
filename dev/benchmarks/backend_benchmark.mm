@@ -844,7 +844,8 @@ uint32_t parseMaxContext(std::string_view value) {
 // --activations, as serve's: whether activations may round to int8
 // where an int8-activation path takes them.
 ops::Int8Activations parseInt8Activations(std::string_view value) {
-  if (value != "auto" && value != "bf16") throw std::invalid_argument("--activations requires auto or bf16");
+  if (value == "auto-streamed") return ops::Int8Activations::OnStreamed;
+  if (value != "auto" && value != "bf16") throw std::invalid_argument("--activations requires auto or bf16 or auto-streamed");
   return value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
 }
 
@@ -1038,7 +1039,7 @@ int main(int argc, char **argv) {
                    "[--samples COUNT] [--progress PATH] "
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
                    "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] [--max-context TOKENS] "
-                   "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] "
+                   "[--activations auto|bf16|auto-streamed] [--weights original|auto] [--verify-rows all|auto] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
                    "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "

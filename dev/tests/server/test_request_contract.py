@@ -339,11 +339,13 @@ class RequestContractTests(HarnessTestCase):
         self.addCleanup(peer.close)
         handler = object.__new__(api.FrontendHandler)
         handler.connection = local
-        self.assertFalse(handler.client_disconnected())
-        peer.sendall(b"trailing")
-        peer.close()
-        self.assertFalse(handler.client_disconnected())
-        self.assertTrue(handler.client_disconnected())
+        with mock.patch.object(select, "poll", wraps=select.poll) as new_poller:
+            self.assertFalse(handler.client_disconnected())
+            peer.sendall(b"trailing")
+            peer.close()
+            self.assertFalse(handler.client_disconnected())
+            self.assertTrue(handler.client_disconnected())
+            new_poller.assert_called_once_with()
 
     def test_descriptor_exhaustion_does_not_read_as_a_disconnect(self):
         local, peer = socket.socketpair()

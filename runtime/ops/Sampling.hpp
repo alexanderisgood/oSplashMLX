@@ -14,6 +14,8 @@
 
 namespace splash::ops {
 
+struct KernelCalibration;
+
 // The sampling penalties, which rewrite a lane's target logits before its
 // policy selects from them: repetition scales the logit of every token the
 // prompt or the output holds, presence and frequency lower that of every
@@ -162,7 +164,9 @@ struct AcceptanceBuffers final {
 // tokens. The draft's own selector is ops::DraftSelector.
 class Sampling final {
 public:
+  // Without a device calibration use the ordinary pivot search.
   explicit Sampling(uint32_t vocabulary);
+  Sampling(uint32_t vocabulary, const KernelCalibration &calibration);
 
   // Exact scratch/output bytes for the fixed precompiled sampling ABI, for a
   // selection whose lanes' rows end before row `rows` (the workspaces are
@@ -253,6 +257,7 @@ private:
 
   uint32_t vocabulary_ = 0;
   uint32_t maskWords_ = 0;
+  bool smallTopK_ = false;
 };
 
 } // namespace splash::ops

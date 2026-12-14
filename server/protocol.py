@@ -288,13 +288,42 @@ _NO_THINKING_BUDGET = 0xFFFFFFFF
 
 
 @dataclass(slots=True, frozen=True)
+class PackedPrompt:
+    """An immutable snapshot of a job's uint32 ids. Fingerprinting and
+    framing read the same bytes, including after a deadline replacement."""
+
+    data: bytes
+
+    def __post_init__(self):
+        if type(self.data) is not bytes or len(self.data) % 4:
+            raise ValueError("packed prompt must be whole uint32 words in bytes")
+
+    def __len__(self):
+        return len(self.data) // 4
+
+    def __iter__(self):
+        return iter(memoryview(self.data).cast("I"))
+
+    def __getitem__(self, key):
+        return memoryview(self.data).cast("I")[key]
+
+
+def freeze_prompt(ids) -> tuple[int, ...] | PackedPrompt:
+    """Keep ordinary jobs on the checked tuple path. Only an unsigned
+    32-bit array already has a valid word at every position."""
+    if type(ids) is array.array and ids.typecode == "I":
+        return PackedPrompt(ids.tobytes())
+    return tuple(ids)
+
+
+@dataclass(slots=True, frozen=True)
 class RequestFrame:
     request_id: int
     priority: RequestPriority
     absolute_deadline_unix_micros: int
     remaining_deadline_micros: int
     logical_max_output_tokens: int
-    prompt_tokens: tuple[int, ...]
+    prompt_tokens: tuple[int, ...] | PackedPrompt
     sampling: SamplingParameters
     seed: int
     constraint: ConstraintMode
@@ -842,8 +871,8 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
 
 def _validated_request(
     request: RequestFrame,
-) -> tuple[array.array, array.array, tuple, array.array]:
-    """The request's prompt and score words as uint32 arrays, its float32
+) -> tuple[array.array | memoryview, array.array, tuple, array.array]:
+    """The request's prompt and score words as uint32 buffers, its float32
     sampling block and its thinking end words, each checked once; raises a
     ProtocolError with the first rule the request breaks."""
     try:
@@ -874,7 +903,11 @@ def _validated_request(
         _fail_request(IssueCode.INVALID_DEADLINE, str(error), request_id)
     try:
         output_tokens = _u32(request.logical_max_output_tokens, "logical max output")
-        prompt = _words(request.prompt_tokens, "prompt tokens")
+        prompt = (
+            memoryview(request.prompt_tokens.data).cast("I")
+            if type(request.prompt_tokens) is PackedPrompt
+            else _words(request.prompt_tokens, "prompt tokens")
+        )
         scores = _words(request.score_tokens, "score tokens")
         if scores:
             if output_tokens:
@@ -1156,7 +1189,9 @@ def request_fingerprint(request: RequestFrame) -> bytes:
         value = getattr(request, field.name)
         if field.name in _TOKEN_FIELDS:
             digest.update(f"{field.name}:{len(value)}:".encode())
-            digest.update(array.array("I", value))
+            digest.update(
+                value.data if type(value) is PackedPrompt else array.array("I", value)
+            )
         else:
             digest.update(f"{field.name}:{value!r};".encode())
     return digest.digest()

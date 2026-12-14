@@ -25,23 +25,26 @@ inline short2 prefill_int8_coord(ushort lane) {
   return short2(((qid & 2) | (lane & 1)) * 4, (qid & 4) | ((lane >> 1) & 3));
 }
 
-// Four 5-bit codes: the step's nibbles and the fifth bits of chunk byte `b` at slots {0, 4, 1, 5} (or, shifted by
-// two, {2, 6, 3, 7}) moved to bit 4 of each byte.
-inline uint prefill_int8_fifth(uint b) {
-  return ((b & 1u) | ((b & 0x10u) << 4) | ((b & 2u) << 15) | ((b & 0x20u) << 19)) << 4;
+// One byte holds the fifth bits of two steps. Copy its nibbles to bits 0 and 8,
+// ignoring the overlap in bits 4..7. Copies shifted by 2 and 17 now put slots
+// {0, 4, 1, 5} at bit 2 of each byte and slots {2, 6, 3, 7} at bit 4.
+inline uint prefill_int8_fifth(uint b, bool odd) {
+  const uint spread = (b | (b << 4)) * 0x00020004u;
+  return (odd ? spread : spread << 2) & 0x10101010u;
 }
 
-// The same four slots in a 6-bit chunk have two high bits each, at bit offsets
-// {0, 8, 2, 10} of its halfword. Shifting the halfword by four selects {2, 6, 3, 7}.
-inline uint prefill_int8_high2(uint h) {
-  return ((h & 0x0303u) << 4) | ((h & 0x0C0Cu) << 18);
+// Spread a 6-bit chunk's high pairs once for both steps. Shifting by 14 puts pairs 1 and 5 at bits 16 and 24,
+// with the odd step's pairs four bits above the even step's. Neither step reads the overlap at bits 14 and 15.
+inline uint prefill_int8_high2(uint h, bool odd) {
+  const uint spread = h | (h << 14);
+  return (odd ? spread : spread << 4) & 0x30303030u;
 }
 
 // Visit this lane's live output elements in fragment order, including partial row tiles.
-template <class Store>
+template <int RowFrags = kInt8RowFrags, class Store>
 inline void prefill_int8_elements(uint row_base, uint col_base, PrefillInt8Shape p, short2 coord, Store store) {
 #pragma unroll
-  for (int i = 0; i < kInt8RowFrags; ++i)
+  for (int i = 0; i < RowFrags; ++i)
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) {
       const uint row = row_base + coord.y + i * kInt8FragM + ((e & 7) >> 2) * 8;
@@ -51,13 +54,20 @@ inline void prefill_int8_elements(uint row_base, uint col_base, PrefillInt8Shape
     }
 }
 
+// A dense tile reads its own rows. A routed tile can map each row to a token
+// once before the loop over groups of 64, for both codes and scales.
+struct PrefillInt8LinearRows {
+  int operator()(int row) const { return row; }
+};
+
 // A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
 // tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
 // of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS).
-template <uint F, class Store>
+// A final partial expert strip can project its first fragment alone. Keep the tile pitch at 32.
+template <uint F, int RowFrags = kInt8RowFrags, class Store, class InputRow = PrefillInt8LinearRows>
 inline void prefill_int8_project(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, Store store, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              ushort simd_group, float scale = 1.0f) {
+                              ushort simd_group, float scale = 1.0f, InputRow input_row = InputRow()) {
   using namespace mpp::tensor_ops;
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
   constexpr bool kAffine = quant_affine_format(F);
@@ -65,6 +75,7 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
   constexpr int BM = kInt8RowFrags * kInt8FragM, BN = GGUF_TILE_COLUMNS;
   static_assert(BN == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover the column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
+  static_assert(RowFrags == 1 || RowFrags == 2);
   constexpr uint T = QUANT_TILE_ROWS;
   const int K = int(p.input_size), M = int(p.rows), groups = K / GGUF_PREFILL_INT8_GROUP;
   constexpr uint kMetaGroups = kQuantFormats[F].meta_groups;
@@ -85,9 +96,9 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
   auto acc0 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
   auto acc1 = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
 
-  float cf[kInt8RowFrags][kInt8Elements];
+  float cf[RowFrags][kInt8Elements];
 #pragma unroll
-  for (int i = 0; i < kInt8RowFrags; ++i)
+  for (int i = 0; i < RowFrags; ++i)
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) cf[i][e] = 0.0f;
 
@@ -107,19 +118,19 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
   const uint n_run = uint(col_base + coord.x);
   device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * plane_units * T + n_run % T;
   const int m_base = row_base + coord.y;
-  int m_idx[kInt8RowFrags][2];
+  int m_idx[RowFrags][2];
   // Load one lane's consecutive fragment steps together. Scratch views have
   // the alignment of the original scalar code words.
-  using CodeWords __attribute__((aligned(alignof(uint)))) = conditional_t<BITS == 8, uint2, uint4>;
+  using CodeWords __attribute__((aligned(alignof(uint)))) = conditional_t<kAffine, uint4, uint2>;
   constexpr uint group_words = GGUF_PREFILL_INT8_GROUP / sizeof(uint);
-  device const uint *row_ptr[kInt8RowFrags][2];
+  device const uint *row_ptr[RowFrags][2];
 #pragma unroll
-  for (int i = 0; i < kInt8RowFrags; ++i)
+  for (int i = 0; i < RowFrags; ++i)
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-      m_idx[i][r] = min(m_base + i * kInt8FragM + r * 8, M - 1);
+      m_idx[i][r] = input_row(min(m_base + i * kInt8FragM + r * 8, M - 1));
       device const uint *row = reinterpret_cast<device const uint *>(codes + ulong(m_idx[i][r]) * K);
-      row_ptr[i][r] = row + cx * (BITS == 8 ? 2 : 4);
+      row_ptr[i][r] = row + cx * (kAffine ? 4 : 2);
     }
   // An affine format's fold of group g: its int32 sums times s and the scales of the lane's four rows, plus z times
   // their scales times their codes' sums, with the s, z of the lane's two runs of four columns. The tile multiplies
@@ -127,9 +138,9 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
   const auto affine_fold = [&](int g) __attribute__((always_inline)) {
     const uint4 mv0 = *((device const uint4 *)(ml + ulong(g >> kGroupShift) * T));
     const uint4 mv1 = *((device const uint4 *)(ml + ulong(g >> kGroupShift) * T + 16));
-    float2 sa[kInt8RowFrags][2];
+    float2 sa[RowFrags][2];
 #pragma unroll
-    for (int i = 0; i < kInt8RowFrags; ++i)
+    for (int i = 0; i < RowFrags; ++i)
 #pragma unroll
       for (int r = 0; r < 2; ++r)
         sa[i][r] = scales[ulong(g) * p.storage_rows + m_idx[i][r]];
@@ -140,60 +151,58 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
       const float s = float(as_type<bfloat>(ushort(mt & 0xFFFF))), bias = float(as_type<bfloat>(ushort(mt >> 16)));
       const float z = BITS == 8 ? fma(128.0f, s, bias) : bias;
       cf[0][e] = fma(sa[0][r].x * s, float(acc0[e]), fma(z, sa[0][r].y, cf[0][e]));
-      cf[1][e] = fma(sa[1][r].x * s, float(acc1[e]), fma(z, sa[1][r].y, cf[1][e]));
+      if constexpr (RowFrags == 2) cf[1][e] = fma(sa[1][r].x * s, float(acc1[e]), fma(z, sa[1][r].y, cf[1][e]));
     }
   };
 
   if constexpr (BITS == 8) {
-    // Q8_0's planes, which af8g64 keeps its codes in: records of 32 codes, chunk c at bytes 8c .. 8c + 7 (slots
-    // 8c .. 8c + 7). Steps 2h and 2h + 1 of a 64-input group take its 32-group h alone, lane column x its chunk x,
-    // chunk slots {0, 4, 1, 5} in the even step and {2, 6, 3, 7} in the odd one, which the quantizer's order holds at
-    // 32h + 8x + 4 (t & 1) (prefill_int8_position). Q8_0's codes are int8, and each 32-group's int32 sums fold into
-    // fp32 with its half d; af8g64's are unsigned, run as q - 128 (their top bit flipped), and the group's four steps
-    // sum before its affine fold.
-    device const uchar *wq = w0 + record0 * 32 + 8 * cx;
+    // Q8_0 folds each 32-group separately, one chunk per lane column x and two steps per chunk.
+    // AF8 folds once over 64 inputs. As for sub-byte formats, x owns both chunks of the 16 inputs
+    // starting at 16x. All four steps' activation and weight words can each load together.
+    using WeightWords __attribute__((aligned(alignof(uint2)))) = conditional_t<kAffine, uint4, uint2>;
+    constexpr int halves = kAffine ? 1 : 2, steps = kAffine ? 4 : 2;
+    device const uchar *wq = w0 + record0 * 32 + (kAffine ? 16 * (cx & 1) : 8 * cx);
     device const half *mq = (device const half *)(meta) + ulong(n_run / T) * plane_groups32 * T + n_run % T;
     constexpr uint flip = kAffine ? 0x80808080u : 0u;
     for (int g = 0; g < groups; ++g) {
-      float sa[kInt8RowFrags][2];
+      float sa[RowFrags][2];
       if constexpr (!kAffine) {
 #pragma unroll
-        for (int i = 0; i < kInt8RowFrags; ++i)
+        for (int i = 0; i < RowFrags; ++i)
 #pragma unroll
           for (int r = 0; r < 2; ++r)
             sa[i][r] = scales[ulong(g) * p.storage_rows + m_idx[i][r]].x;
       }
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const ulong g32 = ulong(2 * g + h) * T;
-        uint2 av[kInt8RowFrags][2];
+      for (int h = 0; h < halves; ++h) {
+        const ulong g32 = ulong(2 * g + (kAffine ? h32 : h)) * T;
+        CodeWords av[RowFrags][2];
 #pragma unroll
-        for (int i = 0; i < kInt8RowFrags; ++i)
+        for (int i = 0; i < RowFrags; ++i)
 #pragma unroll
           for (int r = 0; r < 2; ++r)
             av[i][r] = *reinterpret_cast<device const CodeWords *>(row_ptr[i][r] + g * group_words + h * 8);
-        uint2 wv[4];
+        WeightWords wv[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q)
-          wv[q] = *((device const uint2 *)(wq + (g32 + (q & 1) * 8 + (q >> 1) * 16) * 32)) ^ flip;
+          wv[q] = *((device const WeightWords *)(wq + (g32 + q * 8) * 32)) ^ flip;
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < steps; ++t) {
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
-            const char4 lo = as_type<char4>(wv[q].x), hi = as_type<char4>(wv[q].y);
-            const int base = (q >> 1) * 8 + (q & 1) * 4;
-            ct_b[base + 0] = t ? lo.z : lo.x; ct_b[base + 1] = t ? hi.z : hi.x;
-            ct_b[base + 2] = t ? lo.w : lo.y; ct_b[base + 3] = t ? hi.w : hi.y;
+            const char4 lo = as_type<char4>(wv[q][t & ~1]), hi = as_type<char4>(wv[q][t | 1]);
+            const int base = q * 4;
+            ct_b[base + 0] = (t & 1) ? lo.z : lo.x; ct_b[base + 1] = (t & 1) ? hi.z : hi.x;
+            ct_b[base + 2] = (t & 1) ? lo.w : lo.y; ct_b[base + 3] = (t & 1) ? hi.w : hi.y;
           }
 #pragma unroll
-          for (int hf = 0; hf < kInt8RowFrags; ++hf) {
+          for (int hf = 0; hf < RowFrags; ++hf) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
               const char4 quad = as_type<char4>(av[hf][r][t]);
               ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
             }
-            // A fold's first step sets its sums: each Q8_0 32-group's, an affine group's first.
-            if (t == 0 && (!kAffine || h == 0)) {
+            if (t == 0) {
               if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
             } else {
               if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
@@ -208,7 +217,7 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
             const int r = (e & 7) >> 2;
             const float d = float((e >> 3) ? d1[e & 3] : d0[e & 3]);
             cf[0][e] = fma(sa[0][r] * d, float(acc0[e]), cf[0][e]);
-            cf[1][e] = fma(sa[1][r] * d, float(acc1[e]), cf[1][e]);
+            if constexpr (RowFrags == 2) cf[1][e] = fma(sa[1][r] * d, float(acc1[e]), cf[1][e]);
           }
         }
       }
@@ -217,9 +226,9 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
   } else {
     for (int g = 0; g < groups; ++g) {
       const ulong g32 = ulong(2 * g + h32) * T;
-      uint4 av[kInt8RowFrags][2];
+      uint4 av[RowFrags][2];
 #pragma unroll
-      for (int i = 0; i < kInt8RowFrags; ++i)
+      for (int i = 0; i < RowFrags; ++i)
 #pragma unroll
         for (int r = 0; r < 2; ++r)
           av[i][r] = *reinterpret_cast<device const CodeWords *>(row_ptr[i][r] + g * group_words);
@@ -237,14 +246,14 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
           uint bits = (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu;
-          if constexpr (BITS == 5) bits |= prefill_int8_fifth((hb[q] >> (8 * (t >> 1) + 2 * (t & 1))) & 0xFFu);
-          if constexpr (BITS == 6) bits |= prefill_int8_high2((hb[q] >> (16 * (t >> 1) + 4 * (t & 1))) & 0xFFFFu);
+          if constexpr (BITS == 5) bits |= prefill_int8_fifth((hb[q] >> (8 * (t >> 1))) & 0xFFu, t & 1);
+          if constexpr (BITS == 6) bits |= prefill_int8_high2((hb[q] >> (16 * (t >> 1))) & 0xFFFFu, t & 1);
           const char4 quad = as_type<char4>(bits);
           const int base = (q >> 1) * 8 + (q & 1) * 4;
           ct_b[base + 0] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
         }
 #pragma unroll
-        for (int hf = 0; hf < kInt8RowFrags; ++hf) {
+        for (int hf = 0; hf < RowFrags; ++hf) {
 #pragma unroll
           for (int r = 0; r < 2; ++r) {
             const char4 quad = as_type<char4>(av[hf][r][t]);
@@ -257,7 +266,7 @@ inline void prefill_int8_project(device const char *codes, device const float2 *
       affine_fold(g);
     }
   }
-  prefill_int8_elements(row_base, col_base, p, coord, [&](int i, int e, ulong o) {
+  prefill_int8_elements<RowFrags>(row_base, col_base, p, coord, [&](int i, int e, ulong o) {
     store(i * kInt8Elements + e, o, cf[i][e] * scale);
   });
 }

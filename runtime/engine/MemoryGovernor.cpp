@@ -430,6 +430,19 @@ bool MemoryGovernor::admitsReplyCheckpoint(uint64_t residentBytes) const {
          !claimWaiting() && !ledger_.largestGrowthUnit() && residentBytes <= roomBytes();
 }
 
+bool MemoryGovernor::admitsPromptMidpoint(uint64_t projectedBytes) const {
+  if (!admitsReplyCheckpoint(projectedBytes) || copyDemand() ||
+      std::ranges::any_of(ledger_.claims(), [](const auto &item) {
+        return item.second.hostRefusedWaiting || item.second.memoryWaitSinceSeconds;
+      }))
+    return false;
+  const auto host = sampleHost();
+  HostRule rule = hostRule_;
+  rule.sample(host, hostSpareReserveBytes_, reservedBytes_ + unseenGrowthBytes(host), systemPressure_,
+              growthUnitBytes_, ledger_.hostRefusedWaitingBytes(), bandWaived_);
+  return rule.admits(ClaimClass::Growth, projectedBytes, false);
+}
+
 bool MemoryGovernor::copyDemand() const noexcept { return ledger_.copyDemand(); }
 
 bool MemoryGovernor::claimWaiting() const noexcept { return ledger_.claimWaiting(); }

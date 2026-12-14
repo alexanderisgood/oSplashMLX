@@ -127,6 +127,29 @@ class MakefileTests(unittest.TestCase):
             self.assertNotEqual(self.make(*arguments).returncode, 0)
             self.assertFalse(stamp.exists())
 
+    def test_launcher_setup_leaves_configuration_checks_to_the_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            recorder = root / "record"
+            recorder.write_text('#!/bin/sh\nprintf "%s\\n" "$2" >> "$0.log"\n')
+            recorder.chmod(0o755)
+            log = root / "record.log"
+            arguments = (
+                f"BUILD_ID_PYTHON={recorder}",
+                f"PYTHON_CANDIDATES={self.interpreter(root)}",
+                f"VENV={root / 'venv'}",
+                "XCRUN=true",
+            )
+            result = self.make("platform-check", "install-environment", *arguments)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(log.exists())
+            for goals in ((), ("all",), ("install-environment", "all")):
+                with self.subTest(goals=goals):
+                    result = self.make("-n", *arguments, *goals)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(log.read_text().splitlines(), ["stale"])
+                    log.unlink()
+
     def test_python_candidates_may_come_from_the_environment(self):
         # As the release job sets them.
         with tempfile.TemporaryDirectory() as directory:

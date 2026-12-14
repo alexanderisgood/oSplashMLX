@@ -37,6 +37,7 @@ import fcntl
 import hashlib
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -80,11 +81,23 @@ def build(models_root: Path, record, files) -> Path:
         _write_durably(stage / "model.json", encoded)
 
     destination = models_root / ".resolved" / hashlib.sha256(encoded).hexdigest()
-    _reuse_or_write(destination, write, verify)
+
+    def check(path):
+        # A well-formed but edited record can still link every source.
+        # The named assembly must contain the record this publish computed.
+        try:
+            actual = models.json_bytes(verify(path))
+        except (ValueError, RecursionError) as error:
+            # JSON accepts escaped lone surrogates that UTF-8 cannot write.
+            raise models.ModelError("invalid resolved model record") from error
+        if actual != encoded:
+            raise models.ModelError("resolved model record has changed")
+
+    _reuse_or_write(destination, write, check, held=is_held)
     return destination
 
 
-def _reuse_or_write(destination, write, check):
+def _reuse_or_write(destination, write, check, *, held=None):
     """Reuse the entry at destination if check passes; else write it with
     write(stage) into a staging folder beside it, published by one rename and
     checked again. Call it under the installation lock, which serializes the
@@ -94,6 +107,12 @@ def _reuse_or_write(destination, write, check):
             check(destination)
             return
         except (models.ModelError, OSError) as error:
+            # The installation lock excludes new holders. Replacing a
+            # held model.json would strand the server's lock on its old inode.
+            if held is not None and held(destination):
+                raise models.ModelError(
+                    f"cannot rebuild damaged model {destination} while in use"
+                ) from error
             print(f"Rebuilding the damaged {destination}: {error}", flush=True)
             shutil.rmtree(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -116,13 +135,21 @@ def _write_durably(path, data):
         os.fsync(stream.fileno())
 
 
-def file_record(path: Path, recorded=None):
+def file_record(path: Path, recorded=None, *, cancelled=None, read_ahead=False):
     """What model.json records of a linked file: its path, size and times,
     which verify compares on every start, and its content digest, which
     verify(full=True) recomputes (_digest_of). recorded, the record an
     earlier assembly keeps of the file, gives the digest without reading the
     file while it keeps the path, size and times recorded, as verify trusts
     them to."""
+    record = file_metadata(path, recorded)
+    if "digest" not in record:
+        record["digest"] = _digest(path, cancelled, read_ahead)
+    return record
+
+
+def file_metadata(path: Path, recorded=None):
+    """The current file record, omitting a digest that would require a read."""
     stat = path.stat()
     record = {
         "path": str(path.absolute()),
@@ -131,11 +158,72 @@ def file_record(path: Path, recorded=None):
         "ctime_ns": stat.st_ctime_ns,
     }
     if recorded and all(recorded[key] == value for key, value in record.items()):
-        return record | {"digest": recorded["digest"]}
-    return record | {"digest": _digest(path)}
+        record["digest"] = recorded["digest"]
+    return record
 
 
-def _digest(path):
+class _ShardDigest:
+    """A parallel reader checks for cancellation at each block."""
+
+    def __init__(self, cancelled):
+        self.cancelled = cancelled
+        self.digest = hashlib.sha256()
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise InterruptedError("shard digest cancelled")
+
+    def update(self, block):
+        self.check()
+        self.digest.update(block)
+
+    def hexdigest(self):
+        return self.digest.hexdigest()
+
+
+def _read_ahead(stream, digest):
+    """Hash a large shard without filling the file cache. Return False
+    only if setup failed before reading any bytes."""
+    import mmap
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    def read(buffer):
+        digest.check()
+        count = stream.readinto(buffer)
+        if count is None:
+            raise BlockingIOError("shard read would block")
+        return count
+
+    digest.check()
+    with ExitStack() as resources:
+        # Two page-aligned, private 4 MiB buffers per shard. Join the reader
+        # before releasing either buffer, even if a digest is interrupted.
+        def buffer():
+            mapping = mmap.mmap(-1, 4 << 20, access=mmap.ACCESS_COPY)
+            return resources.enter_context(mapping)
+
+        try:
+            current, spare = buffer(), buffer()
+            reader = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+            # A failed thread start can leave work queued. Make its first
+            # job the cache hint alone so the file position cannot change.
+            reader.submit(fcntl.fcntl, stream.fileno(), fcntl.F_NOCACHE, 1).result()
+        except (MemoryError, OSError, RuntimeError):
+            return False
+
+        count = read(current)
+        while count:
+            following = reader.submit(read, spare)
+            with memoryview(current)[:count] as block:
+                digest.update(block)
+            count = following.result()
+            current, spare = spare, current
+        digest.check()
+        return True
+
+
+def _digest(path, cancelled=None, read_ahead=False):
     """A Hub cache file's name in blobs/: the digest the Hub publishes for it,
     the Git blob SHA-1 of a small file (40 hex digits) or the SHA-256 of an
     LFS file (64). Any other file's SHA-256."""
@@ -144,7 +232,19 @@ def _digest(path):
         models.is_hex_digest(blob.name, 40) or models.is_hex_digest(blob.name, 64)
     ):
         return blob.name
-    return models.sha256(path)
+    if cancelled is None:
+        return models.sha256(path)
+    digest = _ShardDigest(cancelled)
+    if (
+        not read_ahead
+        or sys.platform != "darwin"
+        or getattr(fcntl, "F_NOCACHE", None) is None
+    ):
+        return models.hash_file(path, digest)
+    with models.open_regular_file(path, "rb", buffering=0) as stream:
+        if _read_ahead(stream, digest):
+            return digest.hexdigest()
+        return hashlib.file_digest(stream, lambda: digest).hexdigest()
 
 
 def _digest_of(path, digest):
@@ -396,8 +496,12 @@ def hold(path: Path):
     try:
         with models.installation_lock(models_root):
             assembly = path.resolve(strict=True)
-            record = (assembly / "model.json").open("rb")
-            fcntl.flock(record, fcntl.LOCK_SH)
+            record = models.open_regular_file(assembly / "model.json", "rb")
+            try:
+                fcntl.flock(record, fcntl.LOCK_SH)
+            except BaseException:
+                record.close()
+                raise
     except (FileNotFoundError, NotADirectoryError) as error:
         raise models.ModelError(
             f"{path} names no model Splash prepared: prepare the model again"
@@ -412,7 +516,7 @@ def hold(path: Path):
 def is_held(assembly: Path) -> bool:
     """Whether a server holds the assembly (hold)."""
     try:
-        with (assembly / "model.json").open("rb") as record:
+        with models.open_regular_file(assembly / "model.json", "rb") as record:
             fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
@@ -480,7 +584,7 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     for stage in _directories(models_root.glob(f"*/{models.LINK_STAGING}*")):
         with models.freeing():
             shutil.rmtree(stage)
-    if not known:
+    if not known or not (deleted or replaced):
         return 0
     owners = {hub.pin_owner(path) for path in (*links, *remaining)}
     # A failure to tell the files kept apart frees none of them. What a

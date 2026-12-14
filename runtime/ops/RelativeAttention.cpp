@@ -172,7 +172,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   const std::string window = variant.windowTokens ? "_w" + std::to_string(variant.windowTokens) : "";
-  const bool int8Queries = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+  const bool int8Queries = int8Activations != Int8Activations::Off && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
   const std::string format = int8Queries ? std::string("q8q") : kernelFormat(layout);
   if (decode) {

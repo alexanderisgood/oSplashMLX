@@ -1214,6 +1214,126 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result.stdout, "{'data': []}\n", result.stderr)
         self.assertEqual(requests, [(port, "/v1/models", "Bearer test-key")])
 
+    def test_qwen4_profile_keeps_relative_paths_in_the_callers_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            checkout = root / "my checkout"
+            script = checkout / "dev/serve-qwen4"
+            script.parent.mkdir(parents=True)
+            script.write_bytes((launcher.ROOT / "dev/serve-qwen4").read_bytes())
+            script.chmod(0o755)
+            # Record the invocation without building or launching the server.
+            wrapper = checkout / "splash"
+            wrapper.write_text(
+                '#!/bin/sh\npwd -P\nprintf "%s\\n" "$SPLASH_PORT" "$@"\n'
+            )
+            wrapper.chmod(0o755)
+            # A relative symlink reached through an absolute symlink must
+            # still select this checkout without changing the working directory.
+            (root / "bin").mkdir()
+            (root / "bin/profile").symlink_to("../my checkout/dev/serve-qwen4")
+            (root / "serve-qwen4").symlink_to(root / "bin/profile")
+            outputs = []
+            for command in (script, root / "serve-qwen4"):
+                result = subprocess.run(
+                    [command, "--verify-rows", "all"],
+                    cwd=root,
+                    env={
+                        "HOME": str(root),
+                        "PATH": os.defpath,
+                        "SPLASH_MODEL_DIR": "my model",
+                        "SPLASH_DRAFT_DIR": "my draft",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append(result.stdout)
+            self.assertEqual(*outputs)
+            cwd, port, *arguments = result.stdout.splitlines()
+            self.assertEqual(cwd, str(root))
+            self.assertEqual(port, "18080")
+            self.assertNotIn("--port", arguments)
+            self.assertEqual(arguments[:3], ["serve", "--offline", "--language-only"])
+            self.assertEqual(arguments[arguments.index("--model-dir") + 1], "my model")
+            self.assertEqual(
+                arguments[arguments.index("--draft-model") + 1], "my draft"
+            )
+            self.assertEqual(arguments[-2:], ["--verify-rows", "all"])
+            # A CLI override takes precedence even when the inherited value
+            # is invalid. Only the launcher should interpret that variable.
+            result = subprocess.run(
+                [script, "--port", "18081"],
+                cwd=root,
+                env={"HOME": str(root), "PATH": os.defpath, "SPLASH_PORT": "invalid"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            _, port, *arguments = result.stdout.splitlines()
+            self.assertEqual(port, "invalid")
+            self.assertEqual(arguments.count("--port"), 1)
+            self.assertEqual(arguments[-2:], ["--port", "18081"])
+
+            # Carry the wrapper's defaults and resource overrides through
+            # both parsers, without reading a checkpoint or binding a port.
+            target = "mlx-community/Qwen4-35B-A3B-oQ5e-mtp"
+            draft = root / ".omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2"
+            draft.mkdir(parents=True)
+
+            def profile(*options):
+                output = subprocess.run(
+                    [script, *options],
+                    cwd=root,
+                    env={"HOME": str(root), "PATH": os.defpath},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                _, port, *arguments = output.stdout.splitlines()
+                with mock.patch.dict(os.environ, {"SPLASH_PORT": port}):
+                    parsed = launcher.parse_args(arguments)
+                self.assertEqual(parsed.draft_model, str(draft))
+                self.assertEqual(parsed.model_dir, str(root / ".omlx/models" / target))
+                command, _ = launcher._server(parsed, root, root / "serve.json")
+                return api.parse_args(server_arguments(command))
+
+            default = profile()
+            self.assertEqual((default.host, default.port), ("127.0.0.1", 18080))
+            self.assertEqual(default.model, target)
+            self.assertEqual(default.served_model_name, ["qwen4"])
+            self.assertEqual(default.max_concurrent_requests, 4)
+            self.assertEqual(default.verify_rows, "auto")
+            self.assertIsNone(default.activations)
+            self.assertIsNone(default.expert_memory)
+            self.assertIsNone(default.ple_memory)
+            self.assertEqual(
+                serve_options.engine_argv(default)[:3],
+                [str(72 * 1024), str(30 * 1024**3), "0"],
+            )
+            small = profile(
+                "--max-memory",
+                "22G",
+                "--expert-memory",
+                "12G",
+                "--ple-memory",
+                "56M",
+                "--activations",
+                "auto-streamed",
+                "--verify-rows",
+                "all",
+            )
+            native = serve_options.engine_argv(small)
+            self.assertEqual(native[:3], [str(72 * 1024), str(22 * 1024**3), "0"])
+            flags = dict(zip(native[3::2], native[4::2], strict=True))
+            self.assertEqual(flags["--expert-memory"], str(12 * 1024**3))
+            self.assertEqual(flags["--ple-memory"], str(56 * 1024**2))
+            self.assertEqual(flags["--activations"], "auto-streamed")
+            self.assertEqual(flags["--verify-rows"], "all")
+
     def test_source_script_runs_its_checkout_launcher_through_links(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

@@ -698,6 +698,34 @@ void testHeaderFailures() {
           "native frame parser used after it failed", "a failed parser consumed more bytes");
 }
 
+// A correlation id can be zero. Each id takes exactly eight bytes, even
+// when the caller supplies a frame without going through the parser.
+void testIdFrames() {
+  constexpr std::string_view test = "single id frames";
+  const std::array<ClientMessage, 4> messages{
+      CancelFrame{0xfedcba9876543210ULL}, StopFrame{0x8000000000000000ULL},
+      StatusRequestFrame{0}, ReleaseRequestFrame{0}};
+  for (const ClientMessage &message : messages) {
+    const auto wire = peer::serialize(message);
+    const auto decoded = decodeClient(wire, kLimits);
+    CHECK(test, decoded && *decoded.value == message);
+    for (size_t length : {7U, 9U}) {
+      const auto code = length < 8 ? IssueCode::InvalidPayloadLength : IssueCode::FrameTooLarge;
+      auto header = wire;
+      header.resize(kFrameHeaderBytes);
+      storeU64(header, 8, length);
+      const auto issue = parserIssue(header, kLimits);
+      CHECK(test, issue.failureClass == FailureClass::ProtocolFatal && issue.code == code);
+
+      Frame frame = singleFrame(wire, kLimits);
+      frame.payload.resize(length);
+      const auto direct = decodeFrame(std::move(frame), kLimits);
+      CHECK(test, direct.issue && direct.issue->failureClass == FailureClass::ProtocolFatal &&
+                      direct.issue->code == code);
+    }
+  }
+}
+
 void testTruncationAtEveryBoundary() {
   constexpr std::string_view test = "truncation boundaries";
   const std::vector<uint8_t> wire = peer::serialize(exampleRequest());
@@ -761,6 +789,14 @@ void testMalformedPayloadClassification() {
   auto shortScores = peer::serialize(exampleScoreRequest());
   storeU32(shortScores, kFrameHeaderBytes + request_offset::scoreCount, 2);
   expect(shortScores, IssueCode::InvalidPayloadLength);
+
+  // The outer frame is complete but the last prompt word is short.
+  RequestFrame prompt = exampleRequest();
+  prompt.thinkingBudget.reset();
+  auto shortPrompt = peer::serialize(prompt);
+  shortPrompt.pop_back();
+  storeU64(shortPrompt, 8, shortPrompt.size() - kFrameHeaderBytes);
+  expect(shortPrompt, IssueCode::InvalidPayloadLength);
 
   auto zeroDeadline = valid;
   storeU64(zeroDeadline, kFrameHeaderBytes + request_offset::absoluteDeadline,
@@ -1200,6 +1236,18 @@ void testUnnamedRequestFailuresAreFatal() {
   const auto fits = decodeClient(peer::serialize(MaskResponseFrame{91, 7, {1}, {0, 5, 1, 6}}), oneToken);
   const std::vector<uint32_t> forced{0, 5, 1, 6};
   CHECK(test, fits && std::get<MaskResponseFrame>(*fits.value).forcedTokens == forced);
+
+  // Even the largest simulation limit admits a short mask response.
+  // The configured frame limit still applies before payload allocation.
+  ProtocolLimits large;
+  large.maxSimulationTokens = std::numeric_limits<uint32_t>::max();
+  CHECK(test, !validateLimits(large));
+  auto wire = peer::serialize(MaskResponseFrame{91, 7, {1}, forced});
+  const auto decoded = decodeClient(wire, large);
+  CHECK(test, decoded && std::get<MaskResponseFrame>(*decoded.value).forcedTokens == forced);
+  wire.resize(kFrameHeaderBytes);
+  storeU64(wire, 8, large.maxFramePayloadBytes + 1);
+  CHECK(test, parserIssue(wire, large).code == IssueCode::FrameTooLarge);
 }
 
 void testInvalidLimitsAndOuterTruncation() {
@@ -1301,6 +1349,7 @@ int main(int argc, char **argv) {
     testLargeIncrementalFrameHasNoGeometricCapacitySlack();
     testImagePixelsMoveOutOfThePayload();
     testHeaderFailures();
+    testIdFrames();
     testTruncationAtEveryBoundary();
     testMalformedPayloadClassification();
     testPromptAndImageSpanRejections();

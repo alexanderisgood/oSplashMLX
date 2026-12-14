@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -1442,6 +1443,56 @@ void addressTables(const std::string &metallibPath) {
     std::cout << "PASS address tables\n";
 }
 
+// After a failed validation and a pipeline warmup, submission still keeps
+// all three allocations until wait(), even if the graph goes away first.
+void ticketKeepsSubmittedBuffers(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    uint64_t submitted = 0;
+    CommandTicket ticket;
+    {
+        const MetalBuffer bound = sharedBuffer(backend, 8);
+        const MetalBuffer listed = sharedBuffer(backend, 8);
+        const MetalBuffer grid = sharedBuffer(backend, 3 * sizeof(uint32_t));
+        submitted = backend.memoryStats().allocatedBytes;
+        std::fill_n(static_cast<uint32_t *>(grid.contents()), 3, 1u);
+        auto table = std::make_shared<std::vector<MetalBuffer>>(1, listed);
+        CommandGraph graph;
+        const uint32_t params[] = {0, 0};
+        for (uint32_t offset : {0u, 4u}) {
+            graph.add("address_table_check_u32", {backend.view(bound, offset, 4)}, params,
+                      {1, 1, 1}, {grid, 0}, {1, 1, 1});
+            graph.addresses(table);
+        }
+        auto invalid = graph.dispatches().back();
+        invalid.indirectThreadgroups.offsetBytes = 4;
+        const std::array rejected{graph.dispatches().front(), invalid};
+        rejects([&] { (void)backend.submitCommandAsync(rejected); }, "reads its grid outside",
+                "a command with a short grid was accepted");
+        backend.preparePipelines(graph.dispatches());
+        ticket = backend.submitCommandAsync(graph.dispatches());
+    }
+    require(backend.memoryStats().allocatedBytes == submitted, "a ticket dropped a submitted buffer before wait");
+    (void)ticket.wait();
+    require(backend.memoryStats().allocatedBytes == before, "a ticket kept a submitted buffer after wait");
+
+    // A streamed decode captures scratch views in host work. A caller can
+    // keep the ticket for timing after releasing the runtime arenas.
+    {
+        const auto scratch = sharedBuffer(backend, sizeof(uint32_t));
+        *static_cast<uint32_t *>(scratch.contents()) = 0;
+        const uint32_t one = 1;
+        const std::array dispatches{addition(scratch, one, one), addition(scratch, one, one)};
+        const std::array steps{EventStep{1, {}, 0, EventStep::Kind::Host, [scratch] {
+            *static_cast<uint32_t *>(scratch.contents()) += 1;
+        }}};
+        ticket = backend.submitCommandAsync(Command{dispatches, steps});
+    }
+    (void)ticket.wait();
+    require(backend.memoryStats().allocatedBytes == before,
+            "a consumed ticket kept an arena alive through its host work");
+}
+
 // A kernel may follow an address to the entries of the table it names
 // (setTableReach), so what an encoder makes resident brings what it reaches:
 // a bound table brings what its bytes reach and in turn what the bytes they
@@ -2716,6 +2767,145 @@ void failBeforeFirstHostStep(id command, SEL selector, id<MTLSharedEvent> event,
     }];
 }
 
+// An omitted pair has no intermediate addition, host callback, spin
+// or timing. A later real signal must still reach the runner.
+void conditionalHostRounds(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    const MetalBuffer main = sharedBuffer(backend, sizeof(uint32_t));
+    const MetalBuffer beside = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(main.contents());
+    auto *side = static_cast<volatile uint32_t *>(beside.contents());
+    const uint32_t count = 1, one = 1, ten = 10, hundred = 100;
+    const std::vector<ComputeDispatch> dispatches{addition(main, count, one), addition(beside, count, one),
+                                                   addition(main, count, ten), addition(main, count, hundred),
+                                                   addition(main, count, one)};
+    for (auto gpu : {HostStepGpu::Idle, HostStepGpu::Awake}) {
+        bool omit = false;
+        uint32_t calls = 0, decisions = 0, starts = 0, reports = 0;
+        const auto timed = [&](const HostStepTiming &) { ++reports; };
+        const auto then = [&] { ++starts; };
+        std::vector<EventStep> steps{
+            {1, {}, 0, EventStep::Kind::Host, [&] {
+                 require(*value == 1, "the initial GPU result was unavailable");
+                 *value = 2;
+                 ++calls;
+             }, timed, gpu, then},
+            {3, {}, 0, EventStep::Kind::Host, [&] {
+                 require(*value == 12 && !omit && starts == 1, "an intermediate repack ran out of order");
+                 *value = 13;
+                 ++calls;
+             }, timed, gpu, then},
+            {4, {}, 0, EventStep::Kind::Host, [&] {
+                 require(*value == (omit ? 102u : 113u) && starts == (omit ? 1u : 2u),
+                         "a round was lost or duplicated");
+                 ++calls;
+             }, timed, gpu}};
+        steps.front().beside = 1;
+        steps.front().writes = {main};
+        steps.front().omitNext = [&] { ++decisions; return omit; };
+        for (bool skip : {true, false, true, true, false}) {
+            omit = skip;
+            calls = decisions = starts = reports = 0;
+            *value = 0;
+            *side = 0;
+            (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+            require(*side == 1 && *value == (omit ? 103u : 114u) && decisions == 1 &&
+                        calls == (omit ? 2u : 3u) && reports == calls,
+                    "a conditional host pair lost work, ordering or timing");
+        }
+        // A prediction immediately before a load has the same boundary as
+        // the load's host step. Snapshot that dispatch before its result
+        // changes and before the independent work starts.
+        for (bool every : {false, true}) {
+            omit = false;
+            calls = decisions = starts = reports = 0;
+            *value = 0;
+            *side = 0;
+            if (every) BackendInstrumentation::snapshotEvery(backend, "test_add_u32", 0);
+            else BackendInstrumentation::snapshotAfter(backend, "test_add_u32", {0});
+            // A snapshot still rejects a malformed pair. The next valid
+            // submission must see the same armed snapshot.
+            steps[1].beside = 1;
+            rejects([&] { (void)backend.submitCommandAsync(Command{dispatches, steps}); }, "a conditional round",
+                    "a snapshot hid a malformed conditional pair");
+            steps[1].beside = 0;
+            (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+            const auto word = [](const std::vector<uint8_t> &bytes) {
+                uint32_t result;
+                require(bytes.size() >= sizeof(result), "a snapshot missed its buffer");
+                std::memcpy(&result, bytes.data(), sizeof(result));
+                return result;
+            };
+            if (every) {
+                BackendInstrumentation::snapshotEvery(backend, {}, 0);
+                const auto copies = BackendInstrumentation::takeSnapshots(backend);
+                require(copies.size() == dispatches.size() && word(copies[0].buffer) == 1 &&
+                            word(copies[2].buffer) == 12, "snapshots observed a later host write");
+            } else {
+                const auto copies = BackendInstrumentation::takeSnapshot(backend);
+                require(copies.size() == 1 && word(copies[0]) == 1, "a snapshot observed a later host write");
+            }
+            require(*value == 114 && *side == 1 && !decisions && calls == 3 && reports == 3,
+                    "a snapshot lost the full conditional path");
+
+            // The first verified grouping can be inside the dispatches
+            // beside a PLE load. The following dispatch reuses its buffer.
+            *value = 0;
+            EventStep stage{0, {}, 0, EventStep::Kind::Host, [] {}, {}, gpu};
+            stage.beside = 2;
+            const std::array visits{addition(main, count, one), addition(main, count, ten),
+                                    addition(main, count, hundred)};
+            if (every) BackendInstrumentation::snapshotEvery(backend, "test_add_u32", 0);
+            else BackendInstrumentation::snapshotAfter(backend, "test_add_u32", {0});
+            stage.writes = {main};
+            rejects([&] { (void)backend.submitCommandAsync(Command{visits, {&stage, 1}}); }, "uses a 128-byte line",
+                    "a snapshot hid a dispatch beside a host write to its buffer");
+            stage.writes.clear();
+            if (!every) {
+                const auto scratch = backend.allocateBuffer(sizeof(uint32_t), BufferStorage::Private, "snapshot");
+                const std::array hidden{addition(scratch, count, one), addition(main, count, ten)};
+                rejects([&] { (void)backend.submitCommandAsync(Command{hidden, {&stage, 1}}); },
+                        "not host-visible", "a one-shot snapshot accepted a private buffer beside a host step");
+            }
+            (void)backend.submitCommandAsync(Command{visits, {&stage, 1}}).wait();
+            if (every) {
+                BackendInstrumentation::snapshotEvery(backend, {}, 0);
+                const auto copies = BackendInstrumentation::takeSnapshots(backend);
+                require(copies.size() == 3 && word(copies[0].buffer) == 1 && word(copies[1].buffer) == 11 &&
+                            word(copies[2].buffer) == 111, "snapshots missed a dispatch beside a load");
+            } else {
+                const auto copies = BackendInstrumentation::takeSnapshot(backend);
+                require(copies.size() == 1 && word(copies[0]) == 1, "a snapshot missed a dispatch beside a load");
+            }
+            require(*value == 111, "a snapshot changed the dispatches beside a load");
+        }
+        steps[1].beside = 1;
+        rejects([&] { (void)backend.submitCommandAsync(Command{dispatches, steps}); }, "a conditional round",
+                "the runner accepted a second round with independent work");
+    }
+    // Hold enough consumed tickets to exhaust the 512-buffer queue
+    // if an omitted buffer still owns its slot after completion.
+    *value = 0;
+    const std::vector<ComputeDispatch> many(257, addition(main, count, one));
+    std::vector<EventStep> pairs;
+    for (uint32_t i = 0; i < 128; ++i) {
+        pairs.push_back({i * 2 + 1, {}, 0, EventStep::Kind::Host, [] {}});
+        pairs.back().omitNext = [] { return true; };
+        pairs.push_back({i * 2 + 2, {}, 0, EventStep::Kind::Host, [] { fail("an omitted host step ran"); }});
+    }
+    std::vector<CommandTicket> retained;
+    auto run = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 5; ++i) {
+            retained.emplace_back(backend.submitCommandAsync(Command{many, pairs}));
+            (void)retained.back().wait();
+        }
+    });
+    require(run.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
+            "consumed tickets held the command queue full");
+    run.get();
+    require(*value == 5 * 129, "back-to-back omitted rounds committed an extra dispatch");
+}
+
 // A command runs none of its host steps after one that threw or did not run
 // (the buffer before it failed): a later step may build on an earlier one, as
 // an expert load's later rounds build on its first. The command fails with
@@ -2724,8 +2914,12 @@ void failBeforeFirstHostStep(id command, SEL selector, id<MTLSharedEvent> event,
 // awake step whose buffer failed without its signal still ends, so the
 // command fails at once, not when Metal times the spin's wait out (5 s).
 void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
-    for (const auto [gpu, fault] : {std::pair{HostStepGpu::Idle, false}, std::pair{HostStepGpu::Idle, true},
-                                    std::pair{HostStepGpu::Awake, false}, std::pair{HostStepGpu::Awake, true}}) {
+    // In a split decode the runner can block on the first step with
+    // independent work beside it. Its missing signal must still end the wait.
+    for (const auto &[gpu, fault, split] :
+         {std::tuple{HostStepGpu::Idle, false, false}, std::tuple{HostStepGpu::Idle, true, false},
+          std::tuple{HostStepGpu::Awake, false, false}, std::tuple{HostStepGpu::Awake, true, false},
+          std::tuple{HostStepGpu::Idle, true, true}, std::tuple{HostStepGpu::Awake, true, true}}) {
         MetalBackend backend(metallibPath);
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         auto *value = static_cast<volatile uint32_t *>(buffer.contents());
@@ -2733,7 +2927,7 @@ void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
         const uint32_t count = 1, one = 1;
         const std::vector<ComputeDispatch> dispatches(3, addition(buffer, count, one));
         bool first = false, second = false;
-        const std::vector<EventStep> steps{
+        std::vector<EventStep> steps{
             {1, {}, 0, EventStep::Kind::Host,
              [&] {
                  first = true;
@@ -2742,6 +2936,7 @@ void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
              },
              {}, gpu},
             {2, {}, 0, EventStep::Kind::Host, [&] { second = true; }, {}, gpu}};
+        if (!split) steps.front().omitNext = [&] { second = true; return true; };
         id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
         std::string error;
         double seconds = 0.0;
@@ -2756,7 +2951,13 @@ void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
             failFirstHostStep = fault;
             const auto start = std::chrono::steady_clock::now();
             try {
-                (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+                if (split) {
+                    steps.front().beside = 1;
+                    const Command draft{std::span(dispatches).first(1), {}};
+                    (void)backend.submitCommandPartsAsync(draft, [&] { return Command{dispatches, steps}; }).wait();
+                } else {
+                    (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+                }
             } catch (const MetalBackendError &caught) {
                 error = caught.what();
             }
@@ -2773,8 +2974,8 @@ void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
             fault ? error.find("host steps:") == std::string::npos
                   : at != std::string::npos && std::stod(error.substr(at + named.size())) >= 0.05 &&
                         error.find(" s, step 1", at) != std::string::npos;
-        require(error.find(expected) != std::string::npos && accounted && first != fault && !second && *value == 3 &&
-                    seconds < 2.0,
+        require(error.find(expected) != std::string::npos && accounted && first != fault && !second &&
+                    *value == (split ? 4u : 3u) && seconds < 2.0,
                 std::string(fault ? "a command whose buffer failed before its first host step"
                                   : "a command whose first host step threw") +
                     (gpu == HostStepGpu::Awake ? ", awake," : ", plain,") + " ran its second step (" +
@@ -2822,6 +3023,22 @@ void hostStepBesideDispatches(const std::string &metallibPath) {
                     "see the step");
         require(BackendInstrumentation::lastCommandBuffers(backend) == (awake ? 4u : 3u),
                 "a host step with beside dispatches took other than one more command buffer");
+        // A split decode has a committed draft in front of its first host
+        // step. Hold the second part on a signal until submission returns.
+        // The runner must observe the signal and both writes in order.
+        *value = 0;
+        *besideValue = 0;
+        sawBeside = false;
+        before = 0;
+        const SharedEvent hold = backend.newSharedEvent();
+        const std::vector<EventStep> held{{0, hold, 1, EventStep::Kind::Wait}, step};
+        const Command first{std::span(dispatches).first(1), {}};
+        CommandTicket split = backend.submitCommandPartsAsync(first, [&] { return Command{dispatches, held}; });
+        const bool early = split.ready();
+        hold.signal(1);
+        (void)split.wait();
+        require(!early && sawBeside && before == 2 && *value == 1003 && *besideValue == 1,
+                "a split command lost the ordering of a host step with beside dispatches");
     }
     CommandGraph graph;
     graph.add("test_add_u32", {buffer}, {1, 1, 1}, {1, 1, 1});
@@ -2860,6 +3077,58 @@ void hostStepBesideDispatches(const std::string &metallibPath) {
             "CommandGraph::hostBeside did not end its beside dispatches at joinHost or the next event step");
     require(backend.healthy(), "beside dispatches marked the backend unhealthy");
     std::cout << "PASS a host step's beside dispatches run while its work runs\n";
+}
+
+// The graph goes away as soon as the command is submitted. The runner
+// owns its timing hint. Each beside dispatch and host step reads the
+// previous GPU result. The next GPU copy consumes the host's write.
+void consecutiveAwakeLoads(const std::string &metallibPath) {
+    for (bool fault : {false, true}) {
+        MetalBackend backend(metallibPath);
+        const auto word = [&] { return sharedBuffer(backend, sizeof(uint32_t)); };
+        const auto source = word(), output = word(), beside = word(), finalCopy = word();
+        *static_cast<uint32_t *>(source.contents()) = 1;
+        const auto seen = std::make_shared<std::array<uint32_t, 3>>();
+        const auto submit = [&] {
+            CommandGraph graph;
+            const auto copy = [&](const MetalBuffer &from, const MetalBuffer &to) {
+                graph.add("test_copy_u32", {from, to}, 1u, {1, 1, 1}, {1, 1, 1});
+            };
+            copy(source, output);
+            for (size_t i = 0; i < seen->size(); ++i) {
+                graph.host(
+                    [seen, source, output, fault, i] {
+                        (*seen)[i] = *static_cast<const uint32_t *>(output.contents());
+                        if (fault && i == 1) throw std::runtime_error("second load failed");
+                        *static_cast<uint32_t *>(source.contents()) = (*seen)[i] + 1;
+                    },
+                    {}, HostStepGpu::Awake, {}, [&] { copy(output, beside); }, {source}, true);
+                copy(source, output);
+            }
+            copy(beside, finalCopy);
+            const auto steps = graph.command().events;
+            require(steps.size() == 3 && std::ranges::all_of(steps, [](const EventStep &step) {
+                        return step.waitForSignal && step.gpu == HostStepGpu::Awake && step.beside == 1;
+                    }),
+                    "graph lost an awake load or its wait hint");
+            return backend.submitCommandAsync(graph.command());
+        };
+        std::string error;
+        try {
+            (void)submit().wait();
+        } catch (const MetalBackendError &caught) {
+            error = caught.what();
+        }
+        require(fault ? error.find("host step failed: second load failed") != std::string::npos : error.empty(),
+                "an awake load lost its command outcome: " + error);
+        require(*seen == std::array<uint32_t, 3>{1, 2, fault ? 0u : 3u} &&
+                    *static_cast<const uint32_t *>(output.contents()) == (fault ? 2u : 4u) &&
+                    *static_cast<const uint32_t *>(finalCopy.contents()) == (fault ? 2u : 3u),
+                "adjacent loads ran out of order or after failure");
+        require(BackendInstrumentation::lastCommandBuffers(backend) == 10,
+                "a wait hint changed the command's buffer count");
+    }
+    std::cout << "PASS consecutive awake loads keep ordering and failure propagation\n";
 }
 
 // A command whose host step's beside dispatches use a 128-byte line of a
@@ -3612,6 +3881,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"failedBufferStillSignals", [] { failedBufferStillSignals(metallib); }},
         {"firstCommandWithAnAwakeHostStep", [] { (void)firstCommandWithAnAwakeHostStep(metallib); }},
         {"hostSteps", [] { (void)hostSteps(metallib); }},
+        {"conditionalHostRounds", [] { conditionalHostRounds(metallib); }},
         {"hostStepSpinFallsBack", [] { hostStepSpinFallsBack(metallib); }},
         {"hostStepSpinEndedEarlyDecidesNothing", [] { hostStepSpinEndedEarlyDecidesNothing(metallib); }},
         {"pipelinesCreatedWhileServingAreCounted", [] { pipelinesCreatedWhileServingAreCounted(metallib); }},
@@ -3624,6 +3894,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"failedCommandRunsNoLaterHostStep", [] { failedCommandRunsNoLaterHostStep(metallib); }},
         {"hostStepThen", [] { hostStepThen(metallib); }},
         {"hostStepBesideDispatches", [] { hostStepBesideDispatches(metallib); }},
+        {"consecutiveAwakeLoads", [] { consecutiveAwakeLoads(metallib); }},
         {"besideDispatchesUseNoLineTheStepWrites", [] { besideDispatchesUseNoLineTheStepWrites(metallib); }},
         {"failedBesideBufferSkipsLaterSteps", [] { failedBesideBufferSkipsLaterSteps(metallib); }},
         {"hostStepAfterALongWait", [] { (void)hostStepAfterALongWait(metallib); }},
@@ -3636,6 +3907,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"residencyReturnsRemovedBuffers", [] { residencyReturnsRemovedBuffers(metallib); }},
         {"buffersReachedThroughTables", [] { buffersReachedThroughTables(metallib); }},
         {"addressTables", [] { addressTables(metallib); }},
+        {"ticketKeepsSubmittedBuffers", [] { ticketKeepsSubmittedBuffers(metallib); }},
         {"tablesBringWhatTheyReach", [] { tablesBringWhatTheyReach(metallib); }},
         {"encodersDeclareEachUseOnce", [] { encodersDeclareEachUseOnce(metallib); }},
         {"run", [] { run(metallib); }},

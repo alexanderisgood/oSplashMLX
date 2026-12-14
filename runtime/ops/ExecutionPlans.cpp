@@ -20,7 +20,8 @@ ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations
     : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
       draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
-      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}
+      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
+      gdnPrefillScan_(GDN::supportedPrefillScan(device.gpuClass(), GDN::configuredPrefillScan())) {}
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
                                                    std::span<const AttentionVariant> paged,
@@ -55,8 +56,9 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
     paths.push_back("rotated PQ2_0 projections in " +
                     (decode && prefill ? "decode and " + shortChunks : decode ? std::string("decode") : shortChunks));
   if (queries) paths.push_back("attention queries over long histories");
-  if (paths.empty()) return "auto, bf16 throughout for this model on this GPU";
-  std::string description = "auto, int8 in ";
+  std::string description(activationsName(linear_.int8Activations()));
+  if (paths.empty()) return description + ", bf16 throughout for this model on this GPU";
+  description += ", int8 in ";
   for (size_t index = 0; index < paths.size(); ++index)
     description += (index == 0 ? "" : index + 1 == paths.size() ? " and " : ", ") + paths[index];
   return description;

@@ -26,7 +26,8 @@ class Qwen4ExpTarget final : public QwenTarget {
 public:
   // A target whose prefill commands run up to `prefillChunks` chunks.
   Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
-                 const ops::ExecutionPlans &operators, uint32_t prefillChunks);
+                 const ops::ExecutionPlans &operators, uint32_t prefillChunks,
+                 const metal::MetalBuffer &shared = {});
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
@@ -73,6 +74,8 @@ private:
     std::vector<Qwen4Blocks> blocks{};
     Qwen4LaneBlocks laneBlocks{};
     std::span<const uint32_t> indexOffsets{};
+    ops::LinearScratch lowTable{};
+    bool singleChunk = false;
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the
@@ -81,6 +84,9 @@ private:
   void addPrefillBegin(PrefillStep &step) const;
   [[nodiscard]] bool attends(uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  // Called only for a paired attention mixer, after its DFlash2 capture.
+  [[nodiscard]] bool canCompactLastRow(const PrefillStep &step, uint32_t index,
+                                       const QwenAttentionWeights &mixer) const;
   // The PLE history a state captured `capture.row` rows into a sequence
   // holds: the history of `auxiliaryIn` advanced by those rows of the
   // sequence's convolution inputs from `rowBegin` of the chunk's scratch.
@@ -102,11 +108,9 @@ private:
                             bool combines, const ops::Projection *next = nullptr) const;
   // Whether layer application `index`'s FFN output joins the streams in the
   // norm of the mix after it (addMix's `combines`), as a mixer's always does,
-  // rather than in a combine of its own: in a decode step, unless something
-  // reads the streams before that mix (the next application's PLE gate or
-  // loop steps, the draft's capture of the layer's stream mean). A prefill
-  // group's chunks share the branch (Qwen4Steps), which the next chunk's
-  // experts overwrite before the layer after reads it.
+  // unless the next application's PLE gate, loop steps or a draft capture
+  // read the streams first. Each prompt chunk keeps its pending branch in
+  // its own hidden[0]. A pass ending early combines it before returning.
   [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows

@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import threading
+from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import count
@@ -70,7 +71,9 @@ def _generation_prompt(probed, rendered, tokens, chat_format):
     count = len(ids)
     return (
         text.rfind(chat_format.think_open) > text.rfind(chat_format.think_close),
-        count if count < len(tokens) and tuple(tokens[-count:]) == ids else 0,
+        # An empty generation prompt must not box the entire packed history
+        # through tokens[-0:] when the model opens its own message.
+        count if 0 < count < len(tokens) and tuple(tokens[-count:]) == ids else 0,
     )
 
 
@@ -137,8 +140,28 @@ def _head_tokens(messages, tools, tokens, openings):
     system = bool(messages) and messages[0].get("role") == "system"
     if not (system or tools):
         return 0
+    if isinstance(tokens, array) and tokens.typecode == "I":
+        # Find a whole turn opening without boxing each id of a long
+        # system prompt. A byte match can straddle two uint32 words.
+        data = tokens.tobytes()
+        end = len(data)
+        size = tokens.itemsize
+        for ids in openings:
+            if not ids:
+                continue
+            opening = array("I", ids).tobytes()
+            start = 0
+            limit = end + len(opening) - size
+            while (index := data.find(opening, start, limit)) >= 0:
+                if index % size == 0:
+                    end = index
+                    break
+                start = index + 1
+        return 0 if end == len(data) else end // size
     end = len(tokens)
     for ids in openings:
+        if not ids:
+            continue
         index = -1
         # Its first token found by list.index, the rest checked there: on an
         # M5 Max a 15,000-token head takes 0.09 ms, where comparing at every
@@ -157,7 +180,7 @@ def _head_tokens(messages, tools, tokens, openings):
 @dataclass
 class RenderedPrompt:
     text: str
-    tokens: list[int]
+    tokens: list[int] | array
     images: list
     image_positions: list[int]
     thinking: bool
@@ -845,7 +868,7 @@ class Frontend:
                 del options["enable_thinking"]
                 rendered = self._apply_chat_template(messages, source, options)
             with self.latencies.measure("tokenization"):
-                tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
+                tokens = self.prompt_tokenizer.encode_compact(rendered, cache_salt)
         except APIError:
             raise
         except Exception as error:

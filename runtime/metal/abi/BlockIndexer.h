@@ -47,8 +47,8 @@
 // The score kernel's tiles: BLOCK_INDEXER_SCORE_ROWS rows by
 // BLOCK_INDEXER_SCORE_BLOCKS blocks, a threadgroup of
 // BLOCK_INDEXER_SCORE_THREADS threads each.
-#define BLOCK_INDEXER_SCORE_ROWS 8u
-#define BLOCK_INDEXER_SCORE_BLOCKS 32u
+#define BLOCK_INDEXER_SCORE_ROWS 16u
+#define BLOCK_INDEXER_SCORE_BLOCKS 64u
 #define BLOCK_INDEXER_SCORE_THREADS 256u
 // The select kernel's threads, a threadgroup per row.
 #define BLOCK_INDEXER_SELECT_THREADS 1024u

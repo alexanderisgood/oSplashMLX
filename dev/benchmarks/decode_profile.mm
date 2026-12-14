@@ -68,6 +68,7 @@
 #include "ops/Vision.hpp"
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/MoE.h"
 #include "metal/MetalBackend.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/ExpertStore.hpp"
@@ -87,6 +88,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -146,9 +148,10 @@ void print(const std::string &title, const Table &table, double divisor,
   }
 }
 
-// A cycle's routed experts, from a copy of each MoE visit's selection
-// (moe_route_select's ids, `top_k` a row of its `rows` rows, MoeRouteParams
-// first in its parameters): its visits, their rows and routes a row, the
+// A cycle's routed experts, from each verified grouping's selected IDs.
+// A read-ahead prediction also selects experts but never groups them. Skip
+// the shared slots after each row and the unverified tail of the packed
+// step, just as moe_group_routes does. Report visits, rows, routes a row, the
 // mean distinct experts a visit, and the mean experts a visit by the routes
 // each takes, 1, 2-4, 5-8, 9-16 and more (past 8, an 8-route tile's second
 // pass).
@@ -159,19 +162,26 @@ struct Routing final {
   double distinct = 0.0;
   std::array<double, kRouteBins.size() + 1> byRoutes{};
 };
-Routing routingOf(const std::vector<metal::DispatchSnapshot> &snapshots) {
+Routing routingOf(const std::vector<metal::DispatchSnapshot> &snapshots, uint32_t sharedSlices, uint32_t verified) {
   Routing routing;
   double distinct = 0.0;
   for (const metal::DispatchSnapshot &snapshot : snapshots) {
-    uint32_t params[4] = {};
-    if (snapshot.parameters.size() < sizeof(params)) throw std::runtime_error("short MoE routing parameters");
-    std::memcpy(params, snapshot.parameters.data(), sizeof(params));
-    routing.rows = params[0];
-    routing.topK = params[3];
-    const uint64_t ids = uint64_t{routing.rows} * routing.topK;
-    if (snapshot.buffer.size() < ids * sizeof(uint32_t)) throw std::runtime_error("short MoE selection");
-    std::vector<uint32_t> selected(ids);
-    std::memcpy(selected.data(), snapshot.buffer.data(), ids * sizeof(uint32_t));
+    MoeGroupParams params{};
+    if (snapshot.parameters.size() < sizeof(params)) throw std::runtime_error("short MoE grouping parameters");
+    std::memcpy(&params, snapshot.parameters.data(), sizeof(params));
+    if (!verified || verified > params.rows || !params.top_k || params.top_k > params.experts)
+      throw std::runtime_error("invalid MoE selection dimensions");
+    routing.rows = verified;
+    routing.topK = params.top_k;
+    const uint64_t stride = uint64_t{params.top_k} + sharedSlices;
+    if (stride > snapshot.buffer.size() / sizeof(uint32_t) / params.rows)
+      throw std::runtime_error("short MoE selection");
+    std::vector<uint32_t> selected(uint64_t{verified} * params.top_k);
+    for (uint64_t row = 0; row < verified; ++row)
+      std::memcpy(selected.data() + row * params.top_k, snapshot.buffer.data() + row * stride * sizeof(uint32_t),
+                  params.top_k * sizeof(uint32_t));
+    if (std::ranges::any_of(selected, [&](uint32_t id) { return id >= params.experts; }))
+      throw std::runtime_error("invalid routed expert id");
     std::sort(selected.begin(), selected.end());
     for (size_t first = 0; first < selected.size();) {
       size_t last = first;
@@ -275,10 +285,11 @@ void printCensus(metal::MetalBackend &backend, const std::string &title,
               title.c_str(), cycles.size(), dispatches, fusedGpuSeconds * 1e3, whole.median * 1e3, whole.least * 1e3,
               whole.most * 1e3, sum.median * 1e3);
   if (!routing.empty() && routing.front().visits) {
-    std::printf("routed experts a visit, cycle by cycle (%zu visits of %u rows, %u a row), distinct and by their "
-                "routes 1/2-4/5-8/9-16/17+:",
-                routing.front().visits, routing.front().rows, routing.front().topK);
-    for (const Routing &cycle : routing) std::printf(" %.2f (%s)", cycle.distinct, routesHistogram(cycle).c_str());
+    std::printf("routed experts a visit, cycle by cycle (%zu visits, %u routes a row), verified rows, "
+                "distinct and by their routes 1/2-4/5-8/9-16/17+:",
+                routing.front().visits, routing.front().topK);
+    for (const Routing &cycle : routing)
+      std::printf(" %u: %.2f (%s)", cycle.rows, cycle.distinct, routesHistogram(cycle).c_str());
     std::printf("\n");
   }
   std::vector<std::pair<std::string, Spread>> order;
@@ -692,7 +703,7 @@ int main(int argc, char **argv) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
-                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
+                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16|auto-streamed] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
@@ -719,8 +730,8 @@ int main(int argc, char **argv) {
       // Rows a lane every step takes at every width (--lane-rows), in place
       // of one count of rows for every width (--step-rows).
       std::optional<uint32_t> laneRows;
-      // The engine's --activations: auto (int8 where the plans take it) or bf16 (none: a decode step's attention
-      // queries stay bf16); not given, the model's default (ModelDescriptor::activations).
+      // The engine's --activations, including the streamed prefill opt-in.
+      // Omission selects the checkpoint's default (ModelDescriptor::activations).
       std::optional<ops::Int8Activations> int8Activations;
       bool attribute = true, census = false, routedExperts = false;
       uint32_t censusCycles = 8;
@@ -855,9 +866,10 @@ int main(int argc, char **argv) {
           textOptions = true;
         } else if (option == "--activations") {
           const std::string_view value(argv[index + 1]);
-          if (value != "auto" && value != "bf16")
-            throw std::invalid_argument("--activations takes auto or bf16");
-          int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+          if (value == "auto") int8Activations = ops::Int8Activations::On;
+          else if (value == "bf16") int8Activations = ops::Int8Activations::Off;
+          else if (value == "auto-streamed") int8Activations = ops::Int8Activations::OnStreamed;
+          else throw std::invalid_argument("--activations takes auto or bf16 or auto-streamed");
           textOptions = true;
         } else if (option == "--lane-rows") {
           laneRows = parseCount(argv[index + 1], "--lane-rows");
@@ -1061,15 +1073,36 @@ int main(int argc, char **argv) {
 
       // A cycle of the active lanes, then, untimed, the prompt again of each
       // lane whose answer it ended.
-      const auto cycleOf = [&](std::span<Lane> active) {
-        const CycleTiming timing = decodeCycle(backend, executor, active);
+      const auto refill = [&](std::span<Lane> active) {
         for (Lane &lane : active)
           if (lane.finished) {
             executor.end(lane.id);
             prefill(executor, lane, promptOf(lane.stateLane), answer);
             lane.finished = false;
           }
+      };
+      const auto cycleOf = [&](std::span<Lane> active) {
+        const CycleTiming timing = decodeCycle(backend, executor, active);
+        refill(active);
         return timing;
+      };
+      const auto routedCycle = [&](std::span<Lane> active, bool capture) {
+        // Stop recording before an answer's replacement prompt can overwrite
+        // the lane table or add unrelated prefill visits to this cycle.
+        if (capture) BackendInstrumentation::captureCommands(backend, true);
+        // Verified grouping binds the selected IDs at 0 and the lane layout at 7.
+        BackendInstrumentation::snapshotEvery(backend, "moe_group_routes_verified", 7);
+        static_cast<void>(decodeCycle(backend, executor, active));
+        BackendInstrumentation::snapshotEvery(backend, {}, 0);
+        if (capture) BackendInstrumentation::captureCommands(backend, false);
+        const auto snapshots = BackendInstrumentation::takeSnapshots(backend);
+        uint32_t verified = 0;
+        if (!snapshots.empty())
+          for (uint32_t lane = 0; lane < active.size(); ++lane)
+            verified += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
+        const uint32_t slices = std::visit([](const auto &layout) { return layout.sharedExpertSlices; },
+                                           model.descriptor.target);
+        return routingOf(snapshots, slices, verified);
       };
       auto profileWidth = [&](const char *title, std::span<Lane> active) {
         if (laneRows)
@@ -1141,24 +1174,17 @@ int main(int argc, char **argv) {
           print(title, replayed, cycles, median.gpuSeconds);
         }
         if (routedExperts) {
-          // The routed experts of one more cycle, from each visit's selection.
-          BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
-          static_cast<void>(cycleOf(active));
-          BackendInstrumentation::snapshotEvery(backend, {}, 0);
-          printExperts(title, routingOf(BackendInstrumentation::takeSnapshots(backend)));
+          printExperts(title, routedCycle(active, false));
+          refill(active);
         }
         if (census) {
           // Each captured cycle runs as usual, its MoE selections copied.
           std::vector<std::vector<metal::CapturedCommand>> captured;
           std::vector<Routing> routing;
           for (uint32_t cycle = 0; cycle < censusCycles; ++cycle) {
-            BackendInstrumentation::captureCommands(backend, true);
-            BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
-            static_cast<void>(cycleOf(active));
-            BackendInstrumentation::snapshotEvery(backend, {}, 0);
-            BackendInstrumentation::captureCommands(backend, false);
+            routing.push_back(routedCycle(active, true));
             captured.push_back(BackendInstrumentation::takeCapturedCommands(backend));
-            routing.push_back(routingOf(BackendInstrumentation::takeSnapshots(backend)));
+            refill(active);
           }
           printCensus(backend, title, captured, routing, replayed, attribute ? cycles : 0, median.gpuSeconds);
         }

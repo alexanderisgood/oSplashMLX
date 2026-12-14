@@ -27,8 +27,8 @@ class SparseRowStore;
 // The scratch of a step's rows (a prefill chunk's or a decode step's): the
 // fp32 residual streams, a mix's normalized streams, low-rank and gate rows
 // and injection weights, a block's branch and the zero rows the MoE adds its
-// output to, the PLE layer's row ids, gathered rows, projections, gated
-// values and convolution inputs, and the QSA indexer's projections, prepared
+// output to, the PLE layer's row ids, gathered rows, gated values
+// and convolution inputs, and the QSA indexer's projections, prepared
 // queries, raw keys (a decode step's keys of every attention layer,
 // keyLayerRows rows apart, which its commit reads), scores of scoreRows rows
 // of scoreStride each, block bitmaps of maskWords words per row, and the
@@ -44,13 +44,13 @@ struct Qwen4Scratch final {
   metal::MetalBuffer low;
   metal::MetalBuffer gate;
   metal::MetalBuffer weights;
+  // A view of a target hidden buffer while an update is pending.
   metal::MetalBuffer branch;
   metal::MetalBuffer zeros;
   metal::MetalBuffer pleIndices;
   metal::MetalBuffer pleSlots;
   metal::MetalBuffer pleStaging;
   metal::MetalBuffer pleRows;
-  metal::MetalBuffer pleValue;
   metal::MetalBuffer pleGated;
   metal::MetalBuffer pleConvolution;
   metal::MetalBuffer indexerQuery;
@@ -75,6 +75,13 @@ struct Qwen4Scratch final {
   uint32_t maskWords = 0;
   uint32_t listStride = 0;
   uint32_t keyLayerRows = 0;
+
+  // Score a prompt sequence with up to this many complete blocks in
+  // batches of whole row tiles. Bitmap rows keep their full width.
+  struct ScoreBatch final {
+    uint32_t rows, stride;
+  };
+  [[nodiscard]] ScoreBatch prefillScores(uint64_t blocks) const;
 };
 
 // The PLE rows of `tokens` from `position` on into `out`, each row's heads'
@@ -105,11 +112,12 @@ class Qwen4Steps final {
 public:
   // Scratch for prefill commands of up to `prefillChunks` chunks.
   Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
-             uint32_t prefillChunks);
+             uint32_t prefillChunks, const metal::MetalBuffer &shared = {});
   // The scratch of a target whose streamed table's rows are `tableRowBytes`
   // each (zero: the table loads), and with a loop adapter's when `looped`.
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                           uint32_t prefillChunks, bool looped);
+                                                           uint32_t prefillChunks, bool looped, bool share = false);
+  [[nodiscard]] bool borrowsTransient() const noexcept { return borrowsTransient_; }
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 
@@ -179,15 +187,17 @@ private:
   // for a table in memory.
   uint64_t pleRowBytes_ = 0;
   bool looped_ = false;
-  // The prefill scratch: its tensors, a carried one's per chunk, then each
-  // chunk's QSA blocks from byte prefillBlocksOffset_. The decode scratch:
-  // its tensors for a step's most rows, then each lane's QSA blocks from byte
-  // decodeBlocksOffset_ and the tokens before its rows from byte
-  // decodePriorOffset_.
+  bool borrowsTransient_ = false;
+  // Each allocation holds its separate tensors and QSA block records.
+  // When the steps own their transient region, it precedes the prefill
+  // records. Otherwise the records immediately follow the separate tensors.
+  // Decode keeps the tokens before its rows after its records.
   metal::MetalBuffer prefill_;
   metal::MetalBuffer decode_;
+  metal::MetalBuffer transient_;
   std::vector<Placed> prefillTensors_;
   std::vector<Placed> decodeTensors_;
+  uint64_t prefillTransientOffset_ = 0;
   uint64_t prefillBlocksOffset_ = 0;
   uint64_t decodeBlocksOffset_ = 0;
   uint64_t decodePriorOffset_ = 0;

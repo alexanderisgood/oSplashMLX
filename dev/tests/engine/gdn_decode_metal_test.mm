@@ -1613,6 +1613,55 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   std::cout << what << ": " << inexact << " of " << compared << " hidden values off their paths' by rounding\n";
 }
 
+// On the 32-value-head FP32 shape, Table16 reads a tree's values on
+// the path and plain reuses them across queries. Compare the same tree
+// bitwise, including a short block after a sparse 16-row pending path.
+void narrowTreeValues(MetalBackend &backend, const GdnShape &shape) {
+  Fixture f(backend, shape, 1, true);
+  const PreparedTables tables(backend, LinearInput::Table16, shape.valueHeads * kHeadDim, 1);
+  f.tape = backend.view(f.tape, 0, f.slot(1, 0));
+  f.hidden = backend.view(f.hidden, 0, uint64_t{kRows} * tables.width * 2);
+  BlockTree previous{std::vector<uint32_t>(kRows, 0)};
+  previous.parent[13] = 3;
+  auto *nodes = static_cast<TreeRow *>(f.tree.contents());
+  for (uint32_t row = 0; row < kRows; ++row) nodes[row] = previous.node(row);
+  decodeStep(backend, f, f.cell, std::span(f.blocks).first(1));
+  f.advance(std::array<uint32_t, kMaxLanes>{});
+  f.fillPacked();
+  auto &block = f.blocks[0];
+  block.tape.pendingPath = previous.ancestors(13);
+  block.firstRow = 3;
+  const BlockTree tree{{0, 0, 0, 1, 1, 2, 3, 4}};
+  for (uint32_t row = 0; row < tree.rows(); ++row) nodes[block.firstRow + row] = tree.node(row);
+  for (uint32_t rows : {3u, 5u, tree.rows()}) {
+    block.rows = rows;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      const auto run = [&](LinearInput layout) {
+        std::memset(f.hidden.contents(), 0xa5, f.hidden.sizeBytes());
+        std::memset(f.next[0].contents(), 0xa5, f.cell.bytes);
+        std::memset(static_cast<uint8_t *>(f.tape.contents()) + block.tape.stepSlot, 0xa5, kLayers * f.tapeBytes);
+        auto buffers = f.decodeBuffers(layer);
+        buffers.linearScratch = tables.scratch();
+        CommandGraph graph;
+        (void)GDN::addDecode(graph, buffers, shape, layer, f.cell.strides(),
+                             layer ? GdnHeadOrder::Tiled : GdnHeadOrder::Grouped, layout);
+        require(!graph.dispatches().front().pipelineName.ends_with("_r16"), "expected a narrow tree");
+        (void)backend.submitCommandAsync(graph.dispatches()).wait();
+      };
+      const auto bytes = [](const MetalBuffer &buffer) {
+        const auto *begin = static_cast<const uint8_t *>(buffer.contents());
+        return std::vector<uint8_t>(begin, begin + buffer.sizeBytes());
+      };
+      run(LinearInput::Table16);
+      const auto hidden = bytes(f.hidden), state = bytes(f.next[0]), tape = bytes(f.tape);
+      run(LinearInput::Plain);
+      require(hidden == bytes(f.hidden), "narrow tree value reuse changed a hidden row");
+      require(state == bytes(f.next[0]), "narrow tree value reuse changed a folded cell");
+      require(tape == bytes(f.tape), "narrow tree value reuse changed a tape row");
+    }
+  }
+}
+
 // A step of eight rows a lane after one of sixteen: the 8-row kernels fold a
 // lane's pending path of at most eight rows by its rows, which may lie past
 // row 7 of the block before (GDN::addDecode takes them for it). Each lane's
@@ -2155,6 +2204,8 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("usage: gdn-decode METALLIB");
     MetalBackend backend(argv[1]);
     rejectsInvalid(backend);
+    for (const GdnShape &shape : kShapes)
+      if (shape.valueHeads == 32) narrowTreeValues(backend, shape);
     for (const GdnShape &shape : kShapes)
       for (const uint32_t lanes : {1U, kMaxLanes})
         for (const bool float32 : familyNorms(shape))

@@ -14,6 +14,7 @@
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
 #include "metal/abi/ExecutionGeometry.h"
+#include "model/Bfloat16.hpp"
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/GgufPreparation.hpp"
@@ -22,6 +23,8 @@
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <vector>
@@ -84,6 +87,103 @@ void checkImage(const std::vector<uint8_t> &image, const model::gguf::Image &pla
     check(step.format == GGUF_FMT_AF4G64 && holds(image, step.plane0, planes.w0) && holds(image, step.meta, planes.meta),
           plan.name + " " + step.sources.front().name + ": af4g64 planes of MLX's quantization");
   }
+}
+
+// Compare the native blocks before the repack as well as the resulting
+// planes. Sweep all finite BF16 encodings in both orders, then mix signs
+// and exponents across lanes. The fixture crosses a 1 MiB source read.
+void checkDraftQuantization(MetalBackend &backend) {
+  constexpr Fmt f = Fmt(GGUF_FMT_AF4G64);
+  constexpr uint32_t width = 2048, rows = 320, perRow = width / 64 * 36;
+  constexpr uint16_t invalid[] = {0x7f80, 0xff80, 0x7f81, 0xff81, 0x7fc0, 0xffc0};
+  constexpr uint32_t extreme = rows + std::size(invalid), total = extreme + 1;
+  std::vector<uint8_t> source(total * width * 2), expected(rows * perRow);
+  const auto put = [&](size_t i, uint16_t bits) { std::memcpy(source.data() + 2 * i, &bits, 2); };
+  uint32_t rng = 97;
+  for (uint32_t base = 0; base < rows * width; base += 64) {
+    if (base == 2 * 0xff00u) {
+      // The largest positive constant gives a -0 scale and all zero
+      // codes. Compute the metadata directly to avoid 0 / 0 in the oracle.
+      for (uint32_t i = 0; i < 64; ++i) put(base + i, 0x7f7fu);
+      constexpr uint16_t metadata[] = {0x8000, 0x7f7f};
+      std::memcpy(expected.data() + base / 64 * 36, metadata, sizeof(metadata));
+      continue;
+    }
+    std::array<float, 64> w;
+    for (uint32_t i = 0; i < w.size(); ++i) {
+      const uint32_t at = base + i;
+      rng = 1664525u * rng + 1013904223u;
+      uint16_t bits = uint16_t(((rng >> 16) & 0x83ffu) | 0x3c00u);
+      if (at < 2 * 0xff00u) {
+        const auto rank = at < 0xff00u ? at : 2 * 0xff00u - 1 - at;
+        bits = uint16_t(rank < 0x7f80u ? rank : rank + 0x80u);
+      }
+      put(at, bits);
+      w[i] = model::widenBfloat16(bits);
+    }
+    const auto [smallest, largest] = std::minmax_element(w.begin(), w.end());
+    const float low = *smallest, high = std::max(0.0F, *largest);
+    const bool useLow = std::fabs(low) > std::fabs(high);
+    const float edge = useLow ? low : high;
+    const float size = std::max((high - low) / 15.0F, 1e-7F);
+    const float initial = useLow ? size : -size;
+    const float zero = std::round(edge / initial);
+    const float step = zero != 0.0F ? edge / zero : initial, offset = zero != 0.0F ? edge : 0.0F;
+    uint8_t *block = expected.data() + base / 64 * 36;
+    const uint16_t metadata[] = {model::roundBfloat16(step), model::roundBfloat16(offset)};
+    std::memcpy(block, metadata, sizeof(metadata));
+    for (uint32_t i = 0; i < w.size(); ++i) {
+      const float q = std::round((w[i] - offset) / step);
+      block[4 + i / 2] |= uint8_t(std::clamp(q, 0.0F, 15.0F)) << (4 * (i % 2));
+    }
+  }
+  for (size_t i = 0; i < std::size(invalid); ++i)
+    put((rows + i) * width + (i % 2 ? width - 1 : 0), invalid[i]);
+  put(extreme * width, 0x7f7f);
+  put(extreme * width + 63, 0xff7f);
+  const splash::test::TemporaryDirectory directory("splash-draft-quantization");
+  splash::test::writeSyntheticShard(directory.path() / "model.safetensors",
+                                    {{"w", "BF16", {total, width}, source}});
+  const model::SafetensorsCheckpoint checkpoint(directory.path());
+  const auto &tensor = checkpoint.require("w");
+  model::gguf::ImageBuilder builder("draft.bin", 0, 0);
+  auto step = builder.planes(f, rows, width, "w");
+  step.sources.push_back({"w", kQuantFormats[f].ggml_type, 0, rows, perRow, {}, tensor.file, {.bfloat16 = &tensor}});
+  std::vector<uint8_t> bytes(expected.size() + 2, 0xa5);
+  model::readRepackRows(step, 0, rows, bytes.data() + 1);
+  check(bytes.front() == 0xa5 && bytes.back() == 0xa5 &&
+            std::equal(expected.begin(), expected.end(), bytes.begin() + 1),
+        "draft AF4G64 groups match scalar codes and metadata at an odd destination offset");
+  builder.repack(step);
+  const auto plan = builder.finish();
+  const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "draft-quantization");
+  model::writeGgufImage(backend, image, plan);
+  const auto planes = repack(f, expected, rows, width, nullptr);
+  const auto written = model::contentsOf(image);
+  check(std::equal(planes.w0.begin(), planes.w0.end(), written.begin() + step.plane0) &&
+            std::equal(planes.meta.begin(), planes.meta.end(), written.begin() + step.meta),
+        "draft AF4G64 groups preserve the scalar planes across source reads");
+  step.rows = step.sources.front().rows = 1;
+  for (size_t i = 0; i < std::size(invalid); ++i) {
+    step.sources.front().first = rows + i;
+    std::string reason;
+    try {
+      model::readRepackRows(step, 0, 1, bytes.data());
+    } catch (const model::GgufError &error) {
+      reason = error.what();
+    }
+    check(reason.find("non-finite weight in a BF16 projection") != std::string::npos,
+          "draft loading refuses non-finite BF16 case " + std::to_string(i));
+  }
+  step.sources.front().first = extreme;
+  std::string reason;
+  try {
+    model::readRepackRows(step, 0, 1, bytes.data());
+  } catch (const model::GgufError &error) {
+    reason = error.what();
+  }
+  check(reason.find("non-finite scale in a BF16 projection") != std::string::npos,
+        "draft loading refuses a BF16 group that overflows its quantization scale");
 }
 
 // A checkpoint that ships its mask token's embedding beside its weights
@@ -227,6 +327,7 @@ int main(int argc, char **argv) {
                projection(layer.downProjection, layout.hiddenSize, layout.intermediateSize);
       check(read && !draft.maskEmbedding, "the draft loader reads the draft images");
     });
+    guarded("draft quantization", [&] { checkDraftQuantization(backend); });
     guarded("draft mask embedding", [&] { checkMaskEmbedding(backend, root, layout); });
     guarded("quantized draft", [&] { checkQuantizedDraft(layout); });
     std::printf("%s (%d failures)\n", failures ? "draft preparation tests FAILED" : "draft preparation tests passed",

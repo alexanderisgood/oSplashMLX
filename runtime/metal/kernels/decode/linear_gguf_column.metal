@@ -167,6 +167,13 @@ template [[host_name("hyper_up_mix_column_af6g64")]] kernel HyperUpMixColumn hyp
   }
 GGUF_COLUMN_PLAIN(gguf_column_a, EpNone, bfloat)
 GGUF_COLUMN_PLAIN(gguf_column_a_f32, EpNone, float)
+kernel void gguf_column_masked_f32(GGUF_COLUMN_ARGS, device float *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),
+                                   constant GgufMaskedHeadParams &p [[buffer(7)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Shared<false> shared;
+  if (!gguf_head_active(p, output, group.x, sg, lane)) return;
+  gguf_column::project<EpNone, false, float>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,
+                                            counters, p.plain, group.x, group.y, sg, lane, shared);
+}
 GGUF_COLUMN_PLAIN(gguf_column_l, EpHyperLow, bfloat)
 kernel void gguf_column_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
                                 device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],

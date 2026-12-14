@@ -86,6 +86,19 @@ class TokenizerContractTests(unittest.TestCase):
         ):
             generation_constraints.validate_tokenizer(tokenizer, QWEN)
 
+    def test_sparse_vocabulary_bound_survives_until_ready(self):
+        tokenizer = self.tokenizer()
+        tokenizer.get_vocab.return_value["sparse"] = READY.vocabulary_size
+        bound = generation_constraints.validate_tokenizer(tokenizer, QWEN)
+        self.assertEqual(bound, READY.vocabulary_size + 1)
+        with self.assertRaisesRegex(
+            generation_constraints.TokenizerContractError, "vocabulary"
+        ):
+            generation_constraints.check_capabilities(
+                tokenizer, QWEN, READY, required_vocabulary=bound
+            )
+        tokenizer.get_vocab.assert_called_once_with()
+
     def test_out_of_range_token_is_rejected(self):
         for token_id in (-1, 248320, True):
             with self.subTest(token_id=token_id):

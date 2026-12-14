@@ -3,6 +3,8 @@
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
 
+#include <initializer_list>
+
 namespace splash::model {
 
 std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeometry &target, const TargetRows &shape) {
@@ -27,8 +29,14 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::GdnDecay, bytesFor<float>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::Recurrent, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
-  put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
-  put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.intermediateSize));
+  put(TargetTensor::GdnHidden, std::max(bytesFor<uint16_t>(gdnRows * target.attentionWidth), shape.gdnWyBytes));
+  // The mixer finishes before the gate and up projections. Even with a
+  // pipelined ANE split, the GPU consumes both buffers in addSwiGlu and
+  // the later join reads only the output and the split's own buffers.
+  // Decode shares a separate gate buffer with the draft.
+  const uint64_t intermediate = bytesFor<uint16_t>(rows * target.intermediateSize);
+  put(TargetTensor::Intermediate, intermediate);
+  if (shape.kind == ops::StepKind::Prefill) put(TargetTensor::PrefillGate, intermediate);
   put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * target.packedFullWidth));
   put(TargetTensor::FullQueries,
       bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * stagedRows * target.attentionHeadDimension));
@@ -79,9 +87,28 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    // Any one sequence's splits: a chunk's sequences share the
                    // workspace in turn where they do not fit together.
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
-                   .moe = {}};
+                   .moe = {},
+                   .kind = ops::StepKind::Prefill};
+  const auto scan = operators.gdnPrefillScan();
+  if (target.stateLayout.layers && scan != ops::GdnScan::Sequential) {
+    // The longest run can end on a chunk boundary. A run one row shorter
+    // can take as many chunks and also need the padded key/query tail.
+    const auto gdn = target.gdnShape();
+    shape.gdnWyBytes = std::max(ops::GDN::prefillScratchBytes(gdn, shape.rows, scan),
+                                ops::GDN::prefillScratchBytes(gdn, shape.rows - 1, scan));
+  }
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
+  if (const auto *family = std::get_if<Qwen4ExpLayout>(&geometry.layout);
+      family && family->family == kQwen4_35BLayout.family && !family->looped() && !geometry.spilledKv &&
+      shape.chunkRows == shape.rows && !shape.moe.inputCodesBytes && !shape.moe.inputScalesBytes &&
+      shape.moe.expertOutputBytes && shape.moe.expertOutputBytes <= shape.moe.groupedInputBytes)
+    shape.reuseQwen4Gather = true;
+  const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&geometry.layout);
+  shape.reuseQwen4Rows = qwen4 && qwen4->family == kQwen4_35BLayout.family && !qwen4->looped() &&
+                         !geometry.spilledKv && target.draftReadsNextMix && target.hyperConnected() &&
+                         target.ffnKind == QwenFfnKind::SparseMoe && !target.leadingDenseLayers &&
+                         shape.chunkRows == shape.rows;
   return shape;
 }
 
@@ -105,6 +132,32 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
 
 namespace {
 
+// Tensors used only before or after the target layers form another
+// transient phase. They are disjoint from each other and all carried
+// tensors. Extend the allocation if this phase exceeds the layer scratch,
+// e.g. a draft padded to more lanes than its target.
+template <size_t Count, class Tensor, class Shares>
+StepArenaLayout<Count> stepArenaLayout(const TargetArenaLayout &target, const std::array<uint64_t, Count> &sizes,
+                                      std::initializer_list<Tensor> outsideLayers, Shares shares,
+                                      uint64_t minimumTransientBytes = 0) {
+  StepArenaLayout<Count> layout{.sizes = sizes, .bytes = target.transientBegin};
+  const auto append = [&](Tensor tensor) {
+    const uint32_t index = static_cast<uint32_t>(tensor);
+    layout.offsets[index] = layout.bytes;
+    const uint64_t bytes = checkedMultiply(sizes[index], shares(tensor), "step tensor");
+    layout.bytes = checkedAdd(layout.bytes, alignUp(bytes), "step arena");
+  };
+  for (const Tensor tensor : outsideLayers) append(tensor);
+  layout.transientBegin = target.transientBegin;
+  layout.transientBytes = std::max(minimumTransientBytes, std::max(layout.bytes, target.bytes) - target.transientBegin);
+  layout.bytes = checkedAdd(layout.transientBegin, layout.transientBytes, "step arena");
+  for (uint32_t index = 0; index < Count; ++index) {
+    const auto tensor = static_cast<Tensor>(index);
+    if (std::ranges::find(outsideLayers, tensor) == outsideLayers.end()) append(tensor);
+  }
+  return layout;
+}
+
 // The prefill tensors of a command of `rows` rows (prefillTensorBytes).
 std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometry &geometry,
                                                             const ops::ExecutionPlans &operators,
@@ -118,9 +171,6 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   put(PrefillTensor::Captured,
       bytesFor<uint16_t>(uint64_t{rows} *
                          geometry.target.capturedHiddenSize()));
-  put(PrefillTensor::GateIntermediate,
-      bytesFor<uint16_t>(uint64_t{rows} *
-                         geometry.target.intermediateSize));
   // Three rotary axes per row (Qwen3.5 M-RoPE); text rows repeat one value.
   put(PrefillTensor::TargetPositions,
       bytesFor<uint32_t>(uint64_t{rows} * 3));
@@ -180,13 +230,26 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
+StepArenaLayout<prefillTensorCount> prefillArenaLayout(const RuntimeGeometry &geometry,
+                                                      const ops::ExecutionPlans &operators) {
+  // encodePrefillGraph rebuilds restored rings before the first layer and
+  // runs addDraftContext for every chunk after the last. Captured rows,
+  // linear scratch and each chunk's final hidden rows stay separate.
+  // The engine waits for the entire batch ticket, including constrained
+  // mask waits, before running another pass or decode. A decode between
+  // prefill passes can overwrite all these transients. In the last pass
+  // the initial head writes decode logits only after every draft context.
+  // A wide decode can need more space than a prefill chunk.
+  const uint64_t decode = decodeArenaLayout(geometry, operators).transientBytes;
+  return stepArenaLayout(targetArenaLayout(geometry.target, prefillTargetRows(geometry, operators)),
+                         prefillTensorBytes(geometry, operators),
+                         {PrefillTensor::ContextProjected, PrefillTensor::ContextHidden, PrefillTensor::ContextKv},
+                         [](PrefillTensor) { return 1u; }, std::max(decode, geometry.targetScratch.shared));
+}
+
 uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
                           const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, prefillTargetRows(geometry, operators));
-  for (uint64_t value : prefillTensorBytes(geometry, operators)) {
-    bytes = checkedAdd(bytes, alignUp(value), "prefill arena");
-  }
-  return bytes;
+  return prefillArenaLayout(geometry, operators).bytes;
 }
 
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
@@ -353,16 +416,23 @@ uint32_t decodeArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionP
   return held;
 }
 
+StepArenaLayout<decodeTensorCount> decodeArenaLayout(const RuntimeGeometry &geometry,
+                                                    const ops::ExecutionPlans &operators) {
+  // Draft selection consumes its logits before the target's first layer.
+  // addPrefillEnd writes target logits after the last expert pass. Sampling,
+  // state commit and host reads have no use for the layer scratch. Initial
+  // selections use only the head and sampling, with Hidden0 carried.
+  const uint32_t held = decodeArenaLanes(geometry, operators);
+  return stepArenaLayout(targetArenaLayout(geometry.target, decodeTargetRows(geometry, operators)),
+                         decodeTensorBytes(geometry, operators), {DecodeTensor::Logits},
+                         [held, lanes = geometry.target.lanes](DecodeTensor tensor) {
+                           return decodeTensorLanes(tensor, held, lanes);
+                         });
+}
+
 uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
                              const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, decodeTargetRows(geometry, operators));
-  const auto sizes = decodeTensorBytes(geometry, operators);
-  const uint32_t held = decodeArenaLanes(geometry, operators);
-  for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
-    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held);
-    bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[tensor], shares, "decode tensor")), "decode arena");
-  }
-  return bytes;
+  return decodeArenaLayout(geometry, operators).bytes;
 }
 
 ops::LinearScratchSize DecodeArena::linearScratchSize(
@@ -385,8 +455,8 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   return result;
 }
 
-uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
-                         const ops::ExecutionPlans &operators) {
+uint64_t decodeArenaBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
+                          bool borrowTransient) {
   // Metal allocates a buffer in whole host pages and the memory ledger
   // charges what it allocates, so the arena allocates each scratch buffer
   // beside its base in whole pages and the plan counts them so: counted as
@@ -394,23 +464,22 @@ uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
   // 131,072, and the 8,192 bytes the plan left out cost one request's KV a
   // whole extent, 8,192 tokens of its context at --max-memory 9.4G.
   const ops::LinearScratchSize linear = DecodeArena::linearScratchSize(geometry, operators);
-  uint64_t bytes = decodeArenaBaseBytes(geometry, operators);
+  uint64_t bytes = decodeArenaLayout(geometry, operators).baseBytes(borrowTransient);
   for (const uint64_t scratch : {DecodeArena::gateScratchBytes(geometry, operators), linear.input, linear.sums,
                                  linear.partials, linear.counters, linear.rotated})
     bytes = checkedAdd(bytes, alignUp(scratch), "decode scratch");
   return bytes;
 }
 
-uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
-                              uint32_t pages) {
-  const uint32_t shares = decodeTensorLanes(DecodeTensor::PageTable, decodeArenaLanes(geometry, operators));
+uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, uint32_t pages) {
+  const uint32_t shares = geometry.target.lanes;
   return alignUp(
       checkedMultiply(bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * pages), shares, "decode tensor"));
 }
 
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                            const ops::ExecutionPlans &operators) {
-  return checkedAdd(decodeArenaBytes(geometry, operators),
+  return checkedAdd(decodeArenaBytes(geometry, operators, true),
                     geometry.targetScratch.decode,
                     "decode scratch");
 }

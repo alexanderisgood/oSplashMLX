@@ -290,9 +290,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
            mixer.mixerNorm, int8 ? metal::MetalBuffer{} : u16(b.gdnHidden, geometry_.attentionWidth),
            int8 ? std::optional(ops::GdnPrefillInt8Output{b.linearScratch, outputPlan.storageRows(), sequence.rowBegin})
-                : std::nullopt},
+                : std::nullopt,
+           b.gdnWy, sequence.selectScanPerRun},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
-          geometry_.stateLayout.cachedCodes);
+          geometry_.stateLayout.cachedCodes, operators_.gdnPrefillScan());
     }
   }
   linear.add(step.graph,
@@ -315,9 +316,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
-  // A layer that outputs its read rows alone adds its output to their
-  // residual rows, which it gathers.
-  if (!step.readRows.empty() && !output.residual)
+  // A residual mixer gathers the read rows. A hyper-connected mixer
+  // writes its branch directly and the next norm combines the streams.
+  if (!step.readRows.empty() && geometry_.mixersAddToHidden() && !output.residual)
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
@@ -331,6 +332,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
                                      geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  // Later chunks and requests read this chunk's keys and values. The
+  // attention results feed only this chunk's output in the final layer.
+  if (step.stateOnly) return;
   std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
   if (step.decode) {
     std::array<ops::AttentionBlocks, ExecutionLimits::maximumBatchWidth> attended{};
@@ -382,7 +386,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.
   metal::MetalBuffer residual = std::move(output.residual);
-  if (lastRows) {
+  if (lastRows && residual) {
     for (uint32_t row = 0; row < step.readRows.size(); ++row)
       ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
                         {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);

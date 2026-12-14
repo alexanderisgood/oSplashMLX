@@ -67,6 +67,9 @@ struct EngineConfig final {
   double decodeGapMilliseconds = 500.0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
+  // Zero disables midpoint retention. A nonzero limit funds the pair only
+  // for isolated, cold text prompts with the four-chunk streamed layout.
+  uint64_t midpointPairBytes = 0;
   // Zero keeps just the existing rolling reply checkpoint.
   uint32_t replyCheckpointTokens = kReplyCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
@@ -549,6 +552,10 @@ private:
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
     StateCheckpoint latestCheckpoint;
+    uint32_t midpointTokens = 0;
+    bool isolated = false;
+    bool alignColdGroup = false;
+    bool promoteMidpoint = false;
     uint32_t lastDurableReplyCheckpointTokens = 0;
     // Depth through which published reply pages have checked for </think>.
     uint32_t checkedReplyTokens = 0;
@@ -561,9 +568,9 @@ private:
     // next turn resumes: its state is in use from the moment the request
     // reaches, reuses or restores it until the request ends, suspended or not.
     StateUse replayPoint;
-    // The block of the state it restored in this residency, until a step of
-    // it computed from that state reports a finite result.
-    std::optional<uint64_t> unprovenState;
+    // The block restored in this residency until its first finite result.
+    // An isolated midpoint also records its publication in case it rotates.
+    StateCheckpoint unprovenState;
     // The scheduler owns the terminal phase; this flag records that the
     // corresponding event was emitted and model/resource ownership ended.
     bool finalized = false;
@@ -799,25 +806,15 @@ private:
   // Ends a request at its length outside a command: in Spill mode, once its
   // KV gives no more memory back, by the SSD cache or a release (refuse).
   void endAtLength(Request &request);
-  // Where the lane's last state is kept: the last whole page before the
-  // replay's final input token and, while the lane replays only its prompt,
-  // before the prompt's generation prompt, where a later request resumes.
-  // Generated history that a resumed lane replays is its own: the state
-  // there is a checkpoint.
-  [[nodiscard]] static uint32_t
-  replayStateBoundary(const Request &request) noexcept;
-  // replayStateBoundary while the lane replays only its prompt.
-  [[nodiscard]] static uint32_t
-  promptReplayBoundary(const Request &request) noexcept;
-  // Where the lane keeps its head's state: the last whole page of the
-  // prompt's head (EngineRequest::headTokens), zero without one.
+  // Save replay state at the last whole page before the final input token. A resumed lane's
+  // generated history is private, so its replay state is a checkpoint.
+  [[nodiscard]] static uint32_t replayStateBoundary(const Request &request) noexcept;
+  // Prompt-only replay also excludes the generation prompt so later turns can resume here.
+  [[nodiscard]] static uint32_t promptReplayBoundary(const Request &request) noexcept;
+  // Last whole page in EngineRequest::headTokens, or zero without a head.
   [[nodiscard]] static uint32_t headBoundary(const Request &request) noexcept;
-  // The states whose publication keeps the lane's checkpoint cached, as
-  // disposable as any, rather than retiring it: the prompt's replay point
-  // and the head's. A later request that shares the prompt up to the
-  // checkpoint but not up to such a state resumes there: a conversation's
-  // head often ends in text of its own, as an agent's environment block,
-  // inside the head's last page.
+  // A reusable head or prompt replay point keeps the prior checkpoint disposable in cache.
+  // A later request can resume there even if the last page of the head has changed.
   [[nodiscard]] static bool keepsCheckpoint(const Request &request,
                                             Request::StateBoundary boundary) noexcept;
   [[nodiscard]] static uint32_t sharedPrefillBoundary(const Request &left,
@@ -826,30 +823,25 @@ private:
   // a state it would start from (awaitedSharedBoundary).
   [[nodiscard]] bool pendingSharedPrefill(const Request &request,
                                           uint32_t resumeBoundary) const;
-  // The last of the producer's unpublished boundaries that a request
-  // resuming at resumeBoundary would start from: past it, within the prefix
-  // they share. The producer publishes its boundaries in order, so the
-  // request waits until that one is published; 0 when none.
+  // The producer publishes in order. Wait for its last unpublished boundary in the shared
+  // prefix beyond resumeBoundary. Zero means there's nothing to wait for.
   [[nodiscard]] static uint32_t awaitedSharedBoundary(const Request &waiter, uint32_t resumeBoundary,
                                                       const Request &producer);
   // The first boundary up to `end` that ends a request's wait for the
   // producer's prefix (awaitedSharedBoundary), else `end`.
   [[nodiscard]] uint32_t awaitedBoundary(const Request &producer, uint32_t end) const;
+  // Last valid midpoint for a cold streamed prompt. Zero bypasses the spare.
+  [[nodiscard]] uint32_t coldMidpointLimit(const Request &active) const;
   void completeAdmission(Request &request, CacheLookup &lookup, DraftContextPlan draft);
   [[nodiscard]] bool pollRestores();
   // The RAM copy of the state the request's restore read from disk, which
   // only saves the state's next read: an Optional claim of the request that
   // takes nothing landing later; nullptr when refused.
   [[nodiscard]] std::shared_ptr<const CompositeState> promotedCopy(Request &request, StateRestore &restore);
-  [[nodiscard]] DraftContextPlan
-  configureDraftStatePlan(Request &request, uint32_t stateBoundary,
-                          uint32_t junctionBoundary);
-  // Plans a state at `tokens`, past `after` and no later than the replay
-  // boundary, keeping the plan in order; a boundary planned both ways is
-  // reusable. A new one needs a whole draft window: unless the lane's draft
-  // state is complete at `after` (completeAfter), it lies at least a draft
-  // window past `after` or past a boundary planned before it. True when it
-  // inserted one.
+  [[nodiscard]] DraftContextPlan configureDraftStatePlan(Request &request, const CacheLookup &lookup);
+  // Insert in (after, replay boundary] in order. If both kinds coincide, keep the reusable one.
+  // If the draft at `after` is incomplete, the first boundary needs a full window past it.
+  // Later boundaries continue from the preceding state. Return true only for a new boundary.
   bool addStateBoundary(Request &request, uint32_t after, uint32_t tokens,
                         bool disposable, bool completeAfter);
   // Plans a junction at the boundary each queued peer of the same or lower
@@ -860,32 +852,26 @@ private:
   [[nodiscard]] DraftContextPlan
   pendingDraftStatePlan(const Request &request, uint32_t stateBoundary) const;
   void discardPendingStateBoundaries(Request &request) noexcept;
-  // Another unfinished lane holds this lane's recovery point as its own.
-  [[nodiscard]] bool checkpointShared(const Request &request) const;
-  // The lane's recovery point is still cached, in either tier, and no reader
-  // pins it: a reclaim could take it.
+  // Another unfinished lane holds the publication as its own recovery point.
+  [[nodiscard]] bool checkpointShared(const Request &request, StateCheckpoint point) const;
+  [[nodiscard]] bool checkpointShared(const Request &request) const {
+    return checkpointShared(request, request.latestCheckpoint);
+  }
+  // Either tier holds the recovery point and no reader pins it.
   [[nodiscard]] bool checkpointReclaimable(const Request &request) const;
-  // A reader pins the lane's recovery point, which no other lane holds: it
-  // cannot retire (retireCheckpoint), so no checkpoint after it is published
-  // meanwhile.
+  // A reader pin on an unshared recovery point delays retirement and the next publication.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);
-  // Publishes the states of the boundaries the lane's command reached: the
-  // states it captured (`captures`, `states`), and at its end one without
-  // buffers, taken from the lane now that the command has completed or
-  // through the disk tier.
+  // Publish the command's captures. A final boundary without buffers can use the
+  // committed lane state directly or write it to the disk tier.
   void publishReachedStateBoundaries(
       Request &request, uint32_t promptProcessed, std::span<const LaneCapture> captures,
       std::span<const std::shared_ptr<const CompositeState>> states, double nowMilliseconds);
-  // Publishes the state of a boundary the lane reached, or reuses the one
-  // cached there: `state`, captured, or without one taken from the lane
-  // (fromLane) or written from it to the disk tier; `recycled` when its
-  // buffers took room reclaimed from cache. The lane's recovery point
-  // retires as the boundary's kind has it. False when the state was
-  // refused.
+  // Reuse the cached state or publish the capture or lane state. Recycled buffers use space
+  // reclaimed from cache. The boundary kind controls recovery point retirement. False on refusal.
   bool publishStateBoundary(Request &request, Request::StateBoundary objective,
                             std::shared_ptr<const CompositeState> state, bool recycled,
                             bool fromLane, double nowMilliseconds);
@@ -917,20 +903,12 @@ private:
   [[nodiscard]] uint32_t reserveCaptures(Request &request, const BatchItem &item,
                                          std::vector<StateCapture> &states,
                                          std::vector<LaneCapture> &captures, bool supersedes);
-  // Takes the buffers of the state of class `kind` the lane's command
-  // captures at `tokens`: from the model's pool or one admission, then what
-  // the ledger frees for its claim, but only while the lane holds no
-  // checkpoint a reclaim could take. The lane's checkpoint stays its
-  // recovery point until a state that retires it is published, so no state
-  // takes its buffers, or room a reclaim could make of it, before the
-  // command: refused the pool and the admission while the lane holds one, a
-  // state ends its command at its boundary, and apply takes it from the lane
-  // after the command (publishReachedStateBoundaries). Only the first state
-  // the command captures follows that checkpoint (followsCheckpoint): a
-  // later one follows the state before it in the command. A checkpoint whose
-  // predecessor a reader pins takes only the pool or the admission too:
-  // refused, its command ends at it, and apply publishes it from the lane
-  // only if the pin has gone by then. Null buffers when refused.
+  // Try the model pool or one admission before asking the ledger for room. No reclaim
+  // may take the recovery point before its replacement commits. Also avoid reclaim for
+  // the first capture (followsCheckpoint) if it is a checkpoint and a reader pins its
+  // predecessor. Later captures follow a state in this command. On refusal return null
+  // buffers and end the command at the boundary. publishReachedStateBoundaries can then
+  // take the state from the committed lane once any pin has gone.
   [[nodiscard]] Reservation reserveCapture(Request &request, StateClass kind, uint32_t tokens,
                                            bool followsCheckpoint, bool supersedes);
   // Reserves the buffers of the state a decoding lane captures in its next

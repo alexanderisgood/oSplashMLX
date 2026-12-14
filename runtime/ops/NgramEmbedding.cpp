@@ -174,10 +174,14 @@ void NgramEmbedding::addHash(metal::CommandGraph &graph, NgramHashBuffers buffer
   requireBytes(buffers.before, uint64_t{params.lanes} * (params.ngram - 1) * sizeof(uint32_t),
                "n-gram hash prior token");
   requireBytes(buffers.indices, rows * heads * sizeof(uint32_t), "n-gram hash index");
+  // One thread per step row, including any padded rows of no lane.
+  // The shader writes an anchor hash for every extra thread, so rounding
+  // the grid up to 256 would write past the declared indices view.
+  static_assert(SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS <= kThreads);
   graph.add("ngram_embedding_hash",
             {std::move(buffers.tokens), std::move(buffers.tree), std::move(buffers.laneRows), std::move(buffers.before),
              std::move(buffers.indices)},
-            params, {groups(step.rows), 1, 1}, {kThreads, 1, 1});
+            params, {1, 1, 1}, {step.rows, 1, 1});
 }
 
 } // namespace splash::ops

@@ -306,6 +306,15 @@ class ReasoningTests(HarnessTestCase):
             (False, 0),
         )
 
+    def test_empty_generation_prompt_does_not_copy_the_history(self):
+        tokens = mock.MagicMock()
+        tokens.__len__.return_value = 65536
+        self.assertEqual(
+            request_frontend._generation_prompt(("", ()), "history", tokens, INKLING2),
+            (False, 0),
+        )
+        tokens.__getitem__.assert_not_called()
+
     def test_reasoning_effort_is_preserved_until_the_template_renders(self):
         harness = self.harness(FakeRuntime())
         prompt = harness.app._prepare_prompt(

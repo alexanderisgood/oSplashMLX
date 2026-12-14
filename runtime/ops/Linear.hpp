@@ -364,7 +364,13 @@ struct LinearBuffers final {
 // (selectProjection) and INT8 attention queries (PagedAttention). Off keeps
 // every activation bf16; on, the GPU's int8 matmul, twice its bf16 rate, takes
 // about a quarter off Qwen3.8-27B MLX 4-bit prefill.
-enum class Int8Activations : uint8_t { Off, On };
+// OnStreamed follows On and also permits the resident INT8 expert math
+// when the experts stream. RuntimeGeometry applies that permission before
+// planning scratch or choosing a chunk's passes.
+enum class Int8Activations : uint8_t { Off, On, OnStreamed };
+[[nodiscard]] constexpr std::string_view activationsName(Int8Activations setting) noexcept {
+  return setting == Int8Activations::Off ? "bf16" : setting == Int8Activations::OnStreamed ? "auto-streamed" : "auto";
+}
 // The work a plan computes: a prefill chunk's rows, or a decode step's, the
 // verify blocks of its lanes, which take no int8 prefill path whatever their
 // rows (int8PrefillPaths, KernelSelection.cpp).
@@ -413,6 +419,13 @@ public:
   // Rows of storage a step of `rows` rows binds for a projection of `shape`:
   // the most storageRows of its plans, a one-pass gate/up pair's among them.
   [[nodiscard]] uint32_t storageRows(uint32_t rows, ProjectionShape shape) const;
+  // A single-lane verify with fresh masks, one per live logits row in order.
+  // A null kernel means the plan is ineligible. A zero count means no
+  // dispatch was added. A nonzero count excludes the tiles written as zeros.
+  [[nodiscard]] const char *maskedHeadKernel(const Projection &head, uint32_t rows) const;
+  [[nodiscard]] uint32_t addMaskedHead(metal::CommandGraph &graph, const LinearBuffers &b,
+                                       const Projection &head, uint32_t rows,
+                                       std::span<const uint32_t> masks) const;
   // The scratch of every plan of up to `rows` rows of a projection of
   // `shape`, every epilogue and every tile the device may run them on: the
   // register tile's table and the split partials and counters of the decode

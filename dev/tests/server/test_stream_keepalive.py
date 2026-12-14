@@ -22,6 +22,34 @@ from server.dialects import responses as responses_dialect
 
 
 class StreamKeepaliveTests(HarnessTestCase):
+    def test_queued_text_reaches_the_callback_and_final_answer_unmarked(self):
+        handler = object.__new__(api.FrontendHandler)
+        handler.client_disconnected = lambda: False
+        job = backend_api.Job(
+            request_id=1,
+            prompt_tokens=[101],
+            max_new_tokens=32,
+            seed=0,
+            sampling=native_wire.SamplingParameters(),
+            deadline=api.time.monotonic() + 10,
+            thinking=True,
+            chat_format=QWEN,
+        )
+        for part in ("<\ufdd0/think>", "</th", "ink>\nanswer"):
+            job.events.put(("text", part))
+        job.events.put(("done", backend_api.NativeResult("stop", 1, 3, 1, 1, 1)))
+        sent = []
+        collected = handler.collect(
+            job, streaming=True, on_text=lambda field, text: sent.append((field, text))
+        )
+        self.assertEqual(
+            sent, [("reasoning_content", "</think>"), ("content", "answer")]
+        )
+        self.assertEqual(collected.reasoning, "</think>")
+        self.assertEqual(collected.content, "answer")
+        with self.assertRaises(api.queue.Empty):
+            job.events.get(timeout=0)
+
     def test_stream_sends_keepalive_while_native_is_idle(self):
         plan = Plan([[4]], block=True)
         harness = self.harness(FakeRuntime(plan))

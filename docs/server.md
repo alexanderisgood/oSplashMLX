@@ -2,9 +2,12 @@
 
 ## Build and run
 
+Run these commands from the root of your oSplashMLX checkout. Use
+`./splash` wherever a packaged example below says `splash` to keep
+using the same checkout. For local Qwen4 weights on a 48 GiB Mac, see
+the [Qwen4 profile](../README.md#local-qwen4-profile-for-a-48-gib-mac).
+
 ```sh
-git clone https://github.com/incoai/splash.git
-cd splash
 make -j4
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit
 ```
@@ -124,7 +127,7 @@ with the server's `pid` and its `phase`:
 | `phase` | The server |
 |---|---|
 | `starting` | Holds the port's lock and prepares the model. |
-| `loading` | Loads the tokenizer, then the engine its weights. |
+| `loading` | Loads the tokenizer and checks the chat templates while the engine loads its weights. |
 | `warming` | Warms the engine up; `warmup` counts `steps_done` of `steps`. |
 | `ready` | Answers requests. |
 | `recovering` | Answers `/status` and refuses generation while it starts a failed engine again ([engine restarts](#engine-restarts-and-sleep)): from the failure, through the wait for the failed engine's exit and the backoff, until the engine started in its place serves. Then `ready` again, with the same `pid`. |
@@ -236,9 +239,9 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. A request waiting for memory on its way back is owed it too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most 500 ms. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. |
 | `--disable-ane` | Off | Prefill on the GPU alone. By default a dense model's long prompts also use the Neural Engine when that is faster. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--recalibrate-ane` | Off | Calibrate the Neural Engine's share of long prompts again at this start instead of taking the one this Mac kept, as after a start beside another client of the Neural Engine; needs the Neural Engine, which `--disable-ane` turns off. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
-| `--activations` | `auto`; Inkling-2 and Qwen4-35B-A3B: `bf16` | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 where that is faster and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX 4-, 5- and 8-bit weights in groups of 64 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's MLX 4- and 5-bit experts too in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). An image encode keeps every activation bf16 under either value, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Inkling-2's default is `bf16`, since `auto` takes only about 3 to 8% off its prompts, and Qwen4-35B-A3B's, since its GGUFs' int8 paths take nothing off its prompts (4K and 32K prefill within 2%) while moving its next tokens most of any precision option (median KL 7.7e-3 against bf16); `--activations auto` gives either `auto`. |
+| `--activations` | `auto` except for Inkling-2 and non-affine Qwen4-35B-A3B checkpoints (`bf16`) | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 where that is faster and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX affine 4-, 5-, 6- and 8-bit weights in groups of 64, its 8-bit affine weights in groups of 128 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's eligible MLX 4-, 5- and 6-bit experts too in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). `auto-streamed` extends `auto` to eligible [streamed experts](#streamed-experts) during prefill. It can change answers and uses a separate persistent cache. An image encode keeps every activation bf16 under all three policies, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `identity.cache.activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Qwen4-35B-A3B MLX affine checkpoints use `auto`. Its GGUFs default to `bf16` because `auto` changed 4K and 32K prefill time by less than 2% and produced a median next-token KL of 7.7e-3 against bf16. Inkling-2 also defaults to `bf16` and saw a 3–8% reduction in prompt time with `auto`. Use `--activations auto` to override either default. |
 | `--loop-adapter` | none | A looped Qwen4 adapter's folder, `loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors` as [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) ships them (its `mlx/default_t2` or `mlx/default_t3`): the target runs the loop the manifest names, its middle layers two or three times a token. Qwen4-35B-A3B alone; see [loop adapters](models.md#loop-adapters). |
-| `--verify-rows` | `auto` | The rows decode cycles verify: `auto` gives each cycle the step of the most expected accepted tokens per cost, by the costs the Mac measured at a start and what its cycles show a long history adds to them (on a target whose experts stream, the rows whose chance of a token is worth their time by its cycles' cost line, within a step of the expert store's 32 rows), which is faster but makes greedy and seeded outputs vary from run to run; `all` verifies every row of a draft's block a lane the output limit leaves, so those outputs repeat when a request runs alone with the same cached prefixes; on a target whose experts stream, its steps of five lanes or more pass the expert store's 32 rows and load their experts in two rounds. See [drafts](models.md#drafts) and [sampling](api.md#sampling). |
+| `--verify-rows` | `auto` | `auto` chooses how many rows to verify using expected acceptance and measured costs. With streamed experts it uses the running cost per row and selects at most 32 rows across the lanes. Timing can affect that choice, so greedy and seeded outputs can vary. `all` verifies up to one eight-row draft block per lane and keeps only the tokens that fit the output limit. For repeatable comparisons, use `all` with one request at a time and the same seed and cache history. Either setting can need two rounds of [expert loads](#streamed-experts). See [drafts](models.md#drafts) and [sampling](api.md#sampling). |
 | `--allow-idle-sleep` | Off | Let the Mac sleep automatically while requests run; by default it stays awake until they finish (the display may still sleep). |
 
 Sizes (`--max-memory`, `--max-cache-disk`, `--max-cache-disk-writes`,
@@ -255,6 +258,42 @@ and `--max-cache-disk-writes 0`, its default, sets no write budget. Durations
 `m` or `h` suffix, such as `90s`, `30m` or `1.5h`; `--idle-release off` turns
 the timer off, and only `POST /v1/memory/release` then frees the weights and
 the cache.
+
+### Long prompts and edits
+
+For Qwen tokenizers with the standard word split, byte-level BPE and no
+normalization, the server can encode independent parts of a long message
+in parallel. An edit near the end of a message can reuse the token IDs up to
+an unchanged word boundary. This reuse follows the request's `cache_salt`.
+The engine separately decides how much model state it can restore.
+
+The server defaults to four Rayon workers for tokenization. Set
+`RAYON_NUM_THREADS` before starting the server to override the worker count.
+For example, `RAYON_NUM_THREADS=2 ./splash serve …` leaves more CPU time
+available for other work. The setting does not change GPU execution.
+
+For repeated edits near the middle of long documents, the 20-core M5 Pro
+can keep one extra checkpoint for a later revision. To try it on the
+[48 GiB Qwen4 profile](../README.md#local-qwen4-profile-for-a-48-gib-mac),
+start the server from the checkout with
+
+```sh
+OSPLASHMLX_KEEP_EDIT_CHECKPOINT=1 ./dev/serve-qwen4 \
+  --max-memory 22G --expert-memory 12G --ple-memory 56M --cached-states exact
+```
+
+The option defaults off. Look for `Edit checkpoint pair allowance` during
+startup. The engine needs streamed weights, four prefill chunks per command,
+FP32 state, exact cached states and disk caching off. Use one text request
+at a time with the same cache salt. The revision must share the entire
+prefix through the checkpoint and still need at least 2,048 tokens of
+prefill. An earlier prompt head, a competing request, memory pressure
+or a more recent checkpoint can prevent reuse.
+
+Check `usage.prompt_tokens_details.cached_tokens` on the revision.
+The retained state is evictable. Exact cached states use more memory than
+the default INT8 format and switching between them can change replies.
+See [the edit measurements](performance.md#editing-a-long-prompt).
 
 ### Network and authentication
 
@@ -556,15 +595,29 @@ excess vector capacity, job metadata, allocator overhead and reader stacks are
 additional, and oversized stages grow their scratch. Other models ignore a
 size with a warning.
 
-- A step's rows are staged before its PLE layer gathers them: the CPU copies
-  each distinct row the step reads once into a small Shared buffer of the
-  step's scratch, from the cache or, for the rows it lacks, with uncached
-  (`F_NOCACHE`) row reads (90 bytes for IQ4_NL, 170 for Q8_0) by the engine's
-  32 SSD readers, which streamed experts share (`SsdReaders`,
-  `runtime/model/SsdReaders.hpp`), and the staging thread itself
-  (`SparseRowStore`, `runtime/model/SparseRowStore.hpp`). The gather then
-  reads them with the table's own kernel, so a row's values are computed
-  exactly as from the table.
+- Before the PLE layer gathers its rows, the CPU copies each distinct row
+  into a small shared buffer in the step's scratch. The staging thread and
+  the engine's 32 SSD readers fetch any missing rows (90 bytes for IQ4_NL,
+  170 for Q8_0). Streamed experts share these readers
+  (`runtime/model/SsdReaders.hpp` and `runtime/model/SparseRowStore.hpp`).
+  The gather uses the table's own kernel, so it computes each row exactly
+  as it would from the table.
+- Row reads use `F_NOCACHE` with one exception. For a streamed MLX affine
+  table with 128 values per row and 5-bit codes in groups of 32, the engine
+  lets macOS cache pages of scales and biases if the two together fit in
+  5% of physical memory. It opens separate handles with read-ahead disabled.
+  If any handle cannot be opened, verified against the original file or
+  configured, all reads use the original handles. The 80 bytes of codes per
+  row always use `F_NOCACHE`.
+  The system decides how many pages to keep. These reclaimable pages are
+  outside the row cache reservation and can displace other files from the
+  system cache. For Qwen4-35B-A3B oQ5e, the scales and biases occupy about
+  2.38 GiB of the 14.31 GiB table, so a 48 GiB Mac qualifies.
+  When enabled, `/status` reports the eligible payload size under
+  `streamed_table.file_cache_payload_bytes`. This value stays fixed as
+  macOS brings pages in and reclaims them.
+  Set `OSPLASHMLX_PLE_FILE_CACHE=0` before starting the server to keep
+  using the original handles without changing the row cache size.
 - A prefill knows its rows on the CPU and stages them before its command is
   submitted. A decode cycle's rows are those of the draft's proposals, which
   only the GPU has: the verify hashes them on the GPU, and a host step of the
@@ -588,23 +641,40 @@ size with a warning.
   allocations, and the startup memory audit bounds it by the plan and counts
   it toward the hard budget beside Metal's footprint since the weights that
   serve began to load. It is not released while idle.
-- Once the weights that serve loaded, before the engine is ready, the engine
-  writes every page of the cache's rows, ids, recency links and index
-  (`SparseRowStore::commit`), so that the cache holds all of its host memory
-  from the start: the host memory the engine measures from then on, which
-  the start's checks and the expert store's growth go by, counts the whole
-  cache rather than the rows read so far. Auto's cache takes its share at
-  most; a `--ple-memory` size takes all of it. Stages and prefetches allocate their
-  working memory as they run.
-- `/status` reports it under `streamed_table`: the table and its bytes, the
-  cache's size, capacity, rows and evictions; per use (`prefill`, `decode`)
-  its stages, requested and distinct rows, hits, reads, hit rate and stage
-  latency (`stage_ms`); the reads' bytes, retries, errors and latency
-  (`read_ms`); the prefetches; and `poisoned` with the `failure`. A latency is
-  a histogram in milliseconds: `p50`, `p95` and `p99` (within a factor of
-  two), `max`, `total` and `samples`.
+- With `--ple-memory auto`, the engine touches the cache index at startup
+  and fills the slots as it reads distinct rows. Startup checks and the
+  memory governor subtract the unfilled slots from both host memory
+  estimates. The reservation falls as slots fill. With an explicit size,
+  the engine touches every cache page at startup. In both cases stages
+  and prefetches allocate their working memory as they run.
+- `/status` reports the table and its size under `streamed_table`, along
+  with cache size, capacity, rows and evictions. For each use (`prefill`,
+  `decode`) it gives stages, requested and distinct rows, hits, reads,
+  hit rate and stage latency (`stage_ms`). The read counters give logical
+  row bytes (`read_bytes`), retries, errors and latency (`read_ms`).
+  SSD traffic can be much higher when reads fetch whole pages. The same
+  section reports prefetches, `poisoned` and `failure`. Latency histograms
+  are in milliseconds with `p50`, `p95` and `p99` (within a factor of two),
+  `max`, `total` and `samples`.
 
 ### Streamed experts
+
+`--activations auto-streamed` opts into the resident INT8 expert math
+for streamed prefill. It follows explicit `auto` for other operations.
+It leaves the decision to stream to the memory planner and
+`--expert-memory`. On M5 and later, it applies to SiLU experts with
+eligible affine weights in every layer, in chunks above 64 rows with
+at least six routes per expert on average. For Qwen4-35B-A3B that's
+192 rows. Decode and smaller chunks keep the staged expert passes.
+This can change answers compared with streamed `auto`. Only the
+activations are rounded. The expert weights keep their stored precision.
+
+Check the startup line for `streamed INT8 expert prefill enabled` or
+`streamed INT8 expert prefill inactive`. An inactive path still uses
+explicit `auto` for other operations, even on a checkpoint whose default
+is `bf16`. The `identity.cache.activations` field in `/status` reports
+the selected policy. It stays `auto-streamed` in either case, with its
+own [persistent cache](#persistent-cache).
 
 Where memory cannot hold every routed expert of a MoE target beside the
 context (`--expert-memory auto`, the default,
@@ -632,26 +702,42 @@ off` loads every expert, as a SIZE that holds them all does.
   resident: after the layer's routing, a host step of the command claims
   slots for them, recycled by adaptive replacement (ARC: the experts decode
   steps route again stay while the others pass through, and a prompt's
-  experts go first), and reads them from their
-  files into a staging of a decode cycle's experts on the engine's SSD
-  readers, and a repack kernel writes them into their slots before the expert
-  passes over them run. A load of at most 32 rows (a decode step's under
-  `--verify-rows auto`, which never takes more at any lanes, or a prompt
-  chunk's) is one such round; a longer command's loads, a `--verify-rows all`
-  step's of five lanes or more among them, take as many rounds as its rows may
-  route experts, each staging half of the staging while the other half is
-  read ahead. The kernels find every routed expert through a table of its slot
-  and the chunks that hold its slots, so resident experts, one chunk of every
-  expert, and streamed experts run the same kernels.
+  experts go first). The SSD readers bring missing weights into a staging
+  buffer. A repack kernel writes them into their slots before use.
+  A load of at most 32 rows usually takes one round. A compact store for
+  MLX 5-bit experts in groups of 64 uses 132 staging places when every
+  layer has the same layout and routes eight of 256 experts per row,
+  through 92 layer applications. Longer loops use full staging so
+  their extra layers fit the Metal command queue.
+  It reserves four places for reads still in progress and can stage at
+  least 128 experts per round. Up to 16 rows fit in one round. Larger
+  loads schedule two rounds. If the first covers every miss, a decode
+  step of 17–32 rows skips the second host step and repacks once.
+  Compact staging leaves room for more resident experts under
+  the same memory limit. The kernels find each routed expert through a slot table
+  and the chunks that hold the slots.
+- A long prompt can route almost every expert. When all three projections
+  use MLX planes directly, the store counts how many rows routed each
+  expert. Among the slots filled only by long prompts, each layer gets
+  a chance to keep its busiest experts for the first decode step. The
+  store uses its existing slots and leaves the routing unchanged.
+  When an MLX AF5G64 store holds at least half the experts of that size and
+  warmup leaves no eviction history, the first prompt can also rank
+  the experts loaded during synthetic startup steps. Their weights
+  remain in place.
 - The grouping puts the tiles of the experts already resident first and those
-  a load brings last (their slot-table entry is marked absent). Every
-  command's expert passes over the resident ones and the shared expert, each
-  of its chunks', run while its load's first host step reads from the SSD, on
-  the grouping's copy of the slot table; the passes over the experts it
-  brought and the combine run after the repack, through a second table of the
-  slots the load routed, which the host step writes and the GPU reads no
-  earlier. Outputs are bitwise the same: each expert's tiles, their kinds and
-  the combine order do not change.
+  a load brings last. Each chunk uses the grouping's slot table for
+  resident and shared experts. The first chunk can run those passes
+  while the host reads from the SSD. After repacking, the passes over
+  newly loaded experts use the slot table the host filled. Each chunk
+  combines its results before the next chunk reuses the workspace.
+  With the same expert arithmetic, splitting the tiles this way preserves
+  each expert's tile kind and the combine order.
+- Under `auto`, switching between a fully resident model and a streamed
+  store can change expert prefill from INT8 to bf16. Both runs share the
+  same persistent cache if only `--expert-memory` changes. To compare
+  them on a fresh prompt, omit `--persistent-cache` or use a separate
+  `--cache-dir` for each run.
 - An expert's rows a GGUF stores as they are are read straight into the
   staging (`F_NOCACHE`, widened to whole 16 KiB pages, which the kernel reads
   without the buffer cache: an M5 Pro reads 460 KiB pieces from four threads
@@ -659,7 +745,10 @@ off` loads every expert, as a SIZE that holds them all does.
 - An MLX checkpoint's experts are read the same way as the checkpoint stores
   them: each projection's codes, scales and biases, nine ranges an expert,
   and the repack kernel builds the slot's planes from them, bitwise those of
-  the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
+  the expert loaded whole. When the SSD readers have yet to start a predicted
+  expert, the load can read its planes together with those of adjacent
+  experts. This avoids reading shared page boundaries twice without changing
+  the size of the store. Experts a checkpoint stores otherwise (NVFP4 or FP8
   with a tensor scale, rows the image permutes) are built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an
   expert reads within 3-12% of nine on a 48 GB M5 Pro and a 24 GB M6, so an
@@ -669,16 +758,29 @@ off` loads every expert, as a SIZE that holds them all does.
   mlx-community/Qwen3.8-Flash-Next-4bit`, its DFlash2 draft chosen as for the
   GGUF), its experts and PLE table streamed by default on a Mac that cannot
   hold its 104 GB.
-- While the GPU repacks a round or runs a layer, the next round's experts or
-  the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a load of a cycle's rows; after a
-  long prefill chunk's last repack, one more host step reads nearly all of the
-  next block's into the whole staging. A load takes the read-ahead over without
-  waiting for its reads of experts it does not route, and a read ahead of an
-  expert no load routes may fail without failing anything. A decode step
-  loads and predicts only the experts its lanes' rows route, none of a row of
-  no lane ([Drafts](models.md#drafts)); the selector writes those rows before
-  the step's load.
+- While the GPU repacks a round or runs a layer, the SSD readers can use
+  free staging places for the next round's experts. For a short cycle,
+  the next layer's router can predict its experts from this layer's input.
+  After the last repack of a long chunk (rows × top-K ≥ three times
+  the experts per layer), another host step can use the whole staging
+  buffer for the next layer. A load waits for an unused prediction
+  only if it needs that place in the staging buffer. If a speculative read
+  fails, the load retries it only when it needs the expert. Only the rows
+  assigned to [decode lanes](models.md#drafts) contribute to that step's
+  routes and predictions.
+- On a 20-core Apple10 GPU (M5 Pro), a compact Qwen4-35B-A3B store
+  can narrow read-ahead during prefill of the 40-layer model. For
+  consecutive groups of at least 512 tokens from one request, it
+  limits read-ahead to missing experts the same layer routed in the
+  previous group. Gaps and batches with multiple requests use ordinary
+  read-ahead. The layer loads any other expert it needs on demand.
+- Decode can skip prediction for the next layer when all three routed
+  projections use MLX AF5G64 planes directly and live slots can hold
+  at least half the experts across layers sharing that layout. The
+  limit is eight rows across all lanes. It rises to 32 rows only for
+  compact stores with a hidden size of 2048 and an expert intermediate
+  size of 512 on a 20-core Apple10 GPU. Long chunks keep read-ahead.
+  The layer still loads every missing expert it routes.
 - Experts of one format share their slots, held in chunks, each a buffer of
   its own of at most the device's largest buffer (`maxBufferLength`). One
   chunk holds each format's floor: under auto every slot when KV can spill
@@ -773,9 +875,9 @@ off` loads every expert, as a SIZE that holds them all does.
   released), its experts and those resident;
   per use (`prefill`, `decode`) its loads, the distinct experts they routed,
   those read and of them those read ahead, the experts read ahead whole, the
-  hit rate, the bytes read and the host steps' round trips, one per round
-  (`host_steps`: `pickup_ms`, `work_ms`, `resume_ms`); and the `failure` that
-  stopped it.
+  hit rate and the bytes read. `host_steps` reports `pickup_ms`,
+  `work_ms` and `resume_ms` for the rounds that ran and any separate
+  read-ahead steps. `failure` reports what stopped the store.
 
 ### KV cache precision
 
@@ -1045,10 +1147,11 @@ refused.
 Files live in `~/Library/Caches/Splash/prefix-cache/<namespace>/` (mode 0700;
 `--cache-dir` sets the root, which the engine keeps out of Time Machine when it
 creates it). The namespace digests the weights' manifest, the KV and state
-layouts, the YaRN factor (of a `--max-context` past 256K), `--activations bf16` and the
-cache format, so no model reads another's cache and a start with `--activations bf16` never
-restores what one with `auto` computed, or the other way round (`auto` adds no line of
-its own). The manifest names each image's path, declared size and
+layouts, the YaRN factor (of a `--max-context` past 256K), the activation
+policy and the cache format. The `auto`, `bf16` and `auto-streamed`
+policies each use a separate persistent cache, even on a GPU or model
+where two policies plan the same operations. Existing `auto` and `bf16`
+caches keep their names. The manifest names each image's path, declared size and
 header, the format each of its tensors loads in (so a model's 16-bit projections loaded
 under `--weights auto` and under `--weights original` keep two caches, and a model without them one), and the SHA-256 of the assembly's `model.json`, which records the
 resolved sources and each linked file's path, size, times and digest

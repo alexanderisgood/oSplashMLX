@@ -7,7 +7,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 namespace {
@@ -56,7 +55,8 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
 
 PreparedInput HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                              HyperShape shape, uint32_t rows, metal::MetalBuffer branch, LinearScratch scratch, LinearInput layout) {
+                              HyperShape shape, uint32_t rows, metal::MetalBuffer branch, LinearScratch scratch,
+                              LinearInput layout, HyperMixPair pair) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
@@ -69,21 +69,29 @@ PreparedInput HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalB
     requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
   if (injects || combines) requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
   if (combines) requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
+  if (pair.mixerWeights || pair.mixerOutput) {
+    if (!injects || !combines || layout != LinearInput::PrefillInt8)
+      throw std::invalid_argument("a paired hyper norm requires combining, injecting INT8 mixes");
+    requireBytes(pair.mixerWeights, weightBytes(shape, rows), "hyper mixer weights");
+    if (pair.mixerOutput)
+      requireBytes(pair.mixerOutput, bfloat16Bytes(rows, shape.hidden), "hyper mixer output");
+  }
   // A mix binds its norm in the slots it does not use.
-  std::vector<metal::MetalBuffer> bindings{std::move(streams),
-                                           norm.buffer,
-                                           injects ? inject : norm.buffer,
-                                           normalized,
-                                           injects || combines ? weights : norm.buffer,
-                                           combines ? branch : norm.buffer};
+  metal::BufferList bindings{std::move(streams), norm.buffer, injects ? inject : norm.buffer, normalized,
+                             injects || combines ? weights : norm.buffer, combines ? branch : norm.buffer};
   // An injecting mix of decode's few rows runs a threadgroup of a quarter per
   // stream each, the rest one of kThreads (kernels/shared/hyper_connection.metal).
   if (layout == LinearInput::PrefillInt8) {
     requirePrefillInt8Scratch(scratch, shape.width(), gguf_prefill_storage_rows(rows));
     bindings.push_back(scratch.input);
     bindings.push_back(scratch.sums);
-    graph.add(hyperNormKernel(false, shape.hidden, combines) + "_int8", std::move(bindings), hyperParams(shape, rows, injects),
-              {rows, 1, 1}, {kThreads, 1, 1});
+    std::string kernel = hyperNormKernel(false, shape.hidden, combines) + "_int8";
+    if (pair.mixerWeights) {
+      kernel += pair.mixerOutput ? "_replay" : "_defer";
+      bindings.push_back(pair.mixerWeights);
+      bindings.push_back(pair.mixerOutput ? pair.mixerOutput : branch);
+    }
+    graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1}, {kThreads, 1, 1});
     return {normalized, layout};
   }
   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
@@ -171,6 +179,39 @@ bool HyperConnection::addUpMix(metal::CommandGraph &graph, metal::MetalBuffer lo
   graph.add(kernel, {low, w.plane0, w.plane1Slot(), w.meta, normalized, mixed}, hyperParams(shape, workload.rows),
             {shape.hidden / GGUF_COLUMN_COLUMNS, 1, 1},
             {column ? GGUF_COLUMN_THREADS : shape.streams * 32, 1, 1});
+  return true;
+}
+
+bool HyperConnection::addPrefillUpMix(metal::CommandGraph &graph, metal::MetalBuffer low, const Projection &up,
+                                      const LinearPlan &plan, metal::MetalBuffer normalized, metal::MetalBuffer mixed,
+                                      HyperShape shape, const LinearScratch &lowTable, const LinearScratch &mixTable,
+                                      uint32_t scaleRows) {
+  const auto &segments = up.blocks().segments;
+  const auto workload = plan.workload();
+  const uint32_t rows = workload.rows;
+  if (!rows || !shape.hidden || shape.hidden % GGUF_TILE_COLUMNS || shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS ||
+      !shape.rank || shape.rank % GGUF_PREFILL_INT8_GROUP || plan.preparedLayout() != LinearInput::PrefillInt8 ||
+      workload.epilogue != LinearEpilogue::None || plan.destination() != FloatOutput::BFloat16 ||
+      up.rotation || up.planeInputs() || segments.size() != 1 || segments.front().isFloat() ||
+      segments.front().outputSize != shape.width() || up.inputSize != shape.rank ||
+      workload.matrix != LinearMatrix{shape.width(), shape.rank}) return false;
+  const auto &w = segments.front();
+  if (w.formatId != GGUF_FMT_AF8G64 && w.formatId != GGUF_FMT_AF6G64) return false;
+  requireSegmentPlanes(w, "hyper up");
+  requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper up normalized");
+  requireBytes(mixed, bfloat16Bytes(rows, shape.hidden), "hyper up mix");
+  if (!scaleRows) scaleRows = plan.storageRows();
+  if (scaleRows < rows) throw std::invalid_argument("short hyper INT8 scale stride");
+  requirePrefillInt8Scratch(mixTable, shape.hidden, scaleRows);
+  addLow(graph, low, shape, rows, lowTable, LinearInput::PrefillInt8);
+  const uint32_t rowTiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+  const uint32_t tiles = (shape.hidden / GGUF_TILE_COLUMNS) * rowTiles;
+  graph.add(std::string("hyper_up_mix_int8_") + w.name(),
+            {lowTable.input, lowTable.sums, w.plane0, w.plane1Slot(), w.meta, normalized, mixed,
+             mixTable.input, mixTable.sums},
+            HyperMixInt8Params{hyperParams(shape, rows), scaleRows},
+            {GGUF_PREFILL_INT8_WALK, (tiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK, 1},
+            {shape.streams * GGUF_PREFILL_INT8_THREADS, 1, 1});
   return true;
 }
 

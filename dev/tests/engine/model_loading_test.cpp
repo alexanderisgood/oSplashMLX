@@ -1376,7 +1376,7 @@ constexpr uint32_t kPleShards = 3, kPleShardRows = 64;
 // Its tensors: every hyper-connection and PLE norm a stored w of 0.5 (1.5
 // multiplies), the hash's buffers and the table's shards of random codes,
 // scales and biases; zeros elsewhere.
-std::vector<SyntheticTensor> flashNextTensors(const Qwen4ExpLayout &g) {
+std::vector<SyntheticTensor> flashNextTensors(const Qwen4ExpLayout &g, uint32_t tableBits = 4) {
     std::vector<SyntheticTensor> result;
     uint32_t seed = 4000;
     const auto random = [&](uint64_t bytes) {
@@ -1393,9 +1393,9 @@ std::vector<SyntheticTensor> flashNextTensors(const Qwen4ExpLayout &g) {
         return data;
     };
     const auto quantized = [&](const std::string &module, uint64_t rows, uint64_t columns, uint64_t experts = 1,
-                               bool random32 = false) {
+                               bool random32 = false, uint32_t bits32 = 4) {
         const bool wide = module.ends_with(".gate") || module.ends_with("shared_expert_gate");
-        const uint32_t bits = wide ? 8 : 4, group = wide ? 64 : 32;
+        const uint32_t bits = wide ? 8 : bits32, group = wide ? 64 : 32;
         const auto shape = [&](uint64_t last) {
             return experts > 1 ? std::vector<uint64_t>{experts, rows, last} : std::vector<uint64_t>{rows, last};
         };
@@ -1466,7 +1466,7 @@ std::vector<SyntheticTensor> flashNextTensors(const Qwen4ExpLayout &g) {
         int64s(e + "ple_embedding.ngram_heads_vocab_sizes", {47, 47, 47, 47});
         for (uint32_t shard = 0; shard < kPleShards; ++shard)
             quantized(e + "ple_embedding.ngram_embedding.shards." + std::to_string(shard), kPleShardRows,
-                      g.pleHeadDimension, 1, true);
+                      g.pleHeadDimension, 1, true, tableBits);
     }
     hyper("language_model.model.hyper_connection_mixer.", false);
     quantized("language_model.lm_head", g.vocabularySize, hidden);
@@ -1474,24 +1474,23 @@ std::vector<SyntheticTensor> flashNextTensors(const Qwen4ExpLayout &g) {
     return result;
 }
 
-// The af4g32 native row of row `row` of a synthetic module of `columns`
-// inputs: per group of 32 its scale, its bias and its 16 bytes of codes
-// (metal/abi/QuantFormat.h), from the module's tensors as MLX stores them.
-std::vector<uint8_t> af4g32Row(const std::vector<SyntheticTensor> &tensors, const std::string &module, uint64_t row,
-                               uint64_t columns) {
+// Native affine row built from the synthetic tensors, with two bytes each
+// for scale and bias followed by the packed codes for each group of 32.
+std::vector<uint8_t> affine32Row(const std::vector<SyntheticTensor> &tensors, const std::string &module, uint64_t row,
+                                 uint64_t columns, uint32_t bits = 4) {
     const auto data = [&](const std::string &name) -> const std::vector<uint8_t> & {
         return std::find_if(tensors.begin(), tensors.end(), [&](const SyntheticTensor &t) { return t.name == name; })
             ->data;
     };
     const auto &codes = data(module + ".weight"), &scales = data(module + ".scales"),
                &biases = data(module + ".biases");
-    const uint64_t groups = columns / 32;
+    const uint64_t groups = columns / 32, codeBytes = 4 * bits;
     std::vector<uint8_t> result;
     for (uint64_t group = 0; group < groups; ++group) {
-        const uint64_t at = (row * groups + group) * 2, code = (row * groups + group) * 16;
+        const uint64_t at = (row * groups + group) * 2, code = (row * groups + group) * codeBytes;
         result.insert(result.end(), scales.begin() + at, scales.begin() + at + 2);
         result.insert(result.end(), biases.begin() + at, biases.begin() + at + 2);
-        result.insert(result.end(), codes.begin() + code, codes.begin() + code + 16);
+        result.insert(result.end(), codes.begin() + code, codes.begin() + code + codeBytes);
     }
     return result;
 }
@@ -1501,12 +1500,24 @@ std::vector<uint8_t> af4g32Row(const std::vector<SyntheticTensor> &tensors, cons
 // as the F32 1 + w, its indexer's queries and key the rows of index_qk_proj
 // as float segments, its PLE hash from the embedding's buffers and its table
 // from its shards, loaded or streamed: a streamed row is its shard's codes,
-// scales and biases as the af4g32 native row of each group's scale, bias and
-// codes.
-void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &root) {
-    const Qwen4ExpLayout target = syntheticFlashNext();
-    const std::vector<SyntheticTensor> tensors = flashNextTensors(target);
-    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", tensors);
+// scales and biases. Exercise both a regular af4g32 table and the af5g32
+// table with 128 columns whose scales and biases use separate readers.
+void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &root, uint32_t tableBits,
+                            uint32_t columns) {
+    Qwen4ExpLayout target = syntheticFlashNext();
+    target.pleHeadDimension = columns;
+    const std::vector<SyntheticTensor> tensors = flashNextTensors(target, tableBits);
+    // Codes and scales share a file with the layers. One other file holds
+    // the biases of all three table shards.
+    std::vector<SyntheticTensor> body, biases;
+    for (const auto &tensor : tensors) {
+        const bool separate = tensor.name.find(".ngram_embedding.") != std::string::npos &&
+                              tensor.name.ends_with(".biases");
+        (separate ? biases : body).push_back(tensor);
+    }
+    const auto model = root / "target" / "model.safetensors", bias = root / "target" / "bias.safetensors";
+    splash::test::writeSyntheticShard(model, body);
+    splash::test::writeSyntheticShard(bias, biases);
     splash::model::WeightImages images(backend, "sources");
     splash::model::SafetensorsTargetLoader loaded(backend, images, root / "target",
                                                    splash::model::safetensorsTargetPlan(target));
@@ -1531,7 +1542,7 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
     for (const auto &[projection, row] : {std::pair{&layer1.indexer->query, uint64_t{0}},
                                           std::pair{&layer1.indexer->key, uint64_t{target.indexerHeads} *
                                                                               target.indexerHeadDimension}}) {
-        const std::vector<uint8_t> expected = af4g32Row(tensors, qk, row, target.hiddenSize);
+        const std::vector<uint8_t> expected = affine32Row(tensors, qk, row, target.hiddenSize);
         const auto *rows = static_cast<const uint8_t *>(projection->blocks().segments.front().plane0.contents());
         require(std::equal(expected.begin(), expected.end(), rows),
                 "an MLX Flash-Next's indexer row " + std::to_string(row) + " of index_qk_proj is not its first");
@@ -1540,32 +1551,114 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
                 weights.pleHash.headOffsets == std::vector<uint32_t>{0, 47, 94, 141} &&
                 weights.pleHash.headVocabularies == std::vector<uint32_t>(4, 47) &&
                 weights.pleHash.tableRows == kPleShards * kPleShardRows && !weights.streamedTable &&
-                weights.pleTable.rows().formatId == quant_affine_format_of(4, 32),
+                weights.pleTable.rows().formatId == quant_affine_format_of(tableBits, 32),
             "an MLX Flash-Next's PLE hash or table is not its checkpoint's");
 
-    // Streamed, rows across the shards' boundaries.
+    constexpr const char *key = "OSPLASHMLX_PLE_FILE_CACHE";
+    const char *prior = std::getenv(key);
+    const bool wasSet = prior != nullptr;
+    const std::string previous = wasSet ? prior : "";
+    require(unsetenv(key) == 0, "could not select default PLE reads");
+    // Give the first shard two fixture-owned views. With no reads in
+    // flight we can distinguish a cached copy from the original view.
+    std::array<splash::model::SourceTensor, 2> views;
+    auto plan = splash::model::safetensorsTargetPlan(target);
+    plan.images = [images = plan.images, &views](const auto &checkpoint, auto options) {
+        auto result = images(checkpoint, options);
+        auto &source = result.images.back().copies.at(0).source.safetensors;
+        views = {*source.scales, *source.biases};
+        source.scales = &views[0];
+        source.biases = &views[1];
+        return result;
+    };
     splash::model::WeightImages streamedImages(backend, "sources");
     splash::model::SafetensorsTargetLoader streaming(
-        backend, streamedImages, root / "target", splash::model::safetensorsTargetPlan(target),
-        {.cacheBytes = 1 << 20, .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders)});
+        backend, streamedImages, root / "target", plan,
+        {.cacheBytes = 1 << 20, .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders),
+         .prefetchRows = 2});
     const Qwen4ExpWeights streamed =
         splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
-    require(streamed.streamedTable && streamed.pleFormat == quant_affine_format_of(4, 32),
+    require(streamed.streamedTable && streamed.pleFormat == quant_affine_format_of(tableBits, 32),
             "an MLX Flash-Next's table did not stream");
     const uint32_t rowBytes = streamed.streamedTable->table().rowBytes;
-    const std::vector<uint32_t> ids{0, 63, 64, 191, 130};
+    const uint64_t expectedPayload = tableBits == 5 ? 16 * streamed.streamedTable->table().rows : 0;
+    require(streamed.streamedTable->stats().fileCachePayloadBytes == expectedPayload,
+            "wrong payload size for streamed affine coefficients");
+    // All source files are still intact. A reader selected with caching
+    // disabled must see the restored length, even after unsetenv.
+    const uint64_t saved = std::exchange(views[0].bytes, 0);
+    require(setenv(key, "0", 1) == 0, "could not disable cached PLE reads");
+    const auto disabled = streaming.streamTable();
+    require(unsetenv(key) == 0, "could not restore default PLE reads");
+    views[0].bytes = saved;
+    require(disabled && disabled->store && !disabled->store->stats().fileCachePayloadBytes,
+            "disabling the file cache did not use the uncached PLE reader");
+    // A replacement with matching size and modification time must be
+    // invisible to both an existing reader and a newly created store.
+    for (auto &tensor : biases) std::fill(tensor.data.begin(), tensor.data.end(), 0);
+    const auto replacement = root / "replacement";
+    // Hold an old identity of the replacement to force the second open
+    // to fail independently of how the filesystem names unlinked files.
+    std::ofstream(replacement, std::ios::binary).close();
+    const splash::model::WeightSource stale(replacement);
+    splash::test::writeSyntheticShard(replacement, biases);
+    std::filesystem::last_write_time(replacement, std::filesystem::last_write_time(bias));
+    std::filesystem::rename(replacement, bias);
+    const auto reopened = streaming.streamTable();
+    require(reopened && reopened->store, "replacement prevented streaming from the open checkpoint");
+    streamedImages.release();
+    splash::test::restoreWeights(streamedImages);
+
+    // The first open can succeed but the second cannot. The reader
+    // must drop both provisional views. A retained scale copy would
+    // still have a zero length after we restore the fixture below.
+    require(views[0].file->openCachedForRandomReads() && !stale.openCachedForRandomReads(),
+            "expected a usable scale file and a stale bias file");
+    const auto original = views;
+    views[0].bytes = 0;
+    views[1].file = &stale;
+    const auto fallback = streaming.streamTable();
+    if (wasSet) require(setenv(key, previous.c_str(), 1) == 0, "could not restore PLE read setting");
+    require(fallback && fallback->store && !fallback->store->stats().fileCachePayloadBytes,
+            "failed coefficient setup did not fall back for every plane");
+
+    const std::vector<uint32_t> ids{0, 63, 64, 191, 130, 64};
     std::vector<uint8_t> rows(ids.size() * rowBytes);
     std::vector<uint32_t> slots(ids.size());
-    streamed.streamedTable->stage(ids, rows, slots, splash::model::SparseRowUse::Decode);
-    for (size_t index = 0; index < ids.size(); ++index) {
-        const uint32_t shard = ids[index] / kPleShardRows, row = ids[index] % kPleShardRows;
-        const std::vector<uint8_t> expected = af4g32Row(
-            tensors, "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards." + std::to_string(shard),
-            row, target.pleHeadDimension);
-        require(expected.size() == rowBytes &&
-                    std::equal(expected.begin(), expected.end(), rows.begin() + uint64_t{slots[index]} * rowBytes),
-                "an MLX Flash-Next's streamed PLE row " + std::to_string(ids[index]) +
-                    " is not its shard's group scales, biases and codes");
+    const auto stage = [&](splash::model::SparseRowStore &store) {
+        return store.stage(ids, rows, slots, splash::model::SparseRowUse::Decode);
+    };
+    const auto stores = {streamed.streamedTable.get(), disabled->store.get(), reopened->store.get(),
+                         fallback->store.get()};
+    for (auto *store : stores) {
+        // Only the initial AF5 reader must have both private copies.
+        if (store != streamed.streamedTable.get() || tableBits != 5 || columns != 128) views = original;
+        std::fill(rows.begin(), rows.end(), 0);
+        std::fill(slots.begin(), slots.end(), UINT32_MAX);
+        store->prefetch(std::array<uint32_t, 2>{63, 64});
+        store->drainPrefetch();
+        const auto result = stage(*store);
+        const auto stats = store->stats();
+        require(result.uniqueRows == 5 && result.hitRows == 2 && stats.readBytes == 5 * rowBytes &&
+                    stats.cacheCapacityRows == splash::model::SparseRowStore::cacheRowsFor(
+                        (1 << 20) - splash::model::SparseRowStore::workingBytes(rowBytes, 2, 0), rowBytes) &&
+                    stats.cacheBytes <= (1 << 20) && !stats.readRetries && !stats.readErrors,
+                "streamed row accounting changed across prefetch and stage");
+        for (size_t index = 0; index < ids.size(); ++index) {
+            const uint32_t shard = ids[index] / kPleShardRows, row = ids[index] % kPleShardRows;
+            const std::vector<uint8_t> expected = affine32Row(
+                tensors, "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards." + std::to_string(shard),
+                row, target.pleHeadDimension, tableBits);
+            require(slots[index] < result.uniqueRows && expected.size() == rowBytes &&
+                        std::equal(expected.begin(), expected.end(), rows.begin() + uint64_t{slots[index]} * rowBytes),
+                    "an MLX Flash-Next's streamed PLE row " + std::to_string(ids[index]) +
+                        " is not its shard's group scales, biases and codes");
+        }
+    }
+    std::filesystem::resize_file(model, 0);
+    for (auto *store : stores) {
+        rejects([&] { stage(*store); }, "written while", "a warm stage ignored a changed source");
+        require(store->stats().poisoned, "a changed source left the table available");
     }
 }
 
@@ -1851,7 +1944,7 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
     for (size_t index = 0; index < ids.size(); ++index) {
         const uint32_t head = ids[index] / 47, row = ids[index] % 47;
         const std::vector<uint8_t> expected =
-            af4g32Row(communityTensors, "model.layers.0.ple.ple_embedding.ngram_embedding." + std::to_string(head), row,
+            affine32Row(communityTensors, "model.layers.0.ple.ple_embedding.ngram_embedding." + std::to_string(head), row,
                       target.pleHeadDimension);
         require(expected.size() == streamedRowBytes &&
                     std::equal(expected.begin(), expected.end(),
@@ -1891,7 +1984,8 @@ int main(int argc, const char *argv[]) {
         testSyntheticBlockModel(production, temporary.path() / "block-model");
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
         testSyntheticFlintModel(production, temporary.path() / "flint-model");
-        testSyntheticFlashNext(production, temporary.path() / "flash-next");
+        testSyntheticFlashNext(production, temporary.path() / "flash-next", 4, 64);
+        testSyntheticFlashNext(production, temporary.path() / "flash-next-af5", 5, 128);
         testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");
         testSyntheticLoopAdapter(production, temporary.path() / "loop-adapter");
         for (const auto checkpoint : {splash::test::FloatCheckpoint::ModelOptimizer,

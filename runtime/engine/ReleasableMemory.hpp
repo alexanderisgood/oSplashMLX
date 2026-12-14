@@ -12,8 +12,8 @@
 namespace splash::engine {
 
 // What the engine gives back while idle (EngineConfig::weights): the weight
-// memory's parts in the order they come back (the weights' images, then any
-// store of streamed weights, model::ExpertStore) and, when the prefill FFN
+// memory's parts in the order they come back (the weights' images, the
+// runtime arenas, then any store of streamed weights) and, when the prefill FFN
 // splits with the Neural Engine, the split's program in the ANE service
 // (ops::AneFfn::release). release() releases every part, then the program.
 // restore() takes back the first part released, a call at a time as the part
@@ -38,6 +38,12 @@ public:
       : parts_(std::move(parts)), split_(std::move(split)) {
     std::erase(parts_, nullptr);
     if (parts_.empty()) throw std::invalid_argument("releasable memory without the weights' images");
+  }
+
+  // Called once before creating the loop. Rebuild the arenas after the
+  // images are resident and before an expert store can grow above its floor.
+  void addArenas(model::WeightMemory *arenas) {
+    if (arenas) parts_.insert(parts_.begin() + 1, arenas);
   }
 
   // The parts': the program comes back after them.

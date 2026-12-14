@@ -154,6 +154,8 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
         writeLatency(w, counters.stage);
       });
     }
+    if (table->fileCachePayloadBytes)
+      w.field("file_cache_payload_bytes", table->fileCachePayloadBytes);
     w.field("read_bytes", table->readBytes)
         .field("read_retries", table->readRetries)
         .field("read_errors", table->readErrors)
@@ -424,7 +426,7 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
           .field("dtype", kv::storageFormatName(kvFormat, cacheIdentity.kvLayout.valuesTokenMajor))
           .field("block_tokens", kv::kPageTokens)
           .field("cached_states", cacheIdentity.cachedStates)
-          .field("activations", cacheIdentity.activations == ops::Int8Activations::On ? "auto" : "bf16")
+          .field("activations", ops::activationsName(cacheIdentity.activations))
           .key("rope_scaling");
       writeRopeScaling(w, cacheIdentity.ropeScaling);
     });

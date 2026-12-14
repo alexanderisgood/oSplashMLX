@@ -22,9 +22,11 @@
 // its own (Runtime::warmupDecodeBatch), each the median of its replays, and
 // adapt to eligible serving cycles.
 //
-// A step's lane cap follows its rows: the wide cap where the lanes' chances
-// give a lane more than a draft's block of them, priced at what the wide cap
-// adds at a draft's block a lane. On a 48 GB M5 Pro that is within 1.1% on
+// Compare both lane caps where the narrow cap can fill the step. Taking a
+// lane past its first block can cost a second pass over a long history
+// while another lane still has useful rows in its first block. Price the
+// wide cap's surcharge at a draft's block a lane. On a 48 GB M5 Pro
+// this predicts the surcharge to within 1.1% on
 // Qwen3.8-27B and Qwen3.6-35B-A3B, but the wide cap adds 1.7% to 2.6% to the
 // 35B's steps of a row a lane, so a step no lane needs it for keeps the
 // narrow one.
@@ -83,9 +85,9 @@ public:
   // through the origin of eligible cycles' wall less their price on their
   // passes over history, each cycle's weight decaying by a 64th a cycle, the
   // acceptance fit's refit period (VerifyBudget::kRefitCycles), a half-life of
-  // 44 cycles, a second or two of decode; a cycle of more than twice its
-  // predicted cost, a stall, counts at twice it, so that k grows to a cost
-  // of passes the table lacks however far it is from none. At short
+  // 44 cycles, a second or two of decode. The fit caps a sample at twice
+  // its prediction. Serving first filters out severe stalls and very
+  // short histories (observeStep). At short
   // histories k is no pass's cost but what serving's cycles cost over the
   // start's table, over a small regressor (Qwen3.6-35B-A3B at 512-token
   // prompts: 0.49-1.43 on a 24 GB M6 and 0.56-5.16 on a 16 GB M4, against the
@@ -185,7 +187,11 @@ public:
   // cost, less the table's price on its passes over history teaches k.
   void observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
                       std::span<const uint64_t> contexts, double milliseconds);
-  // Learn a serving step's base cost at 5% per sample after accounting for its history.
+  // Learn a serving step's base cost at 5% per sample after accounting for
+  // its history. Reject stalls above 2.5 times the prediction. Below 40%
+  // of the prediction or with a nonpositive implied base, only a positive
+  // excess over the table may correct the slope. At least a thousand
+  // token-passes are required to teach it.
   void observeStep(const ops::StepRows &step, std::span<const uint32_t> laneRows,
                    std::span<const uint64_t> contexts, double milliseconds);
   // k: milliseconds a pass over a thousand tokens of history (none before a
@@ -307,7 +313,7 @@ public:
   static constexpr double kPriorCycles = 5.0;
 
   // Over `classes`, the fewest rows of each class of a decode step's kernels
-  // (ops::ExecutionPlans::decodeRowClasses), up to the store's round
+  // (ops::ExecutionPlans::decodeRowClasses), up to the store's cycle limit
   // (ExpertStore::cycleRows), which bounds every step the line chooses
   // (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B on a
   // 10-core M4, a step past it, which loads its experts in two rounds, took

@@ -139,7 +139,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,       \
                           Locations, LocationPages, Places)                    \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
-    threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
+    threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim, Located> \
         scratch;                                                               \
     const uint s = splash_attention_sequence_of_tile(params, group.y);         \
     constant SplashAttentionSequence &sequence = params.sequence[s];           \
@@ -230,6 +230,54 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
 
+// One split per tile for a long prefill. Up to 32 written splits need
+// only one SIMD group to prepare the weights and sums for all dimensions.
+// Both branches preserve the combine's split order for numerator and
+// denominator, including the original exp and BF16 rounding.
+template <uint Group, uint Rows, uint HeadDim>
+inline bfloat splash_sparse_combine(
+    device const float *partials, device const float *statistics, SplashAttentionTile tile,
+    uint count, uint fused_row, uint tid, threadgroup float *weights, threadgroup float *group_values) {
+  constexpr uint M = Rows * Group;
+  const uint written = tile.splits == 1 ? uint(count != 0) : splash_sparse_written_splits(count, tile.splits);
+  if constexpr (Group == 8) {
+    if (written == 0)
+      return bfloat(0.0f);
+    const ulong row = tile.first_slot * M + fused_row;
+    if (written == 1) {
+      const float maximum = statistics[row * 2];
+      const float row_maximum = simd_max(tid % 32 == 0 ? maximum : -INFINITY);
+      const float weight = fast::exp(maximum - row_maximum);
+      const float numerator = 0.0f + weight * partials[row * HeadDim + tid];
+      const float denominator = 0.0f + weight * statistics[row * 2 + 1];
+      return bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
+    }
+    if (written <= 32) {
+      static_assert(SplashAttentionMaximumSplits >= 64, "room for 32 sums after the weights");
+      if (tid < 32) {
+        const ulong stat = (row + tid * M) * 2;
+        const float maximum = tid < written ? statistics[stat] : -INFINITY;
+        const float sum = tid < written ? statistics[stat + 1] : 0.0f;
+        const float row_maximum = simd_max(maximum);
+        if (tid < written) {
+          weights[tid] = fast::exp(maximum - row_maximum);
+          weights[32 + tid] = sum;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float numerator = 0.0f, denominator = 0.0f;
+      for (uint split = 0; split < written; ++split) {
+        const float weight = weights[split];
+        numerator += weight * partials[(row + split * M) * HeadDim + tid];
+        denominator += weight * weights[32 + split];
+      }
+      return bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
+    }
+  }
+  return splash_attention_combine_splits<Group, Rows, HeadDim>(
+      partials, statistics, tile.active_rows, written, tile.first_slot, fused_row, tid, weights, group_values);
+}
+
 // Combines the splits that took entries of the tile's list, and writes the
 // row as the out-projection's input (splash_attention_output_row, gated by
 // its query head's gate in its packed row), with Table into its Table16
@@ -262,16 +310,17 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
         HeadDim>(params, sequence, rows, group.x, tile_index);                 \
     if (!tile.active || fused_row >= Rows * Group || thread_index >= HeadDim)  \
       return;                                                                  \
-    const uint count = splash_sparse_list_count(                               \
-        counts, sequence.block_stride, sequence.block_list + tile_index,       \
-        tile.first_position, tile.active_rows);                                \
-    const bfloat value = splash_attention_combine_splits<Group, Rows, HeadDim>( \
-        partials, statistics, tile.active_rows,                                \
-        splash_sparse_written_splits(count, tile.splits), tile.first_slot,     \
-        fused_row, thread_index, weights, group_values);                       \
     const SplashAttentionOutput place = splash_attention_output(               \
         params, s, rows,                                                       \
         tile.first_position - sequence.committed_tokens + fused_row / Group);  \
+    if (!place.writes)                                                         \
+      return;                                                                  \
+    const uint count = splash_sparse_list_count(                               \
+        counts, sequence.block_stride, sequence.block_list + tile_index,       \
+        tile.first_position, tile.active_rows);                                \
+    const bfloat value = splash_sparse_combine<Group, Rows, HeadDim>(          \
+        partials, statistics, tile, count, fused_row, thread_index, weights,   \
+        group_values);                                                         \
     splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Layout>(  \
         value, packed_qkv, hidden, table, sums, place.packed, place.output, params.rows, \
         group.x * Group + fused_row % Group, thread_index, place.writes,       \

@@ -86,13 +86,22 @@ class OptionReportTests(unittest.TestCase):
             },
             {name: CONTEXT.get(name, (262144, 1010000)) for name in UNUSABLE},
         )
-        # Each family's default --activations, which the app's menu names.
+        # The app offers every override when a family's default varies
+        # between checkpoints. The engine chooses from the checkpoint.
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
             {
                 name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
                 for name in UNUSABLE
             },
+        )
+        self.assertEqual(
+            {
+                name: family["mlx_affine_activations"]
+                for name, family in report.items()
+                if "mlx_affine_activations" in family
+            },
+            {"Qwen4-35B-A3B": "auto"},
         )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.

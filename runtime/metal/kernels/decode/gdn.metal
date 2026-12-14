@@ -309,7 +309,7 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
 // is loaded before these rows' state is stored. State is the stored element:
 // float, or bfloat, widened as it is loaded and rounded to nearest even as
 // it is stored; the arithmetic is fp32 with either.
-template <uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State>
+template <uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State, bool ReuseNarrow = false>
 inline void gdn_decode_scan(device const State *state_in,
                             device State *state_out,
                             threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
@@ -341,20 +341,19 @@ inline void gdn_decode_scan(device const State *state_in,
     for (uint r = 0; r < RowsInFlight; ++r)
       for (uint i = 0; i < 4; ++i)
         state_out[base(batch, r) + i] = State(state[r][i]);
-    // A tree lane's value of each of the batch's state rows, which the path
-    // term of every row reads: the 16-row kernel reads it once a batch, which
-    // the compiler leaves in the rows' loop beside the stores of their
-    // outputs, and so runs 16-row trees 12-22% faster (an M5 Pro, the 27B's
-    // and 35B's GDN layers, one and four lanes). The 8-row kernel reads it
-    // once a row and only on the row's path. Read outside the path's
-    // condition (once a batch or once a row), its trees ran 10-20% faster on
-    // an M5 Max and 10-13% faster on an M5 Pro, but 13% slower on the M5 Pro
-    // at one lane of the 27B, and its chains 0.5% slower.
-    constexpr bool kValuesOnce = Rows == 16;
+    // Tree lanes can reuse each state row's value across all path terms.
+    // Alongside the 16-row kernels, do this for the 32-value-head FP32
+    // plain kernel (12% faster on eight-row trees, one M5 Pro lane).
+    // Reading outside the path cost 13% on one lane of the 27B.
+    constexpr bool kValuesOnce = Rows == 16 || ReuseNarrow;
     float lane_values[RowsInFlight];
-    if constexpr (Tree && kValuesOnce)
+    if constexpr (Tree && kValuesOnce) {
+      // A short narrow block leaves some columns unwritten. Redirect
+      // those reads to a live column. Every on-path lane keeps its row.
+      const uint column = ReuseNarrow ? min(lane % Rows, rows - 1u) : lane % Rows;
       for (uint r = 0; r < RowsInFlight; ++r)
-        lane_values[r] = float(shared.values[value_dim[r] * Rows + lane % Rows]);
+        lane_values[r] = float(shared.values[value_dim[r] * Rows + column]);
+    }
     for (uint token = 0; token < Rows; ++token) {
       if (token == rows)
         break;
@@ -527,7 +526,7 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
 
 // Grid {value heads, lanes}.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint PackedWidth, uint Rows, uint RowsInFlight, class Table, class W, class State>
+          uint PackedWidth, uint Rows, uint RowsInFlight, class Table, class W, class State, bool Plain>
 inline void gdn_decode_batch_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
     device const uchar *current0, device const uchar *current1,
@@ -584,8 +583,10 @@ inline void gdn_decode_batch_phase(
                                                                group.x, lane, simd_group);
   } else {
     gdn_decode_transform<HeadDim, Rows>(shared, rows, lane, simd_group);
-    gdn_decode_scan<HeadDim, Rows, RowsInFlight, true, State>(state_in, state_out, shared, pending, rows,
-                                                              group.x, lane, simd_group);
+    constexpr bool reuseNarrow = Plain && Rows == SPLASH_GDN_NARROW_ROWS && ValueHeads == 32 &&
+                                 is_same_v<W, float> && is_same_v<State, float>;
+    gdn_decode_scan<HeadDim, Rows, RowsInFlight, true, State, reuseNarrow>(
+        state_in, state_out, shared, pending, rows, group.x, lane, simd_group);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // The gate and the table need no barrier past here: a simdgroup's rows
@@ -717,9 +718,9 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
 #define GDN_DECODE_THREADS \
     uint2 group [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
-#define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State) \
+#define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, Plain) \
     threadgroup GdnDecodeShared<HeadDim, Rows> shared; \
-    gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, 2, Layout, W, State>( \
+    gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, 2, Layout, W, State, Plain>( \
         packed, conv_weights, current0, current1, current2, current3, current4, current5, current6, current7, next0, \
         next1, next2, next3, next4, next5, next6, next7, tape, a_scale, dt_bias, \
         gdn_norm_weight, gdn_hidden, tree, lane_rows, params, group, lane, simd_group, shared, \
@@ -729,14 +730,14 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   kernel void Name(GDN_DECODE_BUFFERS(W), \
       constant GDNDecodeBatchParams &params [[buffer(25)]], GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, nullptr, nullptr, gguf_sg::Table16, W, \
-                    State) \
+                    State, true) \
   }
 // The out-projection's table (Layout: gguf_sg::Table16).
 #define GDN_DECODE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Layout, W, State) \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
       device bfloat *table [[buffer(25)]], device float *sums [[buffer(26)]], \
       constant GDNDecodeBatchParams &params [[buffer(27)]], GDN_DECODE_THREADS) { \
-    GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State) \
+    GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, false) \
   }
 // Each entry over an fp32 state and, as Name_bf16_state, a bf16 one, of the
 // narrow rows (SPLASH_GDN_NARROW_ROWS) and, as ..._r16, of a verify block's.

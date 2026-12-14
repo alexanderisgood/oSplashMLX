@@ -66,7 +66,9 @@ MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &f
           result.resident = residentExpertSlots(backend, target.experts);
           return result;
         }
-        result.store = std::make_shared<ExpertStore>(backend, loader.streamedExperts(), target.moeBlockShape(),
+        auto blocks = loader.streamedExperts();
+        blocks.applications = target.layers;
+        result.store = std::make_shared<ExpertStore>(backend, std::move(blocks), target.moeBlockShape(),
                                                      loader.expertStoreOptions());
         return result;
       },

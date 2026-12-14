@@ -238,7 +238,7 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
 // `bytes[p]` a row of each, into its planes as gguf_repack_group writes those of the native block that
 // readSafetensorsRows (model/GgufPreparation.cpp) builds of them, bit for bit.
 static inline void gguf_repack_stored_group(device const uchar *codes, device const uchar *scales,
-                                            device const uchar *biases, constant uint *bytes, uint fmt, uint G,
+                                            device const uchar *biases, uint3 bytes, uint fmt, uint G,
                                             uint n, uint g, device uchar *plane0, device uchar *plane1,
                                             device uchar *meta_plane) {
   constant QuantFormat &f = kQuantFormats[fmt];
@@ -271,6 +271,91 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
   gguf_repack_group(src + ulong(n) * p.src_row_bytes, p.fmt, G, n, g, dst, dst + p.dst_plane1, dst + p.dst_meta);
 }
 
+// Each MLX affine plane has its own staging offset (stageAffine).
+// A SIMD group writes consecutive rows of one tile, as in moe_expert_load.
+kernel void gguf_repack_affine_planes(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
+                                      constant GgufAffineRepackParams &a [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+  constant GgufRepackParams &p = a.repack;
+  const uint G = p.input_size / 32;
+  if (t >= p.rows * G) return;
+  const uint tileGroup = t / QUANT_TILE_ROWS;
+  const uint n = tileGroup / G * QUANT_TILE_ROWS + t % QUANT_TILE_ROWS, g = tileGroup % G;
+  const uint scaleBytes = 2 * (p.input_size / kQuantFormats[p.fmt].block_elements);
+  const uint3 bytes = uint3(p.src_row_bytes - 2 * scaleBytes, scaleBytes, scaleBytes);
+  gguf_repack_stored_group(src + a.src_codes, src + a.src_scales, src + a.src_biases, bytes, p.fmt, G, n, g, dst,
+                           dst + p.dst_plane1, dst + p.dst_meta);
+}
+
+// Four consecutive five-bit codes in the low 20 bits of each component.
+// The low nibbles of elements 0, 2, 1, 3 go to bits 0, 4, 16, 20.
+// The fifth bits at 4, 9, 14, 19 move to 16, 17, 18, 19 by shifts of
+// 12, 8, 4, 0. No other product bit reaches that nibble.
+static inline uint4 af5_pairs(uint4 v) {
+  return (v & 15u) | ((v >> 6) & 0xF0u) | ((v << 11) & 0xF0000u) | ((v << 5) & 0xF00000u);
+}
+static inline uint4 af5_fifths(uint4 v) { return (((v & 0x84210u) * 0x1111u) >> 16) & 15u; }
+
+// MLX's plane offsets can be unaligned. Read exactly five words through
+// packed bytes. Output word c pairs quartet c with quartet c + 4 (quant_slot).
+static inline void af5_group(device const packed_uchar4 *src, device uint4 *low, device uint *high) {
+  const uint a = as_type<uint>(uchar4(src[0])), b = as_type<uint>(uchar4(src[1])),
+             c = as_type<uint>(uchar4(src[2])), d = as_type<uint>(uchar4(src[3])), e = as_type<uint>(uchar4(src[4]));
+  const uint4 first(a, (a >> 20) | (b << 12), b >> 8, (b >> 28) | (c << 4));
+  const uint4 last((c >> 16) | (d << 16), d >> 4, (d >> 24) | (e << 8), e >> 12);
+  *low = af5_pairs(first) | (af5_pairs(last) << 8);
+  *high = as_type<uint>(uchar4(af5_fifths(first) | (af5_fifths(last) << 4)));
+}
+
+// One threadgroup takes 64 rows by eight affine blocks. A thread owns
+// two adjacent blocks in one row. A SIMD group writes 32 consecutive rows.
+static inline void af5_tile(device const packed_uchar4 *codes, device const packed_uchar2 *scales,
+                            device const packed_uchar2 *biases, device uint4 *low, device uint *high,
+                            device uint *meta, uint spans, uint tile, uint index) {
+  const uint blocks = 8 * spans;
+  const uint n = tile / spans * 64 + index % 64;
+  const uint first = tile % spans * 8 + 2 * (index / 64);
+  for (uint k = 0; k < 2; ++k) {
+    const uint b = first + k, src = n * blocks + b;
+    meta[quant_tile_index(n, b, blocks)] = as_type<uint>(uchar4(uchar2(scales[src]), uchar2(biases[src])));
+    for (uint j = 0; j < 2; ++j) {
+      const ulong dst = quant_tile_index(n, 2 * b + j, 2 * blocks);
+      af5_group(codes + 10 * src + 5 * j, low + dst, high + dst);
+    }
+  }
+}
+
+// addRepackChunks dispatches complete tiles with K = 512 or 2048.
+// Each chunk starts on a row tile in all three destination planes.
+kernel void gguf_repack_af5g64(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
+                                constant GgufAffineRepackParams &a [[buffer(2)]],
+                                uint tile [[threadgroup_position_in_grid]], uint index [[thread_index_in_threadgroup]]) {
+  constant GgufRepackParams &p = a.repack;
+  af5_tile((device const packed_uchar4 *)(src + a.src_codes), (device const packed_uchar2 *)(src + a.src_scales),
+           (device const packed_uchar2 *)(src + a.src_biases), (device uint4 *)dst,
+           (device uint *)(dst + p.dst_plane1), (device uint *)(dst + p.dst_meta),
+           p.input_size == 512 ? 1u : 4u, tile, index);
+}
+
+// Gate and up are 512 x 2048 and down is 2048 x 512 (MoE::addExpertLoad).
+// All three use the down projection's grid of 32 threadgroups.
+kernel void moe_expert_load_af5g64(device const uchar *staging [[buffer(0)]], device const uint *slots [[buffer(1)]],
+                                   device const ulong *sources [[buffer(2)]], constant MoeExpertLoadParams &p [[buffer(3)]],
+                                   constant ulong *chunks [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
+                                   uint index [[thread_index_in_threadgroup]]) {
+  static_assert(QUANT_TILE_ROWS == 64 && MOE_EXPERT_LOAD_THREADS == 256 && MOE_EXPERT_LOAD_SPAN == 32,
+                "direct AF5G64 expert grid");
+  const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[group.y], group.z);
+  constant MoeExpertLoadProjection &q = p.projections[group.z];
+  device uint4 *low = (device uint4 *)(c.w0 + ulong(c.local) * q.slot_bytes[0]);
+  device uint *high = (device uint *)(c.w1 + ulong(c.local) * q.slot_bytes[1]);
+  device uint *meta = (device uint *)(c.meta + ulong(c.local) * q.slot_bytes[2]);
+  device const ulong *at = sources + (ulong(group.y) * 3 + group.z) * 3;
+  device const packed_uchar4 *codes = (device const packed_uchar4 *)(staging + at[0]);
+  device const packed_uchar2 *scales = (device const packed_uchar2 *)(staging + at[1]);
+  device const packed_uchar2 *biases = (device const packed_uchar2 *)(staging + at[2]);
+  af5_tile(codes, scales, biases, low, high, meta, group.z == 2 ? 1u : 4u, group.x, index);
+}
+
 // Streamed experts into their slots (model/ExpertStore.cpp): threadgroup (x, y, z) repacks, as gguf_repack does, the
 // (row, 32-wide K group) pairs of one QUANT_TILE_ROWS-row tile and MOE_EXPERT_LOAD_SPAN groups of projection z of job
 // y, from the rows the host staged for it, its native rows or its stored planes from staging + its sources on
@@ -297,7 +382,8 @@ kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device co
   device const ulong *at = sources + (ulong(group.y) * 3 + group.z) * p.source_planes;
   for (uint g = first + index / QUANT_TILE_ROWS; g < end; g += MOE_EXPERT_LOAD_THREADS / QUANT_TILE_ROWS) {
     if (q.stored_bytes[0])
-      gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2], q.stored_bytes, q.format, G, n, g,
+      gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2],
+                               uint3(q.stored_bytes[0], q.stored_bytes[1], q.stored_bytes[2]), q.format, G, n, g,
                                w0, w1, meta);
     else
       gguf_repack_group(staging + at[0] + ulong(n) * q.row_bytes, q.format, G, n, g, w0, w1, meta);

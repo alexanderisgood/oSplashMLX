@@ -290,7 +290,7 @@ class ServerMainTests(unittest.TestCase):
                 "from_pretrained",
                 return_value=tokenizer or object(),
             ),
-            mock.patch.object(api, "validate_tokenizer"),
+            mock.patch.object(api, "validate_tokenizer", return_value=None),
             mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
             mock.patch.object(
                 api.engine_runtime, "MultiplexedRuntime", return_value=runtime

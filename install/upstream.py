@@ -16,6 +16,7 @@ new commit cannot be installed. local.py does the same from local files.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -26,6 +27,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import assembly, families, gguf, hub, models
+from .paths import BINARY, ROOT
 
 # The tokenizer files an MLX target may supply, linked when present, from
 # its root or, where only it holds a tokenizer.json, from TOKENIZER_COMPAT.
@@ -1220,6 +1222,107 @@ def _reasoning(family, files):
             return None
 
 
+_PROBE_FILES = (
+    "install/upstream.py",
+    "install/models.py",
+    "install/families.py",
+    "install/requirements.txt",
+    "server/chat_format.py",
+    "server/chat_templates.py",
+    "server/lru.py",
+)
+
+
+def _local_probe_keys():
+    """Identify the desktop probes independently of the model. Two checkouts
+    can share a data directory and both predate the last publication. Look
+    up distribution metadata without importing transformers or tokenizers.
+    The engine already checks the target and draft configurations on every
+    start. Its optional weights probe also reads every shard's header."""
+    import sys
+    from importlib.metadata import PackageNotFoundError, version
+
+    keys = {}
+    try:
+        files = {name: models.sha256(ROOT / name) for name in _PROBE_FILES}
+    except OSError:
+        return keys
+    # A damaged distribution can lack its Version header even when its
+    # module imports. Run the probe without a cache key in that case.
+    with suppress(OSError, PackageNotFoundError, KeyError, ValueError):
+        packages = ("Jinja2", "MarkupSafe", "tokenizers", "transformers")
+        versions = {name: version(name) for name in packages}
+        if all(isinstance(v, str) and v.strip() for v in versions.values()):
+            identity = {"python": sys.version, "files": files, "packages": versions}
+            keys["reasoning"] = hashlib.sha256(models.json_bytes(identity)).hexdigest()
+    with suppress(OSError):
+        engine = BINARY.stat()
+        keys["quantizable_weights"] = [
+            files["install/upstream.py"],
+            files["install/models.py"],
+            str(BINARY),
+            engine.st_dev,
+            engine.st_ino,
+            engine.st_size,
+            engine.st_mtime_ns,
+            engine.st_ctime_ns,
+        ]
+    return keys
+
+
+def _published_digest(link, previous):
+    """The record's hash when the selection still names its assembly."""
+    if previous:
+        with suppress(OSError, ValueError, RecursionError):
+            digest = hashlib.sha256(models.json_bytes(previous)).hexdigest()
+            if link.resolve().name == digest:
+                return digest
+    return None
+
+
+def _cached_local_options(link, previous, record, keys):
+    """Only successful results for this exact assembly and probe can stand
+    in. A missing or damaged hint costs one probe. It never supplies data."""
+    if (
+        not keys
+        or not previous
+        or {k: v for k, v in previous.items() if k not in OPTION_KEYS} != record
+    ):
+        return {}
+    try:
+        saved = models.read_json(link.with_suffix(".probes"))
+        digest = _published_digest(link, previous)
+        if (
+            digest is None
+            or saved.get("assembly") != digest
+            or (link / "model.json").stat().st_ctime_ns > link.lstat().st_mtime_ns
+        ):
+            return {}
+    except (models.ModelError, OSError, ValueError, RecursionError):
+        return {}
+    return {
+        key: previous[key]
+        for key, identity in keys.items()
+        if saved.get(key) == identity
+        and previous.get(key) is not None
+        and (key != "reasoning" or previous[key])
+    }
+
+
+def _save_local_options(link, published, keys):
+    """Keep the hint beside the local selection. Its absence never affects a
+    start, and model.json and its immutable directory keep their old format."""
+    with (
+        suppress(OSError),
+        tempfile.TemporaryDirectory(
+            prefix=models.LINK_STAGING, dir=link.parent
+        ) as stage,
+    ):
+        temporary = Path(stage) / "probes"
+        temporary.write_bytes(models.json_bytes({"assembly": published.name, **keys}))
+        os.replace(temporary, link.with_suffix(".probes"))
+
+
 # What the app offers a model's options by, which publish records.
 OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
@@ -1278,7 +1381,14 @@ def publish(models_root, link, record, files, *, keep_tower=False):
     starting servers wait for, and its record is taken again under the lock."""
     models_root.mkdir(parents=True, exist_ok=True)
     # One record per linked file, however many assembly paths link it.
-    records = _file_records(assembly.recorded(link), set(files.values()))
+    local = record["sources"]["target"]["revision"] is None
+    records = _file_records(
+        assembly.recorded(link),
+        set(files.values()),
+        link=link,
+        preload_family=record["family"] if local else None,
+    )
+    keys = _local_probe_keys() if local else {}
     # Everything written under the models root is written under the lock.
     with models.installation_lock(models_root):
         # The record of the assembly the link names, which this one replaces.
@@ -1301,12 +1411,17 @@ def publish(models_root, link, record, files, *, keep_tower=False):
                 models_root, files, records
             )
             files = files | derived
-            records |= _file_records(previous, derived.values())
-        record["quantizable_weights"] = _weights_auto_changes(
-            record["target_format"], files
-        )
-        record["reasoning"] = _reasoning(record["family"], files)
+            records |= _file_records(previous, derived.values(), link=link)
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
+        cached = _cached_local_options(link, previous, record, keys)
+        record["quantizable_weights"] = (
+            cached["quantizable_weights"]
+            if "quantizable_weights" in cached
+            else _weights_auto_changes(record["target_format"], files)
+        )
+        record["reasoning"] = cached.get("reasoning") or _reasoning(
+            record["family"], files
+        )
         # A new installation requires its pins before it is published; its
         # older pins are retired once it is, in the repositories the
         # assembly it replaces linked too. A server that holds that assembly
@@ -1323,6 +1438,9 @@ def publish(models_root, link, record, files, *, keep_tower=False):
                 hub.pin(snapshot, repo_id, link.resolve())
         published = assembly.build(models_root, record, files)
         models.link_selection(link, published)
+        successful = {k: v for k, v in keys.items() if record[k] is not None}
+        if successful and (successful.keys() != cached.keys() or previous != record):
+            _save_local_options(link, published, successful)
         # Published: what follows only frees space; its failures are
         # warnings. The assembly replaced goes once no server holds it, with
         # the files of its snapshots the new one does not link, where nothing
@@ -1334,17 +1452,86 @@ def publish(models_root, link, record, files, *, keep_tower=False):
     return published
 
 
-def _file_records(previous, paths):
+def _file_records(previous, paths, *, link=None, preload_family=None):
     """The record of each of paths (assembly.file_record), keeping the
     digest previous, an assembly's record or None, holds of one unchanged
     since."""
+    # File times cannot establish that the digest itself was not edited.
+    # Never publish a damaged assembly's digests under a fresh assembly name.
+    if link is not None and _published_digest(link, previous) is None:
+        previous = None
     recorded = {}
     for entry in previous["files"].values() if previous else ():
         recorded[entry["path"]] = entry
-    return {
-        path: assembly.file_record(path, recorded.get(str(path.absolute())))
-        for path in paths
-    }
+
+    # A replacement at the same path can need as much hashing as the
+    # first publication. Only queue files whose previous digest is stale.
+    current = {}
+    sizes = {}
+    for path in paths:
+        entry = assembly.file_metadata(path, recorded.get(str(path.absolute())))
+        if "digest" in entry:
+            current[path] = entry
+        else:
+            sizes[path] = entry["bytes"]
+
+    if sum(size >= 8 * 1024 * 1024 for size in sizes.values()) >= 2:
+        hashed = _parallel_file_records(sizes, preload_family)
+        if hashed is not None:
+            return current | hashed
+    current.update((path, assembly.file_record(path)) for path in sizes)
+    return current
+
+
+def _parallel_file_records(sizes, preload_family):
+    """Digest the changed files, or return None if readers cannot start."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from functools import partial
+    from threading import Event
+
+    # Start the longest digests first. Publication checks every record
+    # again under the installation lock and sorts the files by name.
+    cancelled = Event()
+    current = {}
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        pending = {}
+        try:
+            for path in sorted(sizes, key=sizes.__getitem__, reverse=True):
+                read = assembly.file_record
+                if (
+                    preload_family is not None
+                    and path.suffix == ".safetensors"
+                    and sizes[path] >= 512 * 1024 * 1024
+                ):
+                    read = partial(read, read_ahead=True)
+                try:
+                    job = workers.submit(read, path, cancelled=cancelled)
+                except RuntimeError:
+                    # submit may queue a read before starting its thread.
+                    # Cancel and join before the caller retries in sequence.
+                    return None
+                pending[job] = path
+            # Large new local shards normally invalidate the template probe.
+            # Import its dependencies on the calling thread while the readers
+            # hash. Keep all tokenizer access and the probe itself under the
+            # publication lock. A failed import is retried there as usual.
+            family = families.named(preload_family) if preload_family else None
+            if family and family.chat_format.reasoning_switch:
+                os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+                with suppress(Exception):
+                    from server import chat_templates
+
+                    chat_templates.reasoning_dependencies()
+            # A short read can fail while the largest shard is still hashing.
+            for job in as_completed(pending):
+                current[pending[job]] = job.result()
+            return current
+        finally:
+            # On SIGTERM, Ctrl+C or a failed read, stop active readers
+            # before the executor waits for their exit.
+            cancelled.set()
+            for job in pending:
+                job.cancel()
 
 
 def _changes(installed, family, draft):
@@ -1475,7 +1662,11 @@ def draft_files(repo, target, following=0):
             draft=config,
         )
     except models.ModelError as error:
-        refusal = IncompatibleLocalDraft if models.local_draft(repo.name) else models.ModelError
+        refusal = (
+            IncompatibleLocalDraft
+            if models.local_draft(repo.name)
+            else models.ModelError
+        )
         raise refusal(
             f"{repo.name}'s draft configuration is incompatible with {family.name}: "
             f"{error}"

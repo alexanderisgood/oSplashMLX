@@ -115,6 +115,14 @@ std::string familyValues() {
         bf16.activations = ops::Int8Activations::Off;
         require(engine::persistentCacheNamespace(bf16, states) != engine::persistentCacheNamespace(identity, states),
                 "bf16 activations shared auto's persistent cache namespace");
+        engine::RuntimeCacheIdentity streamed = identity;
+        streamed.activations = ops::Int8Activations::OnStreamed;
+        const auto name = engine::persistentCacheNamespace(streamed, states);
+        streamed.buildId = "another build";
+        require(name != engine::persistentCacheNamespace(identity, states) &&
+                    name != engine::persistentCacheNamespace(bf16, states) &&
+                    name == engine::persistentCacheNamespace(streamed, states),
+                "auto-streamed did not keep a separate, stable persistent namespace");
       }
     }
   });

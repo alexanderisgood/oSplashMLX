@@ -16,7 +16,7 @@
 // cycle's step is, of every step the lanes' chances fill, the most expected
 // tokens per cost by its class's point and the wide lane cap's price where
 // its allocation gives a lane more than a draft's block, the fewest rows
-// among equals, against a brute force; before its lane count is measured it
+// among equals, against an exhaustive reference. Before its lane count is measured it
 // is a draft's block a lane; a table's line recalls its costs, and a line of
 // another table's points none.
 #include "TestChecks.hpp"
@@ -327,34 +327,23 @@ void invalidInputs() {
   }
 }
 
-// The most expected tokens past the anchors of any assignment of at most e
-// rows to the lanes, for every e, each lane's a prefix of its curve and at
-// most cap - 1 rows, by brute force.
+// An independent reference for every feasible count of rows beyond the anchors.
+// Try every prefix of each lane against every total from the previous lanes.
+// Keeping only the best score for each total avoids enumerating up to 16^8
+// combinations and does not assume the curves are sorted.
 std::vector<double> bestAssignments(const std::vector<std::vector<float>> &curves, uint32_t cap) {
-  const size_t lanes = curves.size();
-  std::vector<uint32_t> taken(lanes, 0);
-  std::vector<double> best(lanes * cap + 1, 0.0);
-  for (bool more = true; more;) {
-    uint32_t total = 0;
-    double expected = 0.0;
-    for (size_t lane = 0; lane < lanes; ++lane) {
-      total += taken[lane];
-      for (uint32_t row = 0; row < taken[lane]; ++row)
-        expected += curves[lane][row];
+  std::vector<double> best{0.0};
+  for (const auto &curve : curves) {
+    const size_t limit = std::min<size_t>(curve.size(), cap - 1);
+    std::vector<double> next(best.size() + limit);
+    double prefix = 0.0;
+    for (size_t rows = 0; rows <= limit; ++rows) {
+      if (rows) prefix += curve[rows - 1];
+      for (size_t prior = 0; prior < best.size(); ++prior)
+        next[prior + rows] = std::max(next[prior + rows], best[prior] + prefix);
     }
-    best[total] = std::max(best[total], expected);
-    more = false;
-    for (size_t lane = 0; lane < lanes && !more; ++lane) {
-      if (taken[lane] < std::min<size_t>(curves[lane].size(), cap - 1)) {
-        ++taken[lane];
-        more = true;
-      } else {
-        taken[lane] = 0;
-      }
-    }
+    best = std::move(next);
   }
-  for (size_t extra = 1; extra < best.size(); ++extra)
-    best[extra] = std::max(best[extra], best[extra - 1]);
   return best;
 }
 
@@ -447,9 +436,8 @@ void replaysMedian() {
 
 // The step of a measured table, by brute force over every T the lanes'
 // chances fill: T's expected tokens are the best assignment of T - lanes
-// rows to the lanes' chances (each lane a prefix, at most a verify block's
-// rows), its lane cap the wide one where that assignment gives a lane more
-// than a draft's block of rows, and its cost its class's point (no class of
+// rows to the lanes at each feasible cap. Each lane takes a prefix, and
+// each assignment costs its class's point (no class of
 // the anchors alone), with what the wide cap adds at a draft's block a lane
 // where a narrow class's step takes it, none where a noisy measurement put
 // the wide cap below the narrow one. The choice is the step of the most
@@ -514,46 +502,43 @@ void choiceOverTheTable() {
       return cost(lanes, first, cap) +
              (cost(lanes, last, cap) - cost(lanes, first, cap)) * (rows - first) / double(last - first);
     };
-    // The pooled chances, largest first, and the lanes' rows of each T.
-    std::vector<std::pair<float, uint32_t>> pooled;
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      for (const float chance : curves[lane]) pooled.push_back({chance, lane});
-    std::ranges::sort(pooled, std::greater<>());
-    const std::vector<double> assigned = bestAssignments(curves, kBlock);
     const double wider = std::max(cost(lanes, narrow, kBlock) - cost(lanes, narrow, kNarrow), 0.0);
     double best = 0.0;
-    std::vector<uint32_t> held(lanes, 1);
-    std::map<uint32_t, std::pair<uint32_t, double>> steps;
-    for (uint32_t rows = lanes; rows <= std::min<size_t>(most, lanes + pooled.size()); ++rows) {
-      if (rows > lanes)
-        ++held[pooled[rows - lanes - 1].second];
-      const uint32_t last = lastOf(rows);
-      if (last == lanes)
-        continue;
-      const uint32_t cap = *std::ranges::max_element(held) > kNarrow ? kBlock : kNarrow;
-      const double milliseconds =
-          classCost(rows, last > narrow ? kBlock : kNarrow) + (last <= narrow && cap == kBlock ? wider : 0.0);
-      steps[rows] = {cap, milliseconds};
-      best = std::max(best, (lanes + assigned[rows - lanes]) / milliseconds);
+    // Every feasible pair of total rows and lane cap, with the best
+    // expected tokens at that cap and the cost of running those rows.
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<double, double>> steps;
+    for (const uint32_t cap : {kNarrow, kBlock}) {
+      const std::vector<double> assigned = bestAssignments(curves, cap);
+      const size_t available = lanes + assigned.size() - 1;
+      for (uint32_t rows = lanes; rows <= std::min<size_t>(most, available); ++rows) {
+        const uint32_t last = lastOf(rows);
+        const double milliseconds = rows == lanes ? costs.points(lanes).front().milliseconds
+            : classCost(rows, last > narrow ? kBlock : kNarrow) + (last <= narrow && cap == kBlock ? wider : 0.0);
+        const double expected = lanes + assigned[rows - lanes];
+        steps[{rows, cap}] = {expected, milliseconds};
+        best = std::max(best, expected / milliseconds);
+      }
     }
     const std::string label = "step choice trial " + std::to_string(trial);
-    if (steps.empty()) {
-      require(got.step.rows == lanes, label + ": lanes of no chance took more than their anchors");
-      continue;
-    }
-    const auto at = steps.find(got.step.rows);
+    const auto at = steps.find({got.step.rows, got.step.laneCap});
     const double value = got.expected / got.milliseconds;
-    require(got.step.lanes == lanes && at != steps.end() && got.step.laneCap == at->second.first &&
+    require(got.step.lanes == lanes && at != steps.end() &&
                 std::fabs(got.milliseconds - at->second.second) < 1e-9 * at->second.second &&
-                std::fabs(got.expected - (lanes + assigned[got.step.rows - lanes])) < 1e-6,
+                std::fabs(got.expected - at->second.first) < 1e-6,
             label + ": chose " + std::to_string(got.step.rows) + " rows at cap " + std::to_string(got.step.laneCap) +
                 " weighing another cap, cost or expected tokens than the step's");
     require(std::fabs(value - best) <= 1e-9 * best,
             label + ": chose " + std::to_string(got.step.rows) + " rows for " + std::to_string(value) +
                 " tokens per millisecond where the best gives " + std::to_string(best));
-    for (const auto &[rows, step] : steps)
-      require(rows >= got.step.rows || (lanes + assigned[rows - lanes]) / step.second < best * (1.0 - 1e-9),
-              label + ": chose " + std::to_string(got.step.rows) + " rows where " + std::to_string(rows) +
+    // The two caps can have the same price when measurements put the
+    // wide point below the narrow one. A step that gains no tokens by
+    // going wide still keeps the narrow cap, including anchors alone.
+    if (const auto narrowStep = steps.find({got.step.rows, kNarrow}); narrowStep != steps.end())
+      require(got.step.laneCap == kNarrow || at->second.first > narrowStep->second.first,
+              label + " widened the lane cap without increasing expected tokens");
+    for (const auto &[shape, step] : steps)
+      require(shape.first >= got.step.rows || step.first / step.second < best * (1.0 - 1e-9),
+              label + ": chose " + std::to_string(got.step.rows) + " rows where " + std::to_string(shape.first) +
                   " give as many tokens per millisecond");
   }
   // Two lanes, one copying (15 certain chances) beside one of none, where
@@ -563,6 +548,28 @@ void choiceOverTheTable() {
   const StepCosts flat = measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &p) {
     return (p.last <= 16 ? 10.0 : 20.0) * (p.cap == kBlock && p.last == 16 ? 1.01 : 1.0);
   });
+  const std::vector<std::vector<float>> zeros(2, std::vector<float>(kBlock - 1, 0.0F));
+  require(flat.choose(spansOf(zeros)).step.rows == 2, "zero chances took more rows than the two anchors");
+
+  // Fill both fixed-size prefix tables through their last entry. One
+  // surplus chance per lane must not grow either table past its cap.
+  for (const uint32_t cap : {kNarrow, kBlock}) {
+    constexpr uint32_t lanes = StepCosts::kLanes;
+    const StepCosts full = measuredTable(kClasses, lanes * cap, false,
+                                         [](uint32_t, const StepCosts::Point &) { return 10.0; });
+    const std::vector<std::vector<float>> saturated(lanes, std::vector<float>(kBlock, 1.0F));
+    const auto all = full.choose(spansOf(saturated));
+    require(all.step.rows == lanes * cap && all.step.laneCap == cap && all.expected == lanes * cap,
+            "a full batch missed its last row or took a row past the cap");
+  }
+
+  // At 16 rows the wide cap would spend one row on a slightly better
+  // ninth candidate. The gain is smaller than the cap's 1% surcharge.
+  const std::vector<std::vector<float>> close{std::vector<float>(8, 1.0F), std::vector<float>(7, 0.875F)};
+  const auto saved = flat.choose(spansOf(close));
+  require(saved.step.rows == 16 && saved.step.laneCap == kNarrow && saved.expected == 15.125 &&
+              saved.milliseconds == 10.0,
+          "a small gain in expected tokens hid a better rate at the narrow cap");
   const StepCosts::Choice wide = flat.choose(spansOf(copying));
   require(wide.step.rows == 16 && wide.step.laneCap == kBlock && wide.expected == 16.0 &&
               std::fabs(wide.milliseconds - 10.1) < 1e-9,
@@ -710,6 +717,28 @@ void contextPerPass() {
                   (pastLong ? "2K, a lane at 30K" : "30K, a lane at 2K") + " took " + std::to_string(both.step.rows) +
                   " rows at " + std::to_string(both.milliseconds) + " ms");
     }
+  // A ninth certain row ranks ahead of every proposal in the other
+  // lane. At 30K it costs 3 ms. Capping both lanes at eight instead
+  // gives 15.125 tokens in 15.2 ms, beating 16.125 in 18.2. At 2K,
+  // the extra pass costs only 0.2 ms and the wide cap wins.
+  const std::vector<std::vector<float>> mixed{std::vector<float>(8, 1.0F), std::vector<float>(7, 0.875F)};
+  const auto narrow = costs.choose(spansOf(mixed), std::vector<uint64_t>{30000, 2000});
+  const auto wide = costs.choose(spansOf(mixed), std::vector<uint64_t>{2000, 30000});
+  require(narrow.step.rows == 16 && narrow.step.laneCap == StepCosts::kNarrowCap &&
+              narrow.expected == 15.125 && std::fabs(narrow.milliseconds - 15.2) < 1e-9,
+          "a ninth row at 30K hid a better allocation of eight rows per lane");
+  require(wide.step.rows == 17 && wide.step.laneCap == StepCosts::kWideCap &&
+              wide.expected == 16.125 && std::fabs(wide.milliseconds - 15.4) < 1e-9,
+          "a ninth row at 2K lost to a slower narrow step");
+  // Tied candidates have lane order on the GPU. Its 18 rows split 16 + 2,
+  // so only the first lane takes a second pass, over the shorter history.
+  StepCosts tied = measuredTable(kClasses, 18, false, [](uint32_t, const StepCosts::Point &) { return 12.0; });
+  tied.observeContext({1, 16, StepCosts::kWideCap}, sixteen, history, 18.0);
+  const std::vector<std::vector<float>> certain(2, std::vector<float>(StepCosts::kWideCap - 1, 1.0F));
+  const auto earlier = tied.choose(spansOf(certain), std::vector<uint64_t>{2000, 30000});
+  require(earlier.step.rows == 18 && earlier.step.laneCap == StepCosts::kWideCap &&
+              std::fabs(earlier.milliseconds - 15.4) < 1e-9,
+          "a tie charged an extra pass over the second lane");
   // A cycle's passes are its lanes' own rows' over their own histories: two
   // lanes of 4 and 16 rows at 30K and 2K pass over 30 + 2 * 2, 34 (their 20
   // rows split evenly would pass over 64, their histories exchanged over 62).
@@ -761,6 +790,44 @@ void contextPerPass() {
           "a sample of other lanes than its step's was taken");
 }
 
+// A prompt change can make the history charge alone exceed a whole
+// step's time. Use only earlier samples for each decision.
+void contextRecoversAfterHistoryJump() {
+  constexpr double base = 23.0;
+  const auto seed = measuredTable(kClasses, 64, true, [](uint32_t, const StepCosts::Point &) { return base; });
+  const std::array rows{8u};
+  const auto step = StepCosts::forced(1, 8, StepCosts::kNarrowCap);
+  std::vector<std::vector<float>> chances{std::vector<float>(7, 1.0F)};
+  chances.front().resize(15, 0.25F);
+  for (uint64_t tokens : {16000u, 32000u}) {
+    StepCosts costs = seed;
+    costs.observeStep(step, rows, std::array<uint64_t, 1>{1000}, base + 2.0);
+    const std::array<uint64_t, 1> history{tokens};
+    const auto before = costs.choose(spansOf(chances), history);
+    require(costs.contextCost() == 2.0 && before.step.rows == 8,
+            "the initial history estimate did not suppress the second pass");
+    costs.observeStep(step, rows, history, 0.39 * base);
+    // These are above the absolute 40%-of-base cutoff, but provide no
+    // positive history signal. At 32K, collapsing the fit would reject
+    // the next ordinary 87 ms cycle as a stall above 2.5 * 23 ms.
+    costs.observeStep(step, rows, history, 0.9 * base);
+    costs.observeStep(step, rows, history, base);
+    costs.observeStep(step, rows, history, 3.0 * before.milliseconds);
+    require(costs.contextCost() == 2.0 && costs.text(1) == seed.text(1),
+            "an outlier moved the history fit or step table");
+    // At 16K only the implied intercept goes negative. At 32K the
+    // measured time also falls below 40% of the predicted total.
+    const double passes = double(tokens) / 1000.0;
+    costs.observeStep(step, rows, history, base + 0.1 * passes);
+    const double expected = (2.0 * StepCosts::kContextDecay + 0.1 * passes * passes) /
+                            (StepCosts::kContextDecay + passes * passes);
+    const auto after = costs.choose(spansOf(chances), history);
+    require(std::abs(costs.contextCost() - expected) < 1e-9 && costs.text(1) == seed.text(1) &&
+                after.step.rows == 16 && after.step.laneCap == StepCosts::kWideCap,
+            "a long history did not correct the slope alone and reopen the second pass");
+  }
+}
+
 void onlineStepCosts() {
   StepCosts costs = measuredTable(kClasses, 64, true, [](uint32_t, const StepCosts::Point &p) {
     return 8.0 + 0.25 * p.last;
@@ -792,6 +859,24 @@ void onlineStepCosts() {
   for (unsigned i = 0; i < 100; ++i) costs.observeStep(step, rows, shortHistory, start * 0.7);
   require(std::ranges::is_sorted(costs.points(1), {}, &StepCosts::Point::milliseconds),
           "a falling observation inverted the step prices");
+
+  // Eleven rows split 10 + 1 take the wide cap inside the last narrow
+  // class. Its price includes the difference between the two 16-row
+  // points. Learning from the sample must move the price actually paid.
+  const std::vector<std::vector<float>> copy{std::vector<float>(9, 1.0F), {}};
+  for (const bool rising : {false, true}) {
+    StepCosts paired = measuredTable(kClasses, 64, rising, [](uint32_t, const StepCosts::Point &p) {
+      return 9.0 + p.last / 16.0 + (p.cap == StepCosts::kWideCap ? 1.0 : 0.0);
+    });
+    const auto before = paired.choose(spansOf(copy));
+    require(before.step.rows == 11 && before.step.laneCap == StepCosts::kWideCap,
+            "the copying lane did not take the wide cap inside a narrow class");
+    paired.observeStep(before.step, std::array{10u, 1u}, std::array<uint64_t, 2>{0, 0}, before.milliseconds - 2.0);
+    const auto after = paired.choose(spansOf(copy));
+    require(after.step.rows == before.step.rows && after.step.laneCap == before.step.laneCap &&
+                std::abs(after.milliseconds - (before.milliseconds - 0.1)) < 1e-9,
+            "a wide step's price did not follow its sample inside a narrow class");
+  }
 }
 
 // Before its lane count is measured, a cycle takes a draft's block a lane at
@@ -1210,6 +1295,7 @@ int main() {
     invalidInputs();
     replaysMedian();
     onlineStepCosts();
+    contextRecoversAfterHistoryJump();
     risingPoints();
     choiceOverTheTable();
     unmeasuredAndBounds();

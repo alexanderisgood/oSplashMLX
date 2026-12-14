@@ -338,7 +338,12 @@ public:
       if (redrawn == cycle) model::RuntimeInstrumentation::redrawTree(executor, request.id, temperature, noise);
       BatchPlan decode{.kind = WorkKind::Decode, .items = {{request.id, 0}}, .decodeStage = DecodeStage::Regular};
       ModelBatchItem step = windowed(ModelBatchItem{request.id, position, 0, pageTable_, 1});
-      const std::vector<ModelStepResult> decoded = executor.decode(decode, std::span(&step, 1));
+      const std::unique_ptr<ModelBatchTicket> pending = executor.submit(decode, std::span(&step, 1), [] {});
+      // Replays must learn the same prices even when shader validation or
+      // first use delays one run. Give the learner its prediction exactly.
+      // The ticket still measures the actual command and verifies all rows.
+      if (costs) model::RuntimeInstrumentation::replacePendingStepTime(executor, 1.0);
+      const std::vector<ModelStepResult> decoded = pending->wait();
       require(decoded.size() == 1 && decoded[0].failure.empty() && !decoded[0].finished,
               "a decode cycle failed or ended its request");
       const std::vector<model::RuntimeInstrumentation::StepChoice> choices =
@@ -854,10 +859,8 @@ int runDraftRows(Loaded &loaded) {
 // tokens, its cost) and the rows its lane verified, while its rows' tokens
 // differ. Under step costs unmeasured, whose step is a draft's block as far
 // as the chances fill it, and under a recalled table of steps whose price
-// rises a tenth a row (from a second a step, above any cycle's wall, so that
-// serving's cycles teach no cost of history), whose choice follows the
-// chances. Runs repeat only where no cycle changes the step costs, as none
-// does (StepCosts.hpp: the points stay as measured, or recalled).
+// rises a tenth a row from a second a step, whose choice follows the
+// chances. decodeCycles keeps its recalled prices fixed across replays.
 int runCycleRows(Loaded &loaded) {
   const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
   constexpr uint32_t kCycles = 6;

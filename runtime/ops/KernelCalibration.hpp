@@ -131,6 +131,11 @@ struct ProjectionCalibration final {
   // (UnitFormats::prefillInt8Takes) run that tile, where the family's int8
   // matmul is faster than its bf16 one.
   bool prefillInt8;
+  // Complete 2048-row AF6/8 prefill chunks can keep a panel of column
+  // tiles together through all row tiles on the measured device.
+  bool prefillInt8Panels = false;
+  // The unsplit AF8 vocabulary projection may skip masked 32-column tiles.
+  bool maskedHead = false;
   // The matrix tile's law where the device runs it (Apple10 and Apple11,
   // whose matmul2d operand layout it is written for): there it takes every
   // decode-tile plan of more rows than the column tile holds, and the
@@ -248,6 +253,9 @@ struct MoeCalibration final {
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
   uint32_t wideTileRoutes;
+  // Allow the short matrix expert passes that finish each column inside
+  // one SIMD group. MoePlan checks the actual checkpoint formats.
+  bool pairedMatrix = false;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -272,6 +280,10 @@ struct KernelCalibration final {
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
   uint64_t memoryBytesPerSecond = 0;
+
+  // Minimum vocabulary for the target sampler's short top-k count pass.
+  // The 1024-thread pipeline has been measured on the 20-core M5 Pro only.
+  uint32_t smallTopKFromVocabulary = kNever;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -493,6 +505,14 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
 inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;
   row.sixteenRowWaves = 0;
+  return row;
+}();
+
+// The panel walk and masked head were measured only on the 20-core M5 Pro.
+inline constexpr ProjectionCalibration kApple10TwentyCoreProjection = [] {
+  auto row = kApple10Projection;
+  row.prefillInt8Panels = true;
+  row.maskedHead = true;
   return row;
 }();
 
@@ -728,13 +748,16 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
+  moe.pairedMatrix = gpu == GpuClass::Apple10 && cores == 20;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection
+            : cores == 20                       ? kApple10TwentyCoreProjection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
-            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
+            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond,
+            gpu == GpuClass::Apple10 && cores == 20 ? 65536u : kNever};
   return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
           device.memoryBytesPerSecond};
 }

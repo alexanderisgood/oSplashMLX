@@ -87,6 +87,15 @@ bool useWy(GdnScan scan, uint32_t tokens) {
                     (scan != GdnScan::Sequential && tokens >= 2 * SPLASH_GDN_WY_CHUNK));
 }
 
+// Size a run after choosing its scan. A capture can leave a single
+// chunk of a longer WY scan, including a final padded chunk.
+uint64_t wyBytes(GdnShape shape, uint32_t tokens, GdnScan scan) noexcept {
+  const uint64_t chunks = (uint64_t{tokens} + SPLASH_GDN_WY_CHUNK - 1) / SPLASH_GDN_WY_CHUNK;
+  const uint64_t chunkBytes = scan == GdnScan::ChunkedWY ? sizeof(GdnWyChunk<float>) : sizeof(GdnWyChunk<uint16_t>);
+  const uint64_t tail = tokens % SPLASH_GDN_WY_CHUNK ? shape.keyHeads * sizeof(GdnWyTail<uint16_t>) : 0;
+  return chunks * shape.valueHeads * chunkBytes + tail;
+}
+
 // The values of a row of the packed projection the kernels read: its q, k
 // and v convolution inputs, z, then beta and alpha per value head.
 uint64_t packedValues(const GdnShape &shape) {
@@ -137,24 +146,24 @@ void requireStates(const GdnShape &shape, GdnStateStrides strides, uint32_t laye
 } // namespace
 
 uint64_t GDN::prefillScratchBytes(GdnShape shape, uint32_t tokens, GdnScan scan) noexcept {
-  if (!useWy(scan, tokens)) return 0;
-  const uint64_t chunks = (uint64_t{tokens} + SPLASH_GDN_WY_CHUNK - 1) / SPLASH_GDN_WY_CHUNK;
-  const uint64_t chunkBytes = scan == GdnScan::ChunkedWY ? sizeof(GdnWyChunk<float>) : sizeof(GdnWyChunk<uint16_t>);
-  const uint64_t tail = tokens % SPLASH_GDN_WY_CHUNK ? shape.keyHeads * sizeof(GdnWyTail<uint16_t>) : 0;
-  return chunks * shape.valueHeads * chunkBytes + tail;
+  return useWy(scan, tokens) ? wyBytes(shape, tokens, scan) : 0;
 }
 
-void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
-                     GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
-                     GdnStateFormat state, GdnHeadOrder order,
-                     std::span<const GdnPrefillCapture> captures, bool codes) {
+GdnScan GDN::configuredPrefillScan() noexcept {
   const char *setting = std::getenv("OSPLASH_GDN_WY");
   const std::string_view value(setting ? setting : "");
   GdnScan scan = GdnScan::ChunkedWYCompact;
   if (value == "0" || value == "serial") scan = GdnScan::Sequential;
   else if (value == "compact64") scan = GdnScan::ChunkedWYCompactR64;
   else if (value == "1" || value == "fp32") scan = GdnScan::ChunkedWY;
-  addPrefill(graph, backend, std::move(buffers), shape, tokens, state, order, captures, codes, scan);
+  return scan;
+}
+
+void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
+                     GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
+                     GdnStateFormat state, GdnHeadOrder order,
+                     std::span<const GdnPrefillCapture> captures, bool codes) {
+  addPrefill(graph, backend, std::move(buffers), shape, tokens, state, order, captures, codes, configuredPrefillScan());
 }
 
 void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
@@ -196,12 +205,22 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
                                                               shape.headDimension)
                                     : recurrentBytes(shape, state),
                               state};
+  method = supportedPrefillScan(backend.capabilities().gpuClass(), method);
+  // A standalone FP32 snapshot between chunks can observe the original
+  // scan. A serving capture must let a short suffix run sequentially,
+  // just as it would when prefilling from that saved state.
+  const bool aligned = !buffers.selectScanPerRun && state == GdnStateFormat::Float32 &&
+                       std::ranges::all_of(captures, [tokens](const GdnPrefillCapture &capture) {
+                         return capture.tokens == tokens || capture.tokens % SPLASH_GDN_WY_CHUNK == 0;
+                       });
+  const auto runWy = [&](uint32_t rows) { return useWy(method, aligned ? tokens : rows); };
+  const auto scratchFor = [&](uint32_t rows) { return runWy(rows) ? wyBytes(shape, rows, method) : 0; };
   uint64_t scratchBytes = 0;
   uint32_t previous = 0;
   for (const GdnPrefillCapture &capture : captures) {
     if (capture.tokens <= previous || capture.tokens > tokens)
       throw std::invalid_argument("GDN prefill captures are not ascending within its rows");
-    scratchBytes = std::max(scratchBytes, prefillScratchBytes(shape, capture.tokens - previous, method));
+    scratchBytes = std::max(scratchBytes, scratchFor(capture.tokens - previous));
     previous = capture.tokens;
     if (capture.tokens < tokens)
       requireBytes(capture.convolution, carriedBytes(shape), "GDN captured convolution state");
@@ -210,9 +229,12 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
   const bool endCapture = !captures.empty() && captures.back().tokens == tokens;
   const size_t runs = captures.size() - (endCapture ? 1 : 0) + 1;
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
-  const bool chunked = method != GdnScan::Sequential && backend.capabilities().gpuClass() != GpuClass::Apple9;
-  scratchBytes = std::max(scratchBytes, prefillScratchBytes(shape, tokens - previous, method));
-  const auto scratch = chunked && scratchBytes ? graph.scratch(backend, scratchBytes) : metal::MetalBuffer{};
+  scratchBytes = std::max(scratchBytes, scratchFor(tokens - previous));
+  // Each run follows the preceding scan. A supplied view bounds the
+  // entire sequence, even for callers overriding the planned method.
+  const bool chunked = scratchBytes && (!buffers.wyScratch || buffers.wyScratch->sizeBytes() >= scratchBytes);
+  metal::MetalBuffer scratch;
+  if (chunked) scratch = buffers.wyScratch ? *buffers.wyScratch : graph.scratch(backend, scratchBytes);
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
@@ -240,7 +262,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, metal::MetalBackend &backend,
     // A threadgroup loads the rows it carries before it stores them, and no
     // other one reads or writes those rows, so a run continues in place.
     const auto output = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
-    if (chunked && useWy(method, params.tokens)) {
+    if (chunked && runWy(params.tokens)) {
       const std::string suffix = std::string(kernel.scanSuffix) + (method == GdnScan::ChunkedWY ? "" : "_compact");
       const bool wide = method == GdnScan::ChunkedWYCompactR64;
       const uint32_t rowsPerGroup = wide ? SPLASH_GDN_WY_ROWS_R64 : SPLASH_GDN_WY_ROWS;

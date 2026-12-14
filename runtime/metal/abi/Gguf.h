@@ -59,6 +59,16 @@ struct GgufColumnParams {
   uint32_t splits;      // K partitions (grid.y); 1 = no cross-threadgroup reduction
 };
 static_assert(sizeof(GgufColumnParams) == 24, "GGUF column parameters are 24 bytes on both sides");
+
+// One bit per 32-column threadgroup of an unsplit Qwen4 vocabulary projection.
+// The union over the live verification rows fits in one inline argument.
+#define GGUF_MASKED_HEAD_COLUMNS 248320u
+struct GgufMaskedHeadParams {
+  GgufColumnParams plain;
+  uint32_t tiles[(GGUF_MASKED_HEAD_COLUMNS / GGUF_COLUMN_COLUMNS + 31) / 32];
+};
+static_assert(sizeof(GgufMaskedHeadParams) == 996, "masked head parameters are 996 bytes on both sides");
+
 // A fused projection's segments on the column tile (gguf_column_fused), as
 // GgufDecodeFusedParams's on the staged tile.
 struct GgufColumnFusedParams {

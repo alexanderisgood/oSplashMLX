@@ -20,15 +20,10 @@ using engine::EngineFinishReason;
 using engine::RequestPriority;
 using model::ExecutionLimits;
 
-std::string_view frameTypeName(FrameType type);
-std::string_view failureClassName(FailureClass failureClass);
+std::string_view clientFrameName(FrameType type);
 
 constexpr std::array<uint8_t, 4> kMagic{'S', 'P', 'L', 'H'};
-// Cancel and Stop: one u64 request id.
-constexpr uint64_t kRequestEndFixedBytes = 8;
 constexpr uint64_t kMaskResponseFixedBytes = 24;
-constexpr uint64_t kStatusRequestFixedBytes = 8;
-constexpr uint64_t kReleaseRequestFixedBytes = 8;
 constexpr uint64_t kReadyFixedBytes = 21;
 constexpr uint64_t kStartFixedBytes = 27;
 constexpr uint64_t kPromptProgressFixedBytes = 20;
@@ -41,14 +36,14 @@ constexpr uint64_t kStartFailedFixedBytes = 26;
 // The most words of a mask response's forced tokens: a row and a token for
 // as many tokens as a request simulates, after each of its rows.
 uint64_t forcedWords(const ProtocolLimits &limits) {
-  return 2 * (uint64_t{limits.maxSimulationTokens} + 1) * limits.maxSimulationTokens;
+  // The wire count itself is a u32. A permissive simulation limit
+  // cannot admit more words, even if its theoretical maximum overflows.
+  constexpr uint64_t maximum = std::numeric_limits<uint32_t>::max();
+  const uint64_t tokens = limits.maxSimulationTokens;
+  uint64_t words = 0;
+  return checkedMultiply(2 * (tokens + 1), tokens, words) ? std::min(words, maximum) : maximum;
 }
 constexpr uint64_t kWarmingFixedBytes = 8;
-
-struct PayloadBounds {
-  uint64_t minimum = 0;
-  uint64_t maximum = 0;
-};
 
 ProtocolIssue makeIssue(FailureClass failureClass, IssueCode code,
                         uint64_t requestId, std::string message) {
@@ -72,98 +67,59 @@ template <typename T> ProtocolResult<T> failure(ProtocolIssue issue) {
   return {std::nullopt, std::move(issue)};
 }
 
-std::optional<PayloadBounds> payloadBounds(FrameType type,
-                                           const ProtocolLimits &limits) {
-  uint64_t variable = 0;
-  uint64_t maximum = 0;
-  auto bounded =
-      [&](uint64_t minimum,
-          uint64_t requestedMaximum) -> std::optional<PayloadBounds> {
-    return PayloadBounds{
-        minimum, std::min(requestedMaximum, limits.maxFramePayloadBytes)};
-  };
-  switch (type) {
-  case FrameType::Request:
-    // Image pixels dominate prompt tokens; the frame limit is the bound.
-    return bounded(kRequestFixedBytes, limits.maxFramePayloadBytes);
-  case FrameType::Cancel:
-  case FrameType::Stop:
-    return bounded(kRequestEndFixedBytes, kRequestEndFixedBytes);
-  case FrameType::MaskResponse:
-    if (!checkedMultiply(limits.maxMaskWords + forcedWords(limits), sizeof(uint32_t), variable) ||
-        !checkedAdd(kMaskResponseFixedBytes, variable, maximum)) {
-      return std::nullopt;
-    }
-    return bounded(kMaskResponseFixedBytes, maximum);
-  case FrameType::StatusRequest:
-    return bounded(kStatusRequestFixedBytes, kStatusRequestFixedBytes);
-  case FrameType::ReleaseRequest:
-    return bounded(kReleaseRequestFixedBytes, kReleaseRequestFixedBytes);
-  default:
-    // The engine never receives an event.
-    return std::nullopt;
-  }
-}
-
+// The parser checks before reserving space. A caller passing a frame
+// directly to decodeFrame gets the same check before any payload read.
 std::optional<ProtocolIssue>
 validatePayloadLength(FrameType type, uint64_t payloadBytes,
                       const ProtocolLimits &limits) {
-  auto bounds = payloadBounds(type, limits);
-  if (!bounds) {
-    return makeIssue(
-        FailureClass::ProtocolFatal, IssueCode::UnknownFrameType, 0,
-        "unknown frame type or overflow while deriving its bounds");
+  uint64_t minimum = 0;
+  uint64_t maximum = limits.maxFramePayloadBytes;
+  switch (type) {
+  case FrameType::Request:
+    // Image pixels dominate prompt tokens; the frame limit is the bound.
+    minimum = kRequestFixedBytes;
+    break;
+  case FrameType::Cancel:
+  case FrameType::Stop:
+  case FrameType::StatusRequest:
+  case FrameType::ReleaseRequest:
+    minimum = maximum = sizeof(uint64_t);
+    break;
+  case FrameType::MaskResponse:
+    minimum = kMaskResponseFixedBytes;
+    // Both counts fit in u32 and their sum is taken in u64.
+    maximum = minimum + (limits.maxMaskWords + forcedWords(limits)) * sizeof(uint32_t);
+    break;
+  default:
+    // The engine never receives an event.
+    return makeIssue(FailureClass::ProtocolFatal, IssueCode::UnknownFrameType, 0,
+                     "frame type is not a native protocol client frame");
   }
-  if (payloadBytes > bounds->maximum) {
-    std::ostringstream message;
-    message << frameTypeName(type) << " payload length " << payloadBytes
-            << " exceeds its safe limit " << bounds->maximum;
+  maximum = std::min(maximum, limits.maxFramePayloadBytes);
+  if (payloadBytes >= minimum && payloadBytes <= maximum)
+    return std::nullopt;
+
+  std::ostringstream message;
+  message << clientFrameName(type) << " payload length " << payloadBytes;
+  if (payloadBytes > maximum) {
+    message << " exceeds its safe limit " << maximum;
     return makeIssue(FailureClass::ProtocolFatal, IssueCode::FrameTooLarge, 0,
                      message.str());
   }
-  if (payloadBytes < bounds->minimum) {
-    std::ostringstream message;
-    message << frameTypeName(type) << " payload length " << payloadBytes
-            << " is below its required minimum " << bounds->minimum;
-    return makeIssue(FailureClass::ProtocolFatal,
-                     IssueCode::InvalidPayloadLength, 0, message.str());
-  }
-  return std::nullopt;
+  message << " is below its required minimum " << minimum;
+  return makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                   0, message.str());
 }
 
-bool clientFrameType(uint16_t raw, FrameType &type) {
-  switch (static_cast<FrameType>(raw)) {
-  case FrameType::Request:
-  case FrameType::Cancel:
-  case FrameType::MaskResponse:
-  case FrameType::StatusRequest:
-  case FrameType::ReleaseRequest:
-  case FrameType::Stop:
-    type = static_cast<FrameType>(raw);
-    return true;
-  default:
-    return false;
-  }
-}
+// A request's prompt starts at payload byte 118. Its words have native
+// byte order and memcpy can read them even at this unaligned offset.
+static_assert(std::endian::native == std::endian::little);
 
-uint16_t loadU16(const uint8_t *bytes) {
-  return static_cast<uint16_t>(bytes[0]) |
-         (static_cast<uint16_t>(bytes[1]) << 8);
-}
-
-uint32_t loadU32(const uint8_t *bytes) {
-  return static_cast<uint32_t>(bytes[0]) |
-         (static_cast<uint32_t>(bytes[1]) << 8) |
-         (static_cast<uint32_t>(bytes[2]) << 16) |
-         (static_cast<uint32_t>(bytes[3]) << 24);
-}
-
-uint64_t loadU64(const uint8_t *bytes) {
-  uint64_t result = 0;
-  for (uint32_t index = 0; index < 8; ++index) {
-    result |= static_cast<uint64_t>(bytes[index]) << (index * 8);
-  }
-  return result;
+template <typename T> T load(const uint8_t *bytes) {
+  static_assert(std::is_unsigned_v<T>);
+  T value;
+  std::memcpy(&value, bytes, sizeof(value));
+  return value;
 }
 
 class Writer {
@@ -221,28 +177,9 @@ class Reader {
 public:
   explicit Reader(std::span<const uint8_t> bytes) : bytes_(bytes) {}
 
-  bool u8(uint8_t &value) {
-    if (remaining() < 1)
-      return false;
-    value = bytes_[offset_++];
-    return true;
-  }
-
-  bool u32(uint32_t &value) {
-    if (remaining() < 4)
-      return false;
-    value = loadU32(bytes_.data() + offset_);
-    offset_ += 4;
-    return true;
-  }
-
-  bool u64(uint64_t &value) {
-    if (remaining() < 8)
-      return false;
-    value = loadU64(bytes_.data() + offset_);
-    offset_ += 8;
-    return true;
-  }
+  bool u8(uint8_t &value) { return read(value); }
+  bool u32(uint32_t &value) { return read(value); }
+  bool u64(uint64_t &value) { return read(value); }
 
   bool f32(float &value) {
     uint32_t bits = 0;
@@ -260,22 +197,27 @@ public:
   }
 
   bool words(uint32_t count, std::vector<uint32_t> &values) {
-    uint64_t bytes = 0;
-    if (!checkedMultiply(count, sizeof(uint32_t), bytes) ||
-        bytes > remaining()) {
+    if (count > remaining() / sizeof(uint32_t))
       return false;
-    }
+    const size_t bytes = count * sizeof(uint32_t);
     values.resize(count);
-    for (uint32_t &value : values) {
-      if (!u32(value))
-        return false;
-    }
+    if (bytes)
+      std::memcpy(values.data(), bytes_.data() + offset_, bytes);
+    offset_ += bytes;
     return true;
   }
 
   [[nodiscard]] size_t remaining() const { return bytes_.size() - offset_; }
 
 private:
+  template <typename T> bool read(T &value) {
+    if (remaining() < sizeof(T))
+      return false;
+    value = load<T>(bytes_.data() + offset_);
+    offset_ += sizeof(T);
+    return true;
+  }
+
   std::span<const uint8_t> bytes_;
   size_t offset_ = 0;
 };
@@ -417,19 +359,26 @@ validateMaskResponse(const MaskResponseFrame &response,
   return std::nullopt;
 }
 
-ProtocolIssue invalidEvent(IssueCode code, uint64_t requestId,
-                           std::string message) {
-  return makeIssue(FailureClass::EngineUnhealthy, code, requestId,
-                   std::move(message));
+using EncodedEvent = ProtocolResult<std::vector<uint8_t>>;
+
+EncodedEvent invalidEvent(IssueCode code, uint64_t requestId,
+                          std::string message) {
+  return failure<std::vector<uint8_t>>(makeIssue(
+      FailureClass::EngineUnhealthy, code, requestId, std::move(message)));
 }
 
-std::optional<ProtocolIssue> validateWarming(const WarmingEvent &event) {
+// Each event checks its fields before reserving the frame and writing them.
+EncodedEvent encodeEvent(const WarmingEvent &event, const ProtocolLimits &) {
   if (!event.steps || event.stepsDone > event.steps)
     return invalidEvent(IssueCode::InvalidCount, 0, "warming steps are invalid");
-  return std::nullopt;
+
+  Writer writer = frameWriter(FrameType::Warming, kWarmingFixedBytes);
+  writer.u32(event.stepsDone);
+  writer.u32(event.steps);
+  return success(writer.take());
 }
 
-std::optional<ProtocolIssue> validateReady(const ReadyEvent &event) {
+EncodedEvent encodeEvent(const ReadyEvent &event, const ProtocolLimits &) {
   if (!event.maxConcurrentRequests || !event.maxContextTokens ||
       !event.vocabularySize || !event.maskRows || event.stopTokens.empty())
     return invalidEvent(IssueCode::InvalidCount, 0,
@@ -439,10 +388,22 @@ std::optional<ProtocolIssue> validateReady(const ReadyEvent &event) {
     if (token >= event.vocabularySize)
       return invalidEvent(IssueCode::InvalidCount, 0,
                           "ready event stop token is outside the vocabulary");
-  return std::nullopt;
+
+  Writer writer =
+      frameWriter(FrameType::Ready,
+                  kReadyFixedBytes + event.stopTokens.size() * sizeof(uint32_t));
+  writer.u32(event.maxConcurrentRequests);
+  writer.u32(event.maxContextTokens);
+  writer.u8(event.vision);
+  writer.u32(event.vocabularySize);
+  writer.u32(event.maskRows);
+  writer.u32(static_cast<uint32_t>(event.stopTokens.size()));
+  for (uint32_t token : event.stopTokens)
+    writer.u32(token);
+  return success(writer.take());
 }
 
-std::optional<ProtocolIssue> validateStart(const StartEvent &event) {
+EncodedEvent encodeEvent(const StartEvent &event, const ProtocolLimits &) {
   if (!event.requestId) {
     return invalidEvent(IssueCode::InvalidRequestId, 0,
                         "start event request id must be non-zero");
@@ -455,20 +416,35 @@ std::optional<ProtocolIssue> validateStart(const StartEvent &event) {
     return invalidEvent(IssueCode::InvalidEnumValue, event.requestId,
                         "start event reuse end is invalid");
   }
-  return std::nullopt;
+
+  Writer writer = frameWriter(FrameType::Start, kStartFixedBytes);
+  writer.u64(event.requestId);
+  writer.u32(event.lane);
+  writer.u32(event.matchedPromptTokens);
+  writer.u32(event.prefixTokens);
+  writer.u8(static_cast<uint8_t>(event.stateSource));
+  writer.u8(event.lostState);
+  writer.u8(static_cast<uint8_t>(event.reuseEnd));
+  writer.u32(event.reuseEndTokens);
+  return success(writer.take());
 }
 
-std::optional<ProtocolIssue>
-validatePromptProgress(const PromptProgressEvent &event,
-                       const ProtocolLimits &limits) {
+EncodedEvent encodeEvent(const PromptProgressEvent &event,
+                         const ProtocolLimits &limits) {
   if (!event.requestId || event.processedTokens > limits.maxPromptTokens)
     return invalidEvent(IssueCode::InvalidCount, event.requestId,
                         "prompt progress id or token count is invalid");
-  return std::nullopt;
+
+  Writer writer =
+      frameWriter(FrameType::PromptProgress, kPromptProgressFixedBytes);
+  writer.u64(event.requestId);
+  writer.u32(event.processedTokens);
+  writer.u64(event.elapsedMicros);
+  return success(writer.take());
 }
 
-std::optional<ProtocolIssue> validateTokens(const TokensEvent &event,
-                                            const ProtocolLimits &limits) {
+EncodedEvent encodeEvent(const TokensEvent &event,
+                         const ProtocolLimits &limits) {
   if (!event.requestId) {
     return invalidEvent(IssueCode::InvalidRequestId, 0,
                         "tokens event request id must be non-zero");
@@ -483,11 +459,20 @@ std::optional<ProtocolIssue> validateTokens(const TokensEvent &event,
     return invalidEvent(IssueCode::IntegerOverflow, event.requestId,
                         "tokens event sequence range overflows uint32");
   }
-  return std::nullopt;
+
+  Writer writer =
+      frameWriter(FrameType::Tokens,
+                  kTokensFixedBytes + event.tokens.size() * sizeof(uint32_t));
+  writer.u64(event.requestId);
+  writer.u32(event.sequenceOffset);
+  writer.u32(static_cast<uint32_t>(event.tokens.size()));
+  for (uint32_t token : event.tokens)
+    writer.u32(token);
+  return success(writer.take());
 }
 
-std::optional<ProtocolIssue> validateMaskRequest(const MaskRequestEvent &event,
-                                                 const ProtocolLimits &limits) {
+EncodedEvent encodeEvent(const MaskRequestEvent &event,
+                         const ProtocolLimits &limits) {
   if (!event.requestId || !event.maskRequestId) {
     return invalidEvent(IssueCode::InvalidRequestId, event.requestId,
                         "mask request ids must be non-zero");
@@ -516,10 +501,23 @@ std::optional<ProtocolIssue> validateMaskRequest(const MaskRequestEvent &event,
     return invalidEvent(IssueCode::LimitExceeded, event.requestId,
                         "mask request output would exceed the mask limit");
   }
-  return std::nullopt;
+
+  Writer writer =
+      frameWriter(FrameType::MaskRequest,
+                  kMaskRequestFixedBytes +
+                      event.simulationTokens.size() * 2 * sizeof(uint32_t));
+  writer.u64(event.requestId);
+  writer.u64(event.maskRequestId);
+  writer.u32(event.wordsPerMask);
+  writer.u32(static_cast<uint32_t>(event.simulationTokens.size()));
+  for (uint32_t token : event.simulationTokens)
+    writer.u32(token);
+  for (uint32_t parent : event.parents)
+    writer.u32(parent);
+  return success(writer.take());
 }
 
-std::optional<ProtocolIssue> validateDone(const DoneEvent &event) {
+EncodedEvent encodeEvent(const DoneEvent &event, const ProtocolLimits &) {
   if (!event.requestId) {
     return invalidEvent(IssueCode::InvalidRequestId, 0,
                         "done event request id must be non-zero");
@@ -562,11 +560,30 @@ std::optional<ProtocolIssue> validateDone(const DoneEvent &event) {
       }
     }
   }
-  return std::nullopt;
+
+  Writer writer =
+      frameWriter(FrameType::Done,
+                  kDoneFixedBytes + event.optionLogits.size() * sizeof(float));
+  writer.u64(event.requestId);
+  writer.u8(static_cast<uint8_t>(event.reason));
+  writer.u8(event.bounded);
+  writer.u32(event.promptTokens);
+  writer.u32(event.completionTokens);
+  writer.u64(event.prefillMicros);
+  writer.u64(event.decodeMicros);
+  writer.u64(event.wallMicros);
+  writer.u32(event.deduplicatedTokens);
+  writer.u32(event.speculation.draftedTokens);
+  writer.u32(event.speculation.acceptedDraftTokens);
+  writer.u32(event.speculation.cycles);
+  writer.u32(static_cast<uint32_t>(event.optionLogits.size()));
+  for (float logit : event.optionLogits)
+    writer.f32(logit);
+  return success(writer.take());
 }
 
-std::optional<ProtocolIssue> validateError(const ErrorEvent &event,
-                                           const ProtocolLimits &limits) {
+EncodedEvent encodeEvent(const ErrorEvent &event,
+                         const ProtocolLimits &limits) {
   if (!validEnum(static_cast<uint8_t>(event.failureClass),
                  {FailureClass::RequestError, FailureClass::EngineUnhealthy,
                   FailureClass::ProtocolFatal})) {
@@ -600,156 +617,7 @@ std::optional<ProtocolIssue> validateError(const ErrorEvent &event,
     return invalidEvent(IssueCode::InvalidErrorClassification, event.requestId,
                         "only a request's capacity failure says what fits");
   }
-  return std::nullopt;
-}
 
-std::optional<ProtocolIssue>
-validateStartFailed(const StartFailedEvent &event,
-                    const ProtocolLimits &limits) {
-  using Kind = StartFailureKind;
-  using Bound = ShortfallBound;
-  if (!validEnum(static_cast<uint8_t>(event.kind),
-                 {Kind::Internal, Kind::HostMemory, Kind::DriverAllocation,
-                  Kind::MemoryBudget, Kind::ContextBudget, Kind::Configuration,
-                  Kind::Model, Kind::Device, Kind::CommandMemory}) ||
-      !validEnum(static_cast<uint8_t>(event.shortfall.bound),
-                 {Bound::DeviceMemory, Bound::MaxMemory, Bound::Disk})) {
-    return invalidEvent(IssueCode::InvalidEnumValue, 0,
-                        "start failure kind or bound is invalid");
-  }
-  if (event.message.size() > limits.maxErrorStringBytes) {
-    return invalidEvent(IssueCode::LimitExceeded, 0,
-                        "start failure message exceeds its safe limit");
-  }
-  return std::nullopt;
-}
-
-std::optional<ProtocolIssue> validateStatusJson(const StatusJsonEvent &event,
-                                                const ProtocolLimits &limits) {
-  if (event.json.empty() || event.json.size() > limits.maxStatusJsonBytes) {
-    return invalidEvent(IssueCode::LimitExceeded, 0,
-                        "status JSON byte count exceeds its safe limit");
-  }
-  return std::nullopt;
-}
-
-using EncodedEvent = ProtocolResult<std::vector<uint8_t>>;
-
-EncodedEvent encodeWarming(const WarmingEvent &event) {
-  if (auto issue = validateWarming(event))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer = frameWriter(FrameType::Warming, kWarmingFixedBytes);
-  writer.u32(event.stepsDone);
-  writer.u32(event.steps);
-  return success(writer.take());
-}
-
-EncodedEvent encodeReady(const ReadyEvent &event) {
-  if (auto issue = validateReady(event))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer =
-      frameWriter(FrameType::Ready,
-                  kReadyFixedBytes + event.stopTokens.size() * sizeof(uint32_t));
-  writer.u32(event.maxConcurrentRequests);
-  writer.u32(event.maxContextTokens);
-  writer.u8(event.vision);
-  writer.u32(event.vocabularySize);
-  writer.u32(event.maskRows);
-  writer.u32(static_cast<uint32_t>(event.stopTokens.size()));
-  for (uint32_t token : event.stopTokens)
-    writer.u32(token);
-  return success(writer.take());
-}
-
-EncodedEvent encodeStart(const StartEvent &event) {
-  if (auto issue = validateStart(event))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer = frameWriter(FrameType::Start, kStartFixedBytes);
-  writer.u64(event.requestId);
-  writer.u32(event.lane);
-  writer.u32(event.matchedPromptTokens);
-  writer.u32(event.prefixTokens);
-  writer.u8(static_cast<uint8_t>(event.stateSource));
-  writer.u8(event.lostState);
-  writer.u8(static_cast<uint8_t>(event.reuseEnd));
-  writer.u32(event.reuseEndTokens);
-  return success(writer.take());
-}
-
-EncodedEvent encodePromptProgress(const PromptProgressEvent &event,
-                                  const ProtocolLimits &limits) {
-  if (auto issue = validatePromptProgress(event, limits))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer =
-      frameWriter(FrameType::PromptProgress, kPromptProgressFixedBytes);
-  writer.u64(event.requestId);
-  writer.u32(event.processedTokens);
-  writer.u64(event.elapsedMicros);
-  return success(writer.take());
-}
-
-EncodedEvent encodeTokens(const TokensEvent &event,
-                          const ProtocolLimits &limits) {
-  if (auto issue = validateTokens(event, limits))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer =
-      frameWriter(FrameType::Tokens,
-                  kTokensFixedBytes + event.tokens.size() * sizeof(uint32_t));
-  writer.u64(event.requestId);
-  writer.u32(event.sequenceOffset);
-  writer.u32(static_cast<uint32_t>(event.tokens.size()));
-  for (uint32_t token : event.tokens)
-    writer.u32(token);
-  return success(writer.take());
-}
-
-EncodedEvent encodeMaskRequest(const MaskRequestEvent &event,
-                               const ProtocolLimits &limits) {
-  if (auto issue = validateMaskRequest(event, limits))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer =
-      frameWriter(FrameType::MaskRequest,
-                  kMaskRequestFixedBytes +
-                      event.simulationTokens.size() * 2 * sizeof(uint32_t));
-  writer.u64(event.requestId);
-  writer.u64(event.maskRequestId);
-  writer.u32(event.wordsPerMask);
-  writer.u32(static_cast<uint32_t>(event.simulationTokens.size()));
-  for (uint32_t token : event.simulationTokens)
-    writer.u32(token);
-  for (uint32_t parent : event.parents)
-    writer.u32(parent);
-  return success(writer.take());
-}
-
-EncodedEvent encodeDone(const DoneEvent &event) {
-  if (auto issue = validateDone(event))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer =
-      frameWriter(FrameType::Done,
-                  kDoneFixedBytes + event.optionLogits.size() * sizeof(float));
-  writer.u64(event.requestId);
-  writer.u8(static_cast<uint8_t>(event.reason));
-  writer.u8(event.bounded);
-  writer.u32(event.promptTokens);
-  writer.u32(event.completionTokens);
-  writer.u64(event.prefillMicros);
-  writer.u64(event.decodeMicros);
-  writer.u64(event.wallMicros);
-  writer.u32(event.deduplicatedTokens);
-  writer.u32(event.speculation.draftedTokens);
-  writer.u32(event.speculation.acceptedDraftTokens);
-  writer.u32(event.speculation.cycles);
-  writer.u32(static_cast<uint32_t>(event.optionLogits.size()));
-  for (float logit : event.optionLogits)
-    writer.f32(logit);
-  return success(writer.take());
-}
-
-EncodedEvent encodeError(const ErrorEvent &event,
-                         const ProtocolLimits &limits) {
-  if (auto issue = validateError(event, limits))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
   Writer writer =
       frameWriter(FrameType::Error,
                   kErrorFixedBytes + event.code.size() + event.message.size());
@@ -766,10 +634,24 @@ EncodedEvent encodeError(const ErrorEvent &event,
   return success(writer.take());
 }
 
-EncodedEvent encodeStartFailed(const StartFailedEvent &event,
-                               const ProtocolLimits &limits) {
-  if (auto issue = validateStartFailed(event, limits))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
+EncodedEvent encodeEvent(const StartFailedEvent &event,
+                         const ProtocolLimits &limits) {
+  using Kind = StartFailureKind;
+  using Bound = ShortfallBound;
+  if (!validEnum(static_cast<uint8_t>(event.kind),
+                 {Kind::Internal, Kind::HostMemory, Kind::DriverAllocation,
+                  Kind::MemoryBudget, Kind::ContextBudget, Kind::Configuration,
+                  Kind::Model, Kind::Device, Kind::CommandMemory}) ||
+      !validEnum(static_cast<uint8_t>(event.shortfall.bound),
+                 {Bound::DeviceMemory, Bound::MaxMemory, Bound::Disk})) {
+    return invalidEvent(IssueCode::InvalidEnumValue, 0,
+                        "start failure kind or bound is invalid");
+  }
+  if (event.message.size() > limits.maxErrorStringBytes) {
+    return invalidEvent(IssueCode::LimitExceeded, 0,
+                        "start failure message exceeds its safe limit");
+  }
+
   Writer writer = frameWriter(FrameType::StartFailed,
                               kStartFailedFixedBytes + event.message.size());
   writer.u8(static_cast<uint8_t>(event.kind));
@@ -782,10 +664,13 @@ EncodedEvent encodeStartFailed(const StartFailedEvent &event,
   return success(writer.take());
 }
 
-EncodedEvent encodeStatusJson(const StatusJsonEvent &event,
-                              const ProtocolLimits &limits) {
-  if (auto issue = validateStatusJson(event, limits))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
+EncodedEvent encodeEvent(const StatusJsonEvent &event,
+                         const ProtocolLimits &limits) {
+  if (event.json.empty() || event.json.size() > limits.maxStatusJsonBytes) {
+    return invalidEvent(IssueCode::LimitExceeded, 0,
+                        "status JSON byte count exceeds its safe limit");
+  }
+
   Writer writer = frameWriter(FrameType::StatusJson,
                               kStatusJsonFixedBytes + event.json.size());
   writer.u64(event.correlationId);
@@ -900,22 +785,17 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   return success(ClientMessage{std::move(request)});
 }
 
-// Cancel and Stop: a payload of one non-zero u64 request id.
-template <typename RequestEnd>
-ProtocolResult<ClientMessage> decodeRequestEnd(const Frame &frame) {
-  const std::string name(frameTypeName(frame.type));
-  Reader reader(frame.payload);
-  RequestEnd end;
-  if (!reader.u64(end.requestId) || reader.remaining()) {
-    return failure<ClientMessage>(
-        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
-                  0, name + " payload has an invalid length"));
-  }
-  if (!end.requestId) {
+// Exactly one u64, as validatePayloadLength checked. A request id for
+// Cancel or Stop must be non-zero. A correlation id may be zero.
+template <typename Message>
+ProtocolResult<ClientMessage> decodeId(const Frame &frame) {
+  const uint64_t id = load<uint64_t>(frame.payload.data());
+  if (!id && (frame.type == FrameType::Cancel || frame.type == FrameType::Stop)) {
     return failure<ClientMessage>(requestIssue(
-        IssueCode::InvalidRequestId, 0, name + " request id must be non-zero"));
+        IssueCode::InvalidRequestId, 0,
+        std::string(clientFrameName(frame.type)) + " request id must be non-zero"));
   }
-  return success(ClientMessage{end});
+  return success(ClientMessage{Message{id}});
 }
 
 ProtocolResult<ClientMessage> decodeMaskResponse(const Frame &frame,
@@ -948,29 +828,7 @@ ProtocolResult<ClientMessage> decodeMaskResponse(const Frame &frame,
   return success(ClientMessage{std::move(response)});
 }
 
-ProtocolResult<ClientMessage> decodeStatusRequest(const Frame &frame) {
-  Reader reader(frame.payload);
-  StatusRequestFrame request;
-  if (!reader.u64(request.correlationId) || reader.remaining()) {
-    return failure<ClientMessage>(
-        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
-                  0, "status request payload has an invalid length"));
-  }
-  return success(ClientMessage{request});
-}
-
-ProtocolResult<ClientMessage> decodeReleaseRequest(const Frame &frame) {
-  Reader reader(frame.payload);
-  ReleaseRequestFrame request;
-  if (!reader.u64(request.correlationId) || reader.remaining()) {
-    return failure<ClientMessage>(
-        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
-                  0, "release request payload has an invalid length"));
-  }
-  return success(ClientMessage{request});
-}
-
-std::string_view frameTypeName(FrameType type) {
+std::string_view clientFrameName(FrameType type) {
   switch (type) {
   case FrameType::Request:
     return "request";
@@ -984,28 +842,9 @@ std::string_view frameTypeName(FrameType type) {
     return "release_request";
   case FrameType::Stop:
     return "stop";
-  case FrameType::Ready:
-    return "ready";
-  case FrameType::PromptProgress:
-    return "prompt_progress";
-  case FrameType::Start:
-    return "start";
-  case FrameType::Tokens:
-    return "tokens";
-  case FrameType::MaskRequest:
-    return "mask_request";
-  case FrameType::Done:
-    return "done";
-  case FrameType::Error:
-    return "error";
-  case FrameType::StatusJson:
-    return "status_json";
-  case FrameType::StartFailed:
-    return "start_failed";
-  case FrameType::Warming:
-    return "warming";
+  default:
+    return "unknown";
   }
-  return "unknown";
 }
 
 std::string_view failureClassName(FailureClass failureClass) {
@@ -1114,15 +953,15 @@ ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
     case FrameType::Request:
       return decodeRequest(std::move(frame.payload), limits);
     case FrameType::Cancel:
-      return decodeRequestEnd<CancelFrame>(frame);
+      return decodeId<CancelFrame>(frame);
     case FrameType::MaskResponse:
       return decodeMaskResponse(frame, limits);
     case FrameType::StatusRequest:
-      return decodeStatusRequest(frame);
+      return decodeId<StatusRequestFrame>(frame);
     case FrameType::ReleaseRequest:
-      return decodeReleaseRequest(frame);
+      return decodeId<ReleaseRequestFrame>(frame);
     case FrameType::Stop:
-      return decodeRequestEnd<StopFrame>(frame);
+      return decodeId<StopFrame>(frame);
     default:
       break;
     }
@@ -1144,31 +983,7 @@ ProtocolResult<std::vector<uint8_t>>
 serializeEvent(const EngineEvent &event, const ProtocolLimits &limits) {
   try {
     return std::visit(
-        [&](const auto &value) -> EncodedEvent {
-          using T = std::decay_t<decltype(value)>;
-          if constexpr (std::is_same_v<T, ReadyEvent>) {
-            return encodeReady(value);
-          } else if constexpr (std::is_same_v<T, StartEvent>) {
-            return encodeStart(value);
-          } else if constexpr (std::is_same_v<T, PromptProgressEvent>) {
-            return encodePromptProgress(value, limits);
-          } else if constexpr (std::is_same_v<T, TokensEvent>) {
-            return encodeTokens(value, limits);
-          } else if constexpr (std::is_same_v<T, MaskRequestEvent>) {
-            return encodeMaskRequest(value, limits);
-          } else if constexpr (std::is_same_v<T, DoneEvent>) {
-            return encodeDone(value);
-          } else if constexpr (std::is_same_v<T, ErrorEvent>) {
-            return encodeError(value, limits);
-          } else if constexpr (std::is_same_v<T, StartFailedEvent>) {
-            return encodeStartFailed(value, limits);
-          } else if constexpr (std::is_same_v<T, WarmingEvent>) {
-            return encodeWarming(value);
-          } else {
-            return encodeStatusJson(value, limits);
-          }
-        },
-        event);
+        [&](const auto &value) { return encodeEvent(value, limits); }, event);
   } catch (const std::bad_alloc &) {
     return failure<std::vector<uint8_t>>(
         makeIssue(FailureClass::EngineUnhealthy, IssueCode::AllocationFailure,
@@ -1187,17 +1002,13 @@ std::optional<ProtocolIssue> FrameParser::parseHeader() {
     return makeIssue(FailureClass::ProtocolFatal, IssueCode::BadMagic, 0,
                      "frame magic is not SPLH");
   }
-  uint16_t version = loadU16(header_.data() + 4);
+  const uint16_t version = load<uint16_t>(header_.data() + 4);
   if (version != kProtocolVersion) {
     return makeIssue(FailureClass::ProtocolFatal, IssueCode::UnsupportedVersion,
                      0, "unsupported native protocol version");
   }
-  uint16_t rawType = loadU16(header_.data() + 6);
-  if (!clientFrameType(rawType, currentType_)) {
-    return makeIssue(FailureClass::ProtocolFatal, IssueCode::UnknownFrameType,
-                     0, "frame type is not a native protocol client frame");
-  }
-  expectedPayloadBytes_ = loadU64(header_.data() + 8);
+  currentType_ = static_cast<FrameType>(load<uint16_t>(header_.data() + 6));
+  expectedPayloadBytes_ = load<uint64_t>(header_.data() + 8);
   if (auto issue =
           validatePayloadLength(currentType_, expectedPayloadBytes_, limits_)) {
     return issue;
@@ -1284,7 +1095,7 @@ std::optional<ProtocolIssue> FrameParser::finish() {
             << kFrameHeaderBytes << " frame-header bytes";
   } else {
     message << "stream ended after " << payload_.size() << " of "
-            << expectedPayloadBytes_ << ' ' << frameTypeName(currentType_)
+            << expectedPayloadBytes_ << ' ' << clientFrameName(currentType_)
             << " payload bytes";
   }
   terminalIssue_ = makeIssue(FailureClass::ProtocolFatal,

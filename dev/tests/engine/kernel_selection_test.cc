@@ -631,7 +631,7 @@ std::vector<BlockMoeWeights> moeBlocks(const MoeShape &shape, const MoeFormatSet
     if (shape.sharedSlices) {
       block.gate.shared = segment(f.shared, sharedN, h);
       block.up.shared = segment(f.shared, sharedN, h);
-      block.down.shared = segment(f.shared, h, sharedN);
+      block.down.shared = segment(f.shared, shape.sharedSlices * h, n);
     }
     blocks.push_back(std::move(block));
   }
@@ -648,7 +648,7 @@ std::pair<uint32_t, bool> routerFormatOf(const MoeShape &shape, const std::vecto
 }
 
 // moeInt8Experts takes the routings the int8 passes compile alone: a block
-// whose six expert tensors, its shared slots' too, are af4g64 or af6g64 takes them
+// whose expert tensors, its shared slots' too, are af4g64, af5g64 or af6g64 takes them
 // under every MoE family's routing but Inkling-2-Mini's (no shared expert, a
 // softcapped SwiGLU), and a block of Q8_0 under none.
 void int8ExpertRoutings() {
@@ -657,12 +657,9 @@ void int8ExpertRoutings() {
     const MoeShape shape = family.moeBlockShape();
     const std::string name(family.family);
     const uint32_t h = shape.hiddenSize, n = shape.expertIntermediateSize, slots = shape.experts;
-    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_AF6G64, GGUF_FMT_Q80}) {
-      BlockMoeWeights block;
-      block.gate = {segment(format, slots * n, h), segment(format, n, h)};
-      block.up = {segment(format, slots * n, h), segment(format, n, h)};
-      block.down = {segment(format, slots * h, n), segment(format, h, n)};
-      const BlockMoeWeights *blocks[] = {&block};
+    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF6G64, GGUF_FMT_Q80}) {
+      const auto fixture = moeBlocks(shape, {"uniform", {{format, format, format, format, GGUF_FMT_AF8G64}}});
+      const BlockMoeWeights *blocks[] = {&fixture.front()};
       const bool takes = format != GGUF_FMT_Q80 && name != "Inkling-2-Mini";
       MoeShape partial = shape;
       partial.expertIntermediateSize -= 32;
@@ -670,6 +667,54 @@ void int8ExpertRoutings() {
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
+
+    // Each projection specializes its routed and shared planes independently.
+    // Exercise the actual device policy and workspace together for this mix.
+    BlockMoeWeights mixed;
+    mixed.gate.routed = segment(GGUF_FMT_AF5G64, slots * n, h);
+    mixed.up.routed = segment(GGUF_FMT_AF4G64, slots * n, h);
+    mixed.down.routed = segment(GGUF_FMT_AF6G64, slots * h, n);
+    if (shape.sharedSlices) {
+      mixed.gate.shared = segment(GGUF_FMT_AF8G128, shape.sharedSlices * n, h);
+      mixed.up.shared = segment(GGUF_FMT_AF8G64, shape.sharedSlices * n, h);
+      mixed.down.shared = segment(GGUF_FMT_AF8G128, shape.sharedSlices * h, n);
+    }
+    const BlockMoeWeights *blocks[] = {&mixed};
+    MoeShape planned = shape;
+    planned.int8Experts = moeInt8Experts(shape, blocks);
+    test::require(planned.int8Experts == (name != "Inkling-2-Mini"), name + " mixed expert eligibility changed");
+    if (planned.int8Experts) {
+      // A single unsupported projection in a later layer excludes the
+      // entire target, even when every earlier layer takes the tile.
+      for (const auto projection : {&BlockMoeWeights::gate, &BlockMoeWeights::up, &BlockMoeWeights::down}) {
+        BlockMoeWeights later = mixed;
+        const BlockMoeWeights *layers[] = {&mixed, &later};
+        (later.*projection).routed.formatId = GGUF_FMT_AF8G64;
+        test::require(!moeInt8Experts(shape, layers), name + " took an unsupported routed format");
+        if (shape.sharedSlices) {
+          later = mixed;
+          (later.*projection).shared.formatId = GGUF_FMT_Q80;
+          test::require(!moeInt8Experts(shape, layers), name + " took an unsupported shared format");
+        }
+      }
+    }
+    constexpr uint32_t rows = SPLASH_PREFILL_TOKEN_BUDGET;
+    for (const auto [gpu, cores] : kDevices)
+      for (const auto mode : {Int8Activations::On, Int8Activations::OnStreamed, Int8Activations::Off}) {
+        const ExecutionPlans plans(device(gpu, cores), mode);
+        const auto plan = plans.moe(planned, GGUF_FMT_AF8G64, rows, StepKind::Prefill);
+        const auto &scratch = plan.workspace();
+        const bool runs = gpu >= 10 && mode != Int8Activations::Off && planned.int8Experts;
+        const auto label = name + " mixed experts on Apple" + std::to_string(gpu) + " at " + std::to_string(cores);
+        test::require(plan.configuration().int8Passes == runs, label + " selected the wrong activation format");
+        test::require(scratch.inputCodesBytes == (runs ? gguf_prefill_int8_table_bytes(h, rows) : 0) &&
+                          scratch.inputScalesBytes == (runs ? gguf_prefill_int8_scale_bytes(h, rows) : 0),
+                      label + " reserved the wrong INT8 inputs");
+        if (runs)
+          test::require(plan.tileRows() == 32 &&
+                            scratch.groupedInputBytes == uint64_t{rows} * shape.routerWidth() * sizeof(float),
+                        label + " missed the 32-row INT8 plan with only router scores in grouped input");
+      }
   });
 }
 
@@ -1469,7 +1514,8 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
         const std::array<UnitFormats, 2> tensors{int8Formats(std::span(&units[0], 1)),
                                                  int8Formats(std::span(&units[1], 1))};
         const LinearConfig config =
-            selectProjection(plans.calibration(), Int8Activations::On, StepKind::Decode, w, int8Formats(units),
+            selectProjection(plans.calibration(), plans.decodeLinear().int8Activations(), StepKind::Decode,
+                             w, int8Formats(units),
                              pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
         if (rows >= 16 && config.decodeInt8 != int8Tiles)
           misses.push_back(name + " " + c.name + " rows " + std::to_string(rows) + " e" +
@@ -1499,7 +1545,20 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
-  if (library) library->gdnPrefillGates();
+  if (library) {
+    library->gdnPrefillGates();
+    // Check both indirect pairs even on a Mac whose GPU has no INT8 prefill.
+    for (const char *name : {"moe_expert_int8_gate_up", "moe_expert_int8_down",
+                             "moe_expert_int8_loaded_gate_up", "moe_expert_int8_loaded_down"})
+      library->kernel("streamed INT8 expert prefill", name);
+    // Projection twins narrow away the full-width panels. Sampling and
+    // specialized expert passes are outside the projection plans. Check
+    // these exports on every Mac without creating or running a pipeline.
+    for (const char *name : {"gguf_prefill_int8_af6g64_a_panel", "gguf_prefill_int8_af8g64_a_panel",
+                             "decode_sample_vocabulary_search_small_k", "moe_expert_matrix_m8_gate_up",
+                             "moe_expert_matrix_m8_down"})
+      library->kernel("20-core Apple10", name);
+  }
   for (const auto [family, cores] : kDevices) {
     const std::string name = std::to_string(family) + "," + std::to_string(cores);
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -1609,7 +1668,7 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";
     int8ExpertRoutings();
-    std::cout << "PASS kernel selection: the int8 expert passes take af4g64 and af6g64 experts under the routings they compile "
+    std::cout << "PASS kernel selection: the int8 expert passes take af4g64, af5g64 and af6g64 experts under the routings they compile "
                  "alone, Q8_0 ones under none\n";
     narrowMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
@@ -1639,8 +1698,10 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: every decode step selects its class's last step's plans on "
               << std::size(kDevices) << " devices, int8 activations on and off\n";
     for (const auto [family, cores] : kDevices)
-      rotatedDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
-                             ExecutionPlans(device(family, cores), Int8Activations::On), family >= 10, misses);
+      for (const auto mode : {Int8Activations::On, Int8Activations::OnStreamed})
+        rotatedDecodePlansHold(std::to_string(family) + "," + std::to_string(cores) + " " +
+                                   std::string(activationsName(mode)),
+                               ExecutionPlans(device(family, cores), mode), family >= 10, misses);
     if (!misses.empty()) {
       for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
       throw std::runtime_error(std::to_string(misses.size()) + " rotated PQ2_0 decode plans break the int8 rule or "

@@ -622,7 +622,11 @@ class MultiplexedRuntime:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
-            env={**os.environ, **(environment or {}), "SPLASH_ENGINE_STOPPED_BY_PARENT": "1"},
+            env={
+                **os.environ,
+                **(environment or {}),
+                "SPLASH_ENGINE_STOPPED_BY_PARENT": "1",
+            },
         )
 
     @property

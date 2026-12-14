@@ -280,6 +280,14 @@ class ChatTemplate:
 NO_REASONING = {"thinks": None, "efforts": [], "default": None}
 
 
+def reasoning_dependencies():
+    """Resolve the lazy tokenizer imports without opening a model."""
+    from tokenizers import Tokenizer, models
+    from transformers import AutoTokenizer
+
+    return Tokenizer, models, AutoTokenizer
+
+
 def tokenizer_reasoning(directory, chat_format):
     """What /v1/models reports of reasoning for a model no server has started
     (Frontend.reasoning, under no server default): its tokenizer's default
@@ -290,8 +298,7 @@ def tokenizer_reasoning(directory, chat_format):
     records the report for the desktop app."""
     if not chat_format.reasoning_switch:
         return dict(NO_REASONING)
-    from tokenizers import Tokenizer, models
-    from transformers import AutoTokenizer
+    Tokenizer, models, AutoTokenizer = reasoning_dependencies()
 
     directory = Path(directory)
     with tempfile.TemporaryDirectory(prefix="splash-template-") as scratch:

@@ -20,7 +20,8 @@
 // layers would keep none (each cycle's experts of a layer gone before the
 // next cycle routes them again). A long chunk's routes are a scan: its
 // misses enter T1 at its least recently used end and leave no ghost, and its
-// hits move nothing, so a prompt does not flush what decode steps route.
+// hits leave ordinary keys alone, so a prompt does not flush what decode
+// steps route. An expert store can rank the scan keys among themselves.
 //
 // The keys of the slots and of the ghosts are in flat tables, and the ghosts
 // in lists over arrays as many as the slots: a claim allocates nothing, and
@@ -33,6 +34,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace splash::model {
@@ -46,6 +48,14 @@ public:
   [[nodiscard]] std::optional<uint32_t> find(uint64_t key) const noexcept;
   // Load `load` uses the key in `slot`.
   void touch(uint32_t slot, uint64_t load, bool chunk);
+  // Once synthetic warmup has finished, make its keys eligible for
+  // scan ranking. Preserve every slot, pin and lookup. Leave a store
+  // with an active eviction history alone.
+  void finishWarmup() noexcept;
+  // After a block's scan, order its scan-only keys within the scan prefix
+  // of T1. layer[expert] is a slot or UINT32_MAX, ranked the routed experts
+  // in decreasing order of use, blocks the number sharing this recycler.
+  void rankScans(std::span<const uint32_t> layer, std::span<const uint32_t> ranked, uint32_t blocks) noexcept;
   // Whether load `load` touched or claimed `slot`, which it then never
   // recycles.
   [[nodiscard]] bool pinned(uint32_t slot, uint64_t load) const noexcept { return lastLoad_[slot] == load; }
@@ -114,6 +124,7 @@ private:
     void unlink(Order &order, uint32_t at) noexcept;
     void append(Order &order, uint32_t at) noexcept;
     void prepend(Order &order, uint32_t at) noexcept;
+    void insertBefore(Order &order, uint32_t at, uint32_t before) noexcept;
     // `by` takes `at`'s place in the list.
     void replace(Order &order, uint32_t at, uint32_t by) noexcept;
   };

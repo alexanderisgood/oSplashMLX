@@ -12,81 +12,43 @@
 namespace splash::engine {
 namespace {
 
-template <typename T>
-bool parsePositive(std::string_view value, T &result) {
+bool parseNumber(std::string_view value, auto &result) {
   const char *end = value.data() + value.size();
-  auto parsed = std::from_chars(value.data(), end, result);
-  return parsed.ec == std::errc{} && parsed.ptr == end && result != 0;
+  const auto parsed = std::from_chars(value.data(), end, result);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
-uint64_t parseMaxMemory(std::string_view value) {
+bool parsePositive(std::string_view value, auto &result) {
+  return parseNumber(value, result) && result != 0;
+}
+
+void parseAutoLimit(std::string_view value, const char *name, auto &result) {
   if (value == "auto")
-    return 0;
-  uint64_t result = 0;
-  if (!parsePositive(value, result))
-    throw UsageError("MAX_MEMORY_BYTES must be auto or a positive integer");
-  return result;
+    result = 0;
+  else if (!parsePositive(value, result))
+    throw UsageError(std::string(name) + " must be auto or a positive integer");
 }
 
-// Whether `value` is a context of 1 to `most` tokens, which `result` then
-// holds.
-bool parseContext(std::string_view value, uint32_t most, uint32_t &result) {
-  return parsePositive(value, result) && result <= most;
+uint32_t parseCount(std::string_view option, std::string_view value, uint32_t most) {
+  uint32_t count = 0;
+  if (!parsePositive(value, count) || count > most)
+    throw UsageError(std::string(option) + " requires an integer in [1, " +
+                     std::to_string(most) + "]");
+  return count;
 }
 
 uint32_t parseReplyCheckpointTokens(std::string_view value) {
   uint32_t tokens = 0;
-  const char *end = value.data() + value.size();
-  const auto parsed = std::from_chars(value.data(), end, tokens);
-  if (parsed.ec != std::errc{} || parsed.ptr != end || tokens % KvCache::pageTokens)
+  if (!parseNumber(value, tokens) || tokens % KvCache::pageTokens)
     throw UsageError("--reply-checkpoint-tokens requires zero or a multiple of " +
                      std::to_string(KvCache::pageTokens));
   return tokens;
 }
 
-// MAX_CONTEXT, zero for auto; the model bounds it (model::servedFor).
-uint32_t parseMaxContext(std::string_view value) {
-  if (value == "auto")
-    return 0;
-  uint32_t result = 0;
-  if (!parsePositive(value, result))
-    throw UsageError("MAX_CONTEXT must be auto or a positive integer");
-  return result;
-}
-
-uint32_t parseMaxImagePatches(std::string_view value) {
-  uint32_t result = 0;
-  if (!parsePositive(value, result) || result % 4 ||
-      result > ops::kMaximumImagePatches)
-    throw UsageError("--max-image-patches requires a positive multiple of 4 "
-                     "up to " + std::to_string(ops::kMaximumImagePatches));
-  return result;
-}
-
 bool parseFinite(std::string_view value, double &result) {
-  const char *end = value.data() + value.size();
-  auto parsed = std::from_chars(value.data(), end, result);
-  return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(result);
+  return parseNumber(value, result) && std::isfinite(result);
 }
 
-double parseIdleRelease(std::string_view value) {
-  if (value == "off")
-    return std::numeric_limits<double>::infinity();
-  double result = 0.0;
-  if (!parseFinite(value, result) || result <= 0.0)
-    throw UsageError("--idle-release requires off or a positive number of seconds");
-  return result;
-}
-
-double parseDecodeShare(std::string_view value) {
-  double result = 0.0;
-  if (!parseFinite(value, result) || result < 0.0)
-    throw UsageError("--decode-share requires a nonnegative number");
-  return result;
-}
-
-// BYTES|auto|off, as the server writes the memory of a store of streamed
-// weights (--expert-memory, --ple-memory).
 StreamedSetting parseStreamedSetting(std::string_view option, std::string_view value) {
   if (value == "auto")
     return {};
@@ -100,8 +62,7 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
 
 std::filesystem::path requireModelRoot(std::string_view argument) {
   std::error_code error;
-  const std::filesystem::path root =
-      std::filesystem::canonical(std::filesystem::path(argument), error);
+  const auto root = std::filesystem::canonical(std::filesystem::path(argument), error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
   for (const char *role : {"target", "draft"}) {
@@ -112,8 +73,7 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
   return root;
 }
 
-// The model `root` holds (model::inspectModelRoot), with its loop adapter
-// (model::withLoopAdapter), whose refusal is the root's.
+// An invalid loop adapter counts as a model root failure.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
                                     const std::optional<std::filesystem::path> &loopAdapter) {
   try {
@@ -146,27 +106,31 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
+    // Return true for the first choice, false for the second. Reject any other value.
+    const auto chooseFirst = [option, value](const char *first, const char *second = nullptr) {
+      if (value == first) return true;
+      if (second && value == second) return false;
+      std::string message = std::string(option) + " requires " + first;
+      if (second) message += std::string(" or ") + second;
+      throw UsageError(message);
+    };
     if (option == "--kv-format") {
-      if (value != "int8" && value != "bf16")
-        throw UsageError("--kv-format requires int8 or bf16");
-      result.kvFormat = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+      result.kvFormat = chooseFirst("int8", "bf16") ? kv::Format::Int8 : kv::Format::BFloat16;
     } else if (option == "--state-format") {
-      if (value != "fp32" && value != "bf16")
-        throw UsageError("--state-format requires fp32 or bf16");
-      result.stateFormat =
-          value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
+      result.stateFormat = chooseFirst("fp32", "bf16") ? ops::GdnStateFormat::Float32
+                                                       : ops::GdnStateFormat::BFloat16;
     } else if (option == "--cached-states") {
-      if (value != "int8" && value != "exact")
-        throw UsageError("--cached-states requires int8 or exact");
-      result.exactCachedStates = value == "exact";
+      result.exactCachedStates = !chooseFirst("int8", "exact");
     } else if (option == "--decode-share") {
-      result.decodeShare = parseDecodeShare(value);
+      if (!parseFinite(value, result.decodeShare) || result.decodeShare < 0.0)
+        throw UsageError("--decode-share requires a nonnegative number");
     } else if (option == "--max-image-patches") {
-      result.maxImagePatches = parseMaxImagePatches(value);
+      auto &patches = result.maxImagePatches;
+      if (!parsePositive(value, patches) || patches % 4 || patches > ops::kMaximumImagePatches)
+        throw UsageError("--max-image-patches requires a positive multiple of 4 up to " +
+                         std::to_string(ops::kMaximumImagePatches));
     } else if (option == "--persistent-cache") {
-      if (value != "on" && value != "off")
-        throw UsageError("--persistent-cache requires on or off");
-      result.persistentCache = value == "on";
+      result.persistentCache = chooseFirst("on", "off");
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, result.maxCacheDiskWritesBytes))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
@@ -183,11 +147,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--cache-dir requires a directory");
       result.cacheRoot = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--idle-release") {
-      result.idleReleaseSeconds = parseIdleRelease(value);
+      auto &seconds = result.idleReleaseSeconds;
+      if (value == "off")
+        seconds = std::numeric_limits<double>::infinity();
+      else if (!parseFinite(value, seconds) || seconds <= 0.0)
+        throw UsageError("--idle-release requires off or a positive number of seconds");
     } else if (option == "--idle-sleep") {
-      if (value != "prevent" && value != "allow")
-        throw UsageError("--idle-sleep requires prevent or allow");
-      result.preventIdleSleep = value == "prevent";
+      result.preventIdleSleep = chooseFirst("prevent", "allow");
     } else if (option == "--ple-memory") {
       result.pleMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-memory") {
@@ -198,33 +164,24 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--sparse-kv-memory requires a positive byte count or auto");
       result.sparseKvMemory = bytes ? std::optional<uint64_t>(bytes) : std::nullopt;
     } else if (option == "--kv-spill") {
-      if (value != "always")
-        throw UsageError("--kv-spill requires always");
-      result.kvSpillAlways = true;
+      result.kvSpillAlways = chooseFirst("always");
     } else if (option == "--ane") {
-      if (value != "on" && value != "off")
-        throw UsageError("--ane requires on or off");
-      result.neuralEngine = value == "on";
+      result.neuralEngine = chooseFirst("on", "off");
     } else if (option == "--ane-calibration") {
-      if (value != "again")
-        throw UsageError("--ane-calibration requires again");
-      result.recalibrateAne = true;
+      result.recalibrateAne = chooseFirst("again");
     } else if (option == "--activations") {
-      if (value != "auto" && value != "bf16")
-        throw UsageError("--activations requires auto or bf16");
-      result.int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+      if (value == "auto") result.int8Activations = ops::Int8Activations::On;
+      else if (value == "bf16") result.int8Activations = ops::Int8Activations::Off;
+      else if (value == "auto-streamed") result.int8Activations = ops::Int8Activations::OnStreamed;
+      else throw UsageError("--activations requires auto or bf16 or auto-streamed");
     } else if (option == "--weights") {
-      if (value != "auto" && value != "original")
-        throw UsageError("--weights requires original or auto");
-      result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+      result.weights = chooseFirst("original", "auto") ? model::gguf::Float16Weights::Published
+                                                       : model::gguf::Float16Weights::Q8_0;
     } else if (option == "--verify-rows") {
-      if (value != "auto" && value != "all")
-        throw UsageError("--verify-rows requires auto or all");
-      result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+      result.verifyRows = chooseFirst("auto", "all") ? model::VerifyRows::Auto
+                                                     : model::VerifyRows::All;
     } else if (option == "--max-concurrent-requests") {
-      if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
-        throw UsageError("--max-concurrent-requests requires an integer in [1, " +
-                         std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
+      result.lanes = parseCount(option, value, model::ExecutionLimits::maximumBatchWidth);
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
@@ -235,32 +192,30 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   }
   if (launcherReplyInterval)
     result.replyCheckpointTokens = parseReplyCheckpointTokens(launcherReplyInterval);
-  if (result.persistentCache && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
+  const bool diskDisabled = !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes;
+  if (diskDisabled && result.persistentCache)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
-  if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
+  if (diskDisabled && result.maxCacheDiskWritesBytes)
     throw UsageError("--max-cache-disk-writes requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
-  if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
-      !result.maxCacheDisk.bytes)
+  if (diskDisabled && result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
-  result.maxContext = parseMaxContext(argv[3]);
+  parseAutoLimit(argv[3], "MAX_CONTEXT", result.maxContext);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);
   } catch (const std::invalid_argument &error) {
     throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
   }
-  // A relaunch's context is one its first engine served: MAX_CONTEXT at
-  // most, which a relaunch passes as that engine's, else one the model holds.
+  // The first engine's context cannot exceed MAX_CONTEXT or, for auto, the model limit.
   if (relaunchContext) {
     const uint32_t most =
         result.maxContext ? result.maxContext : result.model.capabilities.maximumContextTokens;
-    if (!parseContext(*relaunchContext, most, result.relaunchContext))
-      throw UsageError("--relaunch-context requires an integer in [1, " + std::to_string(most) + "]");
+    result.relaunchContext = parseCount("--relaunch-context", *relaunchContext, most);
   }
-  result.maxMemoryBytes = parseMaxMemory(argv[4]);
+  parseAutoLimit(argv[4], "MAX_MEMORY_BYTES", result.maxMemoryBytes);
   return result;
 }
 

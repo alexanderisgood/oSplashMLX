@@ -731,6 +731,40 @@ for (const [name, overrides, shouldSend] of [
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
+    def test_one_render_for_multiple_events_in_a_single_read(self):
+        self.run_chat(r"""
+(async () => {
+  const chat = createChat();
+  setText(chat, 'question');
+  submit(chat);
+  const box = chat.elements.chat.children.at(-1);
+  const thought = box.querySelector('details').querySelector('.reasoning');
+  const content = box.querySelector('.content');
+  const thoughts = [], answers = [];
+  Object.defineProperty(thought, 'textContent', {set: s => thoughts.push(s)});
+  Object.defineProperty(content, 'innerHTML', {set: s => answers.push(s)});
+  const before = chat.scrolls();
+  const event = delta => 'data: ' + JSON.stringify({choices: [{delta}]}) + '\r\n\r\n';
+  respond(chat.requests[0], event({reasoning_content: 'think '}) + ': keepalive\n\n' +
+    event({reasoning_content: 'more'}) + event({content: '**bo'}) + event({content: 'ld**'}) +
+    'data: {"metrics":{"request_latency":{"stream_tokens_per_second":125}}}\n\n' +
+    'data: [DONE]');
+  await flush();
+  assert.deepEqual(thoughts, ['think more']);
+  assert.equal(answers.length, 1);
+  assert.match(answers[0], /<strong>bold<\/strong>/);
+  assert.equal(chat.scrolls(), before + 1);
+  assert.equal(box.querySelector('.stats').hidden, false);
+  setText(chat, 'next');
+  submit(chat);
+  const prior = chat.requests[1].body.messages[1];
+  assert.equal(prior.reasoning_content, 'think more');
+  assert.equal(prior.content, '**bold**');
+  succeed(chat.requests[1]);
+  await flush();
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
     def test_markdown_renders_in_streams_and_saved_chats_without_changing_requests(
         self,
     ):

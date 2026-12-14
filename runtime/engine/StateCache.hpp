@@ -176,6 +176,8 @@ public:
   [[nodiscard]] bool publishStateToDisk(uint64_t kvBlock, const StateWriter &write,
                                         bool checkpoint, const KvCache::TailUnits &units = {});
   // Publication identity protects replacement states from stale handles.
+  // A promotion keeps its identity. A replacement after invalidation gets a new one.
+  [[nodiscard]] uint64_t publication(uint64_t kvBlock) const noexcept;
   [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept;
   // Ensures this publication is no longer a disposable checkpoint. Returns
   // false only when the matching checkpoint is pinned; absent, replaced and
@@ -393,6 +395,7 @@ private:
     return entry.ram ? entry.ram : entry.disk;
   }
   [[nodiscard]] Entry &entry(uint64_t kvBlock);
+  [[nodiscard]] uint64_t nextPublication();
   // The block's entry, made when it has none.
   [[nodiscard]] Entry &entryFor(uint64_t kvBlock);
   // The entry a new copy takes over, made when the block has none; a
@@ -472,6 +475,8 @@ private:
   uint64_t diskBytes_ = 0;
   uint32_t pinnedEntries_ = 0;
   uint64_t publications_ = 0;
+  // Includes adopted entries, which do not count towards the publication metric.
+  uint64_t publicationSequence_ = 0;
   mutable uint64_t reclaimVisits_ = 0;
   uint64_t evictions_ = 0;
   uint64_t checkpointEntries_ = 0;

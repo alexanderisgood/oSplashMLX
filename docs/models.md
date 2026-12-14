@@ -753,10 +753,12 @@ same step and its lane verifies the same rows. The start measures the table
 on the Mac before it serves (in the decode warmups, three passes over a step
 of each class at each lane count, each step's median wall time: a first
 start's decode warmups of
-Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s), later
-starts of the same build, models and formats on the Mac read it back from
-beside the Neural Engine's calibrations instead, and no cycle changes it. The
-table's steps ran at a few tokens of history, and each attention pass, one
+Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s).
+Later starts with the same build, models and formats on the Mac can reuse
+the table stored beside the Neural Engine's calibrations. During serving,
+`model::StepCosts::observeStep` updates the in-memory prices for eligible
+cycles without changing the saved table. The table's steps ran at a few
+tokens of history, and each attention pass, one
 for a lane's first eight rows and one more for its rows past them, reads the
 lane's whole history (on Qwen3.6-35B-A3B on a 48 GB M5 Pro a step at 32K
 takes 2.2 to 3.6 ms a pass more than at 2K), so a step costs its table's
@@ -791,15 +793,20 @@ the price at which a row's chance of a token is worth its time. A cycle
 applies the floor twice. Before it runs, the host applies it to the lanes'
 chances, which pick only the kernels that run: the step is the last rows of
 the kernel class that holds the rows the floor passes, no fewer than a
-draft's block in all and at most one a lane and the store's round of 32
-rows. After its draft, the device applies it to the trees' own
+draft's block in all and at most one a lane, up to 32 rows in total.
+The expert store may stage them in two rounds. After its draft, the
+device applies it to the trees' own
 estimates, which pick the rows: the lanes verify the step's rows at or above
 the floor, and the others belong to no lane and route no expert
 (`VerifyRowsParams`). Before the line's first sample the floor is its seed's,
 and every 32nd cycle of a lane count verifies a draft's block a lane within
-the round, which keeps the line's rows spread. `--verify-rows all` has every
-cycle's step verify every row of a draft's block a lane, so that greedy and
-seeded outputs repeat. The startup log says which rows the cycles
+the 32-row limit, which keeps the line's rows spread.
+
+`--verify-rows all` verifies up to one eight-row draft block per lane
+regardless of the remaining output budget. Each lane keeps only the
+tokens that fit its output limit. For repeatable comparisons, send
+one request at a time with the same seed and cache history.
+The startup log says which rows the cycles
 verify and why, and `/status` reports it as `verify_rows`. The selector grows
 each lane's verify rows into a tree over its candidates (`draft_select_tree`):
 from the anchor, best first by the estimate that the target accepts a row's
@@ -1192,7 +1199,7 @@ completion's prompt and `/tokenize` are raw text, in which a special-token
 string is its token and a U+0000 stays.
 
 Startup refuses a tokenizer whose added tokens it could not keep out of a
-request's text, before the native runtime starts: one without a
+request's text. This includes one without a
 `tokenizer.json`, one that finds an added token other than as its literal text
 (normalized, stripping the space around it or matching whole words only) or
 adds one of a single character, and one whose pipeline is not byte-level BPE
@@ -1202,8 +1209,9 @@ GGUF is always one it serves.
 
 `server/chat_templates.py` probes each of the tokenizer's templates, including
 each named variant such as `tool_use`, once at startup, right after the
-tokenizer is validated and before the native runtime starts, so a tokenizer
-without a template Splash can serve stops startup before any weights load. The
+tokenizer is validated. The native engine loads weights in parallel with
+these checks. The server accepts requests only after both the engine and
+the tokenizer are ready. The
 probe renders a canary conversation whose later system message carries a
 marker. Startup logs the outcome (`Chat template · ...`), and `/status` reports
 it as `chat_template.later_system`:
@@ -1373,10 +1381,11 @@ message for every family, so a developer message renders as `<|system|>`.
 `install.local.prepare_local_model` and starts the server on the directory it
 returns. `PATH` names a GGUF file, any part of a split GGUF, a directory
 holding GGUF targets of one name, or an MLX model directory. It names the target
-directly, rather than a library to search by repository ID:
+directly. The launcher does not search a model library by repository ID.
+From the root of the oSplashMLX checkout, run
 
 ```sh
-splash serve --model local/qwen \
+./splash serve --model local/qwen \
   --model-dir /models/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --draft-model /models/Qwen3.8-27B-DFlash2 \
   --mmproj /models/Qwen3.8-27B-GGUF/mmproj-BF16.gguf
@@ -1454,8 +1463,16 @@ returned is an assembly of links to the files ([Installation](internals.md#insta
 which never changes. Preparing the same files again returns it, reading only
 their metadata, sizes and times and a vision tower's weights, which the engine
 prepares at every preparation, in under a second; the first preparation reads
-each file outside the Hugging Face cache once, for its digest. Once a file
-changes, or a download moves the draft's default branch, preparing again
+each file outside the Hugging Face cache once, for its digest.
+
+When at least two new or changed files are 8 MiB or larger, preparation
+can hash up to four files concurrently. On macOS, parallel preparation of
+local `.safetensors` shards of at least 512 MiB can read the next 4 MiB
+while hashing the current block. It asks the OS to avoid filling the file
+cache with that data. The readers use at most 32 MiB of mapped buffers
+between them. If setup fails, preparation falls back to ordinary reads.
+
+Once a file changes or a download moves the draft's default branch, preparing again
 returns another directory: restart the server on it. The server holds the
 directory it serves until it exits; one that no preparation returns any more
 is removed only once no server holds it. The server takes the installation

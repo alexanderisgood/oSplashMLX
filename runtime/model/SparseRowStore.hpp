@@ -29,6 +29,7 @@
 #include "model/LatencyHistogram.hpp"
 #include "model/SsdReaders.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -70,6 +71,9 @@ public:
   virtual void checkUnchanged() = 0;
   // The file's size when it was opened.
   [[nodiscard]] virtual uint64_t size() const = 0;
+  // Source bytes eligible for the system file cache. Occupancy varies
+  // independently of the engine's row cache.
+  [[nodiscard]] virtual uint64_t fileCachePayloadBytes() const noexcept { return 0; }
 };
 
 // A reader of the source the table's metadata was parsed from, uncached, as
@@ -107,6 +111,7 @@ struct SparseRowStageResult final {
 struct SparseRowStats final {
   std::string table;
   uint64_t tableBytes = 0;
+  uint64_t fileCachePayloadBytes = 0;
   uint64_t cacheBytes = 0;    // cache and working-memory reservation
   uint64_t cacheCapacityRows = 0;
   uint64_t cachedRows = 0;
@@ -167,9 +172,11 @@ public:
   // back as it is: until then a page takes memory only once a row is cached
   // in it, so that host memory measured meanwhile counts room the cache
   // takes later. The working memory of stages and prefetches is not
-  // committed, as they allocate it while they run. The engine commits the
-  // store of the model it serves once, before it serves (RuntimeResources).
-  void commit();
+  // committed, as they allocate it while they run. With a dedicated
+  // counter, commit only the randomly accessed index. The counter holds
+  // the unfilled slots' bytes against future host memory samples until
+  // the slots are written, the cache is fully committed, or it closes.
+  void commit(std::shared_ptr<std::atomic<uint64_t>> deferred = {});
 
   // Stages the rows of `ids` (any order, repeats allowed): row u of `rows`
   // (u * rowBytes) holds the u-th distinct id's row, and slots[i] = u for

@@ -2218,6 +2218,43 @@ class CallbackStreamerTests(unittest.TestCase):
         streamer.end()
         self.assertEqual("".join(chunks), tokenizer.decode(tokenizer.token_ids))
 
+    def test_closed_runs_are_checked_once_and_partial_final_bytes_are_dropped(self):
+        tokenizer = ByteLevelTestTokenizer([b"think", b"\xc3", b"answer"])
+        think, lead, answer = tokenizer.token_ids
+        for incremental in (True, False):
+            chunks = []
+            streamer = backend_api.CallbackStreamer(
+                tokenizer, chunks.append, ("answer!",), tags=("<eos>",)
+            )
+            with mock.patch.object(
+                tokenizer, "decode", wraps=tokenizer.decode
+            ) as decode:
+                streamer.put_tokens([think] * 128 + [lead, tokenizer.eos_token_id])
+                if not incremental:
+                    streamer.decode_stream = None
+                streamer.put_tokens([answer, lead])
+                streamer.end()
+                self.assertEqual(
+                    [len(call.args[0]) for call in decode.call_args_list], [129, 2]
+                )
+            self.assertEqual("".join(chunks), "think" * 128 + "\ufffd<eos>answer")
+
+    def test_stop_crosses_pending_decoder_bytes_and_a_visible_tag(self):
+        tokenizer = ByteLevelTestTokenizer([b"before", b"\xc3", b"after"])
+        before, lead, after = tokenizer.token_ids
+        chunks, stopped = [], []
+        stop = "\ufffd<eos>after"
+        streamer = backend_api.CallbackStreamer(
+            tokenizer, chunks.append, (stop,), lambda: stopped.append(True), ("<eos>",)
+        )
+        streamer.put_tokens([before, lead, tokenizer.eos_token_id])
+        streamer.decode_stream = None
+        streamer.put_tokens([after])
+        streamer.end()
+        self.assertEqual("".join(chunks), "before")
+        self.assertEqual(streamer.stop_sequence, stop)
+        self.assertEqual(stopped, [True])
+
     def test_callback_streamer_stops_across_token_boundaries(self):
         tokenizer = ByteLevelTestTokenizer([b"alpha <ST", b"OP>hidden", b" trailing"])
         chunks = []
@@ -2244,6 +2281,35 @@ class CallbackStreamerTests(unittest.TestCase):
             streamer.put_tokens([token])
         streamer.end()
         self.assertEqual(("".join(chunks), streamer.stop_sequence), ("a", "aab"))
+
+    def test_overlapping_stop_flush_preserves_callback_grouping(self):
+        tokenizer = ByteLevelTestTokenizer([b"a", b"Z"])
+        a, z = tokenizer.token_ids
+        length = MAX_STOP_CHARACTERS - 1
+        chunks = []
+        streamer = backend_api.CallbackStreamer(
+            tokenizer, chunks.append, ("a" * length + "X",)
+        )
+        streamer.put_tokens([a] * (length + 64))
+        self.assertEqual(chunks, ["a"] * 64)
+        streamer.put_tokens([z])
+        streamer.end()
+        self.assertEqual(chunks, ["a"] * 64 + ["a" * length + "Z"])
+
+    def test_stop_prefix_in_a_single_token_can_drain_in_pieces(self):
+        prefix = "é" * 4095
+        tokenizer = ByteLevelTestTokenizer([prefix.encode(), "é".encode(), b"X"])
+        block, unit, stop = tokenizer.token_ids
+        chunks = []
+        streamer = backend_api.CallbackStreamer(
+            tokenizer, chunks.append, (prefix + "X",)
+        )
+        streamer.put_tokens([block])
+        self.assertFalse(chunks)
+        streamer.put_tokens([unit] * 130 + [stop])
+        streamer.end()
+        self.assertEqual(chunks, ["é"] * 130)
+        self.assertEqual(streamer.stop_sequence, prefix + "X")
 
     def test_callback_streamer_holds_two_long_stops_in_linear_time(self):
         # The output runs deep into one stop as long as a request may carry

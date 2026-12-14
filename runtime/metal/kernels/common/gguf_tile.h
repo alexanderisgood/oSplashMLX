@@ -1,4 +1,5 @@
 #pragma once
+#include "metal/abi/Gguf.h"
 #include "metal/abi/HyperConnection.h"
 #include "metal/kernels/common/activation.h"
 
@@ -15,4 +16,15 @@ template <GgufEpilogue Ep, class Out = bfloat> inline Out gguf_epilogue(float v,
   if constexpr (Ep == EpUpWithGate) v = float(bfloat(v)) * splash_silu(float(aux[at]));
   if constexpr (Ep == EpHyperLow) v = splash_silu(float(bfloat(v)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS));
   return Out(v);
+}
+
+// Uniform across the whole threadgroup, before any barrier or plane read.
+// Some searches inspect a key before they check the mask. Write positive
+// zero at every skipped score so earlier uses of the arena cannot leak in.
+inline bool gguf_head_active(constant GgufMaskedHeadParams &p, device float *output, uint tile, uint sg, uint lane) {
+  static_assert(GGUF_COLUMN_COLUMNS == 32);
+  if (p.tiles[tile / 32] & (1u << (tile % 32))) return true;
+  for (uint row = sg; row < p.plain.rows; row += GGUF_COLUMN_SPLITS)
+    output[ulong(row) * p.plain.out_stride + tile * GGUF_COLUMN_COLUMNS + lane] = 0.0f;
+  return false;
 }

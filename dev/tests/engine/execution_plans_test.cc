@@ -338,7 +338,70 @@ void ggufMoePlans() {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
+    MoeShape local = shape;
+    local.int8Experts = true;
+    BlockMoeWeights weights{};
+    weights.router.formatId = GGUF_FMT_BF16;
+    weights.slots = local.experts;
+    for (auto *p : {&weights.gate, &weights.up, &weights.down}) {
+      p->routed.formatId = GGUF_FMT_AF5G64;
+      p->shared.formatId = GGUF_FMT_AF8G128;
+    }
+    for (uint32_t rows = 1; rows <= 32; ++rows) {
+      const auto normal = plans.moe(local, GGUF_FMT_BF16, rows, StepKind::Decode);
+      const bool paired = family == 10 && cores == 20 && rows >= 3 && rows <= 8;
+      require(normal.usesPairedMatrix(weights) == paired, "paired matrix selection");
+      require(!plans.moe(local, GGUF_FMT_BF16, rows, StepKind::Prefill).usesPairedMatrix(weights),
+              "paired matrix during prefill");
+      if (!paired) continue;
+      for (const auto &block : {MoeShape{2048, 128, 8, 512}, MoeShape{2048, 256, 4, 512},
+                                MoeShape{1024, 256, 8, 512}, MoeShape{2048, 256, 8, 768}}) {
+        auto different = block;
+        different.int8Experts = true;
+        require(!plans.moe(different, GGUF_FMT_BF16, rows, StepKind::Decode).usesPairedMatrix(weights),
+                "paired matrix with another shape");
+      }
+      require(!plans.moe(shape, GGUF_FMT_BF16, rows, StepKind::Decode).usesPairedMatrix(weights),
+              "paired matrix on a model without resident INT8-compatible experts");
+      struct Stream final : MoeExpertStream {
+        void addLoad(metal::CommandGraph &, std::span<const MoeLoadPart>, uint32_t,
+                     const std::function<void()> &) const override {}
+      } stream;
+      weights.stream = &stream;
+      require(!normal.usesPairedMatrix(weights), "paired matrix with streamed experts in a full cache");
+      weights.stream = nullptr;
+      auto old = normal.configuration();
+      old.pairedMatrix = false;
+      const auto original = MoE::plan(local, rows, old);
+      require(!original.usesPairedMatrix(weights) && original.workspace() == normal.workspace() &&
+                  original.maximumTiles() == normal.maximumTiles() && original.inputRows() == normal.inputRows(),
+              "paired matrix changed input or scratch size");
+      for (auto *p : {&weights.gate, &weights.up, &weights.down}) {
+        p->routed.formatId = GGUF_FMT_AF6G64;
+        require(!normal.usesPairedMatrix(weights), "paired matrix with mixed routed formats");
+        p->routed.formatId = GGUF_FMT_AF5G64;
+        p->shared.formatId = GGUF_FMT_AF8G64;
+        require(!normal.usesPairedMatrix(weights), "paired matrix with mixed shared formats");
+        p->shared.formatId = GGUF_FMT_AF8G128;
+      }
+      weights.router.formatId = QuantizedSegment::kFloat32;
+      require(!normal.usesPairedMatrix(weights), "paired matrix with another router");
+      weights.router.formatId = GGUF_FMT_BF16;
+      weights.slots = 128;
+      require(!normal.usesPairedMatrix(weights), "paired matrix with incomplete resident slots");
+      weights.slots = local.experts;
+    }
     const bool pro = family == 10 && cores >= 16 && cores < 32, sixtyFour = pro && cores >= 20;
+    // A pruned Flint can cross the 64-routes-per-expert threshold.
+    // Staged passes still have no M64 variant for two shared slices.
+    MoeShape pruned = flint;
+    pruned.experts = 192;
+    pruned.int8Experts = false;
+    for (const auto activations : {Int8Activations::Off, Int8Activations::On, Int8Activations::OnStreamed}) {
+      const ExecutionPlans staged(capabilities, activations);
+      require(staged.moe(pruned, kRouterFormat, 2048, StepKind::Prefill).tileRows() == 32,
+              "a pruned two-slice expert block selected an unsupported wide tile");
+    }
     for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
       for (const auto &[block, wide] : {std::pair{shape, sixtyFour && rows == 2048},
                                         {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)}})
@@ -649,6 +712,14 @@ void precisionLineNamesWhatThePlansSelect() {
             plans.linear().plan(af4, 2048, LinearEpilogue::None).configuration().tile == LinearTile::GgufPrefillInt8;
         static_cast<void>(off.linear().plan(af4, 2048, LinearEpilogue::None));
         const std::string after = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
+        const ExecutionPlans streamed(gpu, Int8Activations::OnStreamed);
+        const auto &linear = streamed.linear();
+        require(linear.plan(af4, 2048, LinearEpilogue::None).configuration() ==
+                    plans.linear().plan(af4, 2048, LinearEpilogue::None).configuration() &&
+                    streamed.draftLinear().int8Activations() == Int8Activations::Off &&
+                    streamed.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) ==
+                        "auto-streamed" + after.substr(4),
+                where + "auto-streamed moved the target, draft or attention policy");
         require(tile == (family >= 10) && names(after, "prefill chunks of more than 64 rows") == tile &&
                     !names(after, "PQ2_0") && off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
                 where + "the precision line's prefill clause is not the 2048-row plan's tile: " + after);

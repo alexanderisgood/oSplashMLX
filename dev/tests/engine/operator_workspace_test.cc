@@ -154,12 +154,11 @@ void moe() {
       const uint32_t routes = rows * shape.routesPerToken();
       const uint64_t scales = moe_int8_scales_offset(shape.expertIntermediateSize, routes);
       require(scales == uint64_t{routes} * shape.expertIntermediateSize && scales % 16 == 0 &&
-                  scales + gguf_prefill_int8_scale_bytes(shape.expertIntermediateSize, routes) <=
-                      int8.expertIntermediateBytes &&
-                  int8.expertIntermediateBytes == plain.expertIntermediateBytes &&
-                  int8.groupedCodesBytes == gguf_prefill_int8_table_bytes(shape.hiddenSize, routes) &&
-                  int8.groupedScalesBytes == gguf_prefill_int8_scale_bytes(shape.hiddenSize, routes),
-              "packed INT8 intermediate or gathered input does not fit its workspace");
+                  int8.groupedInputBytes == uint64_t{rows} * shape.routerWidth() * sizeof(float) &&
+                  int8.expertIntermediateBytes == scales + (scales / 64) * 2 * sizeof(float) &&
+                  int8.inputCodesBytes == gguf_prefill_int8_table_bytes(shape.hiddenSize, rows) &&
+                  int8.inputScalesBytes == gguf_prefill_int8_scale_bytes(shape.hiddenSize, rows),
+              "INT8 workspace must hold one input per token and one intermediate per route");
     }
     const auto single = MoE::plan(shape, 8, {MoeExpertTile::M8}).workspace();
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {

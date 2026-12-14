@@ -288,7 +288,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // every plan of 16 rows or more (decodeInt8).
 bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
                       StepKind step) noexcept {
-  return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 && step == StepKind::Prefill;
+  return int8Activations != Int8Activations::Off && calibration.projection.prefillInt8 && step == StepKind::Prefill;
 }
 
 // Whether a staged `config` of `w` runs the int8 decode tiles, for a unit they
@@ -407,7 +407,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::Two));
   if (w.epilogue == LinearEpilogue::GateUp && cores >= p.onePassFromCores && w.rows <= kMaximumPairRows)
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::One));
-  if (int8Activations == Int8Activations::On && unit.decodeInt8Takes)
+  if (int8Activations != Int8Activations::Off && unit.decodeInt8Takes)
     for (LinearConfig config : std::vector(configurations)) {
       while (config.splits > 1 && !decodeInt8TakesSplits(k, config.splits)) config.splits /= 2;
       config.decodeInt8 = decodeInt8(p, step, w, config);
@@ -467,16 +467,18 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // step's routes (MoeScratch). The router's float tile follows
 // selectFloatTile by its rows' format.
 //
-// A prefill chunk whose routes average
+// A prefill chunk on the staged passes whose routes average
 // MoeCalibration::wideTileRoutes or more an expert (on the M5 Pro 64 from 20
 // cores and 128 on the 16-core, never elsewhere: KernelCalibration.hpp) runs
 // 64-row tiles, which stream an expert's weights once for up to 64 of its
 // rows. Staged passes run 8-, 16-, 32- or 64-row matmuls by their live
-// rows. INT8 passes cover a 64-row group with two M32 threadgroups per column tile. From 20 cores Inkling-2-Mini
-// (8 of 128) takes them from 1024 rows, the 35B and the 122B (8 of 256) at
-// 2048; on the 16-core Inkling-2-Mini at 2048 alone. Flint and Flash-Next
-// never do (a 2048-row chunk averages 48 and 40 routes an expert), and
-// Flint's routing, of two shared slices, has no staged 64-row passes.
+// rows. From 20 cores Inkling-2-Mini (8 of 128) takes them from 1024 rows,
+// the 35B and the 122B (8 of 256) at 2048. The 16-core takes them only on
+// Inkling-2-Mini at 2048. Flint and Flash-Next never do (a 2048-row chunk
+// averages 48 and 40 routes an expert), and Flint's routing, of two shared
+// slices, has no staged 64-row passes.
+// INT8 groups routes in 32-row tiles. A 64-row group launches two independent
+// threadgroups per column tile, even where the second has no rows.
 //
 // A chunk's experts run the int8 passes where its dense projections run the
 // int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
@@ -484,10 +486,9 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // blocks' experts take the passes (MoeShape::int8Experts: af4g64, af5g64 or af6g64,
 // not Q8_0, which the dense tile alone takes), once its routes average
 // kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives
-// the passes' cost, not the chunk's rows. Below it the int8 passes are not
-// shorter in every run, as the int8 tile runs both 16-row fragments of an
-// expert's tile whatever its live rows, where the staged passes run 8-, 16-
-// or 32-row matmuls by live rows. gguf-moe-benchmark int8, af4g64 experts,
+// the passes' cost, not the chunk's rows. These measurements predate the
+// single-fragment path for tiles with at most 16 live rows. The staged passes
+// run 8-, 16- or 32-row matmuls by live rows. gguf-moe-benchmark int8, af4g64 experts,
 // random routes, int8 against staged ms a layer, two runs each on a 32-core
 // M5 Max and a 20-core M5 Pro, the 35B's shape (top 8 of 256) and
 // Flash-Next's (top 10 of 512): up to 5 routes an expert from 3% shorter to
@@ -514,10 +515,12 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.narrowRows = calibration.moe.narrowRows;
   config.matrixPasses = step == StepKind::Decode && calibration.projection.matrixSplits &&
                         rows > GGUF_COLUMN_ROWS && rows <= 16;
+  // These rows are already a decode class, with matrix arithmetic and M8 grouping.
+  config.pairedMatrix = calibration.moe.pairedMatrix && config.matrixPasses && rows <= 8;
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill &&
+                      : step == StepKind::Prefill && !config.int8Passes && shape.sharedSlices != 2 &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;

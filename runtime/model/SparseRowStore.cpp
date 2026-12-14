@@ -70,7 +70,8 @@ public:
   // Empties the set for up to `count` ids.
   void begin(size_t count) {
     const size_t buckets = std::bit_ceil(std::max<size_t>(2 * count, 2));
-    if (ids_.size() < buckets) {
+    // An earlier allocation failure may have grown only some arrays.
+    if (std::min({ids_.size(), orders_.size(), epochs_.size()}) < buckets) {
       ids_.assign(buckets, 0);
       orders_.assign(buckets, 0);
       epochs_.assign(buckets, 0);
@@ -158,6 +159,16 @@ struct SparseRowStore::Impl {
   uint32_t bucketShift = 0;
   uint32_t head = kNoSlot, tail = kNoSlot;
   uint64_t evictions = 0;
+  std::shared_ptr<std::atomic<uint64_t>> deferred;
+
+  // The first used slots are contiguous in each array. Both insertion
+  // paths report their growth once per batch under cacheMutex, only
+  // after every destination byte and recency link has been written.
+  void updateDeferred() noexcept {
+    if (!deferred) return;
+    const uint64_t slotBytes = uint64_t{table.rowBytes} + 3 * sizeof(uint32_t);
+    deferred->store((capacity - used) * slotBytes, std::memory_order_release);
+  }
 
   // Stages, which are serialized, and prefetches: the distinct ids of the
   // last of each, and the prefetches not yet stopped or finished, whose rows
@@ -311,6 +322,7 @@ struct SparseRowStore::Impl {
           insert(prefetch.ids[index], prefetch.rows.data() + index * table.rowBytes);
           ++read;
         }
+      updateDeferred();
     }
     prefetchRead.fetch_add(read, std::memory_order_relaxed);
     prefetchDropped.fetch_add(prefetch.ids.size() - read, std::memory_order_relaxed);
@@ -347,9 +359,11 @@ SparseRowStore::SparseRowStore(SparseRowTable table, std::unique_ptr<RowReader> 
 }
 
 SparseRowStore::~SparseRowStore() {
-  // A prefetch's rows enter the cache, which goes with the store.
-  for (const std::shared_ptr<Impl::Prefetch> &prefetch : impl_->inFlight())
+  // No caller can enqueue or drain now. A worker can mark a prefetch
+  // ended but never changes this vector. Avoid copying it during teardown.
+  for (const std::shared_ptr<Impl::Prefetch> &prefetch : impl_->prefetching)
     impl_->options.readers->stop(*prefetch->batch);
+  if (impl_->deferred) impl_->deferred->store(0, std::memory_order_release);
 }
 
 const SparseRowTable &SparseRowStore::table() const noexcept { return impl_->table; }
@@ -359,7 +373,7 @@ uint64_t SparseRowStore::committedBytes() const noexcept {
          workingBytes(impl_->table.rowBytes, impl_->options.prefetchRows, impl_->options.stageRows);
 }
 
-void SparseRowStore::commit() {
+void SparseRowStore::commit(std::shared_ptr<std::atomic<uint64_t>> deferred) {
   Impl &s = *impl_;
   const std::lock_guard lock(s.cacheMutex);
   const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
@@ -370,9 +384,15 @@ void SparseRowStore::commit() {
     for (uint64_t at = 0; at < bytes; at += page) values[at] = values[at];
     if (bytes) values[bytes - 1] = values[bytes - 1];
   };
-  touch(s.rows.get(), s.capacity * s.table.rowBytes);
-  for (uint32_t *array : {s.ids.get(), s.previous.get(), s.next.get()}) touch(array, s.capacity * sizeof(uint32_t));
   touch(s.buckets.get(), (s.bucketMask + 1) * sizeof(uint32_t));
+  if (!deferred) {
+    touch(s.rows.get(), s.capacity * s.table.rowBytes);
+    for (uint32_t *array : {s.ids.get(), s.previous.get(), s.next.get()})
+      touch(array, s.capacity * sizeof(uint32_t));
+  }
+  if (s.deferred && s.deferred != deferred) s.deferred->store(0, std::memory_order_release);
+  s.deferred = std::move(deferred);
+  s.updateDeferred();
 }
 
 SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::span<uint8_t> rows,
@@ -431,16 +451,17 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
       s.options.readers->run(
           s.missing.size(), [&](size_t index) { s.readRow(s.unique[s.missing[index]], s.destinations[index]); },
           &tally);
-      s.count(tally);
       s.reader->checkUnchanged();
     } catch (const std::exception &error) {
       s.count(tally);
       s.poison(error.what());
       s.throwPoisoned();
     }
+    s.count(tally);
     const std::lock_guard lock(s.cacheMutex);
     for (size_t index = 0; index < s.missing.size(); ++index)
       s.insert(s.unique[s.missing[index]], s.destinations[index]);
+    s.updateDeferred();
   }
 
   SparseRowStageResult result;
@@ -463,37 +484,50 @@ void SparseRowStore::prefetch(std::span<const uint32_t> ids) {
   if (ids.empty() || s.poisoned.load(std::memory_order_acquire)) return;
   const std::lock_guard prefetchLock(s.prefetchMutex);
   s.prefetchRequested.fetch_add(ids.size(), std::memory_order_relaxed);
-  // Distinct ids within the table, neither cached nor being read ahead, up
-  // to the bound.
+  // A warm decode can hint every cycle without allocating a read batch.
+  // Retain only the distinct misses that fit in the current budget.
   s.prefetchDistinct.begin(ids.size());
-  auto prefetch = std::make_shared<Impl::Prefetch>();
+  const uint64_t room = s.options.prefetchRows > s.prefetchingRows ? s.options.prefetchRows - s.prefetchingRows : 0;
+  std::vector<uint32_t> missing;
+  uint64_t dropped = 0;
   {
     const std::lock_guard lock(s.cacheMutex);
-    for (const uint32_t id : ids)
-      if (id < s.table.rows && s.prefetchDistinct.add(id).second && s.find(id) == kNoSlot &&
-          !s.prefetchingIds.contains(id))
-        prefetch->ids.push_back(id);
+    for (const uint32_t id : ids) {
+      if (id >= s.table.rows || !s.prefetchDistinct.add(id).second || s.find(id) != kNoSlot ||
+          s.prefetchingIds.contains(id))
+        continue;
+      if (missing.size() < room)
+        missing.push_back(id);
+      else
+        ++dropped;
+    }
   }
   std::erase_if(s.prefetching, [](const std::shared_ptr<Impl::Prefetch> &each) { return each->ended; });
-  const uint64_t room = s.options.prefetchRows > s.prefetchingRows ? s.options.prefetchRows - s.prefetchingRows : 0;
-  if (prefetch->ids.size() > room) {
-    s.prefetchDropped.fetch_add(prefetch->ids.size() - room, std::memory_order_relaxed);
-    prefetch->ids.resize(room);
-  }
-  if (prefetch->ids.empty()) return;
+  if (dropped) s.prefetchDropped.fetch_add(dropped, std::memory_order_relaxed);
+  if (missing.empty()) return;
+  auto prefetch = std::make_shared<Impl::Prefetch>();
+  prefetch->ids = std::move(missing);
   prefetch->rows.resize(prefetch->ids.size() * s.table.rowBytes);
-  s.prefetchingRows += prefetch->ids.size();
-  s.prefetchingIds.insert(prefetch->ids.begin(), prefetch->ids.end());
+  // The mutex covers registration and the end callback's update. If
+  // either the id set or the read queue cannot grow, leave no partial
+  // reservation or batch for a later drain or teardown to visit.
   s.prefetching.push_back(prefetch);
-  // The batch ends its prefetch, which the store holds until then.
-  Impl::Prefetch *const reading = prefetch.get();
-  prefetch->batch = s.options.readers->start(
-      reading->ids.size(),
-      [&s, reading](size_t index) {
-        s.readRow(reading->ids[index], reading->rows.data() + index * s.table.rowBytes);
-      },
-      std::max(1u, s.options.readers->readers()),
-      [&s, reading](const SsdReaders::Batch &batch) { s.endPrefetch(*reading, batch); });
+  try {
+    s.prefetchingIds.insert(prefetch->ids.begin(), prefetch->ids.end());
+    Impl::Prefetch *const reading = prefetch.get();
+    prefetch->batch = s.options.readers->start(
+        reading->ids.size(),
+        [&s, reading](size_t index) {
+          s.readRow(reading->ids[index], reading->rows.data() + index * s.table.rowBytes);
+        },
+        std::max(1u, s.options.readers->readers()),
+        [&s, reading](const SsdReaders::Batch &batch) { s.endPrefetch(*reading, batch); });
+  } catch (...) {
+    for (const uint32_t id : prefetch->ids) s.prefetchingIds.erase(id);
+    s.prefetching.pop_back();
+    throw;
+  }
+  s.prefetchingRows += prefetch->ids.size();
 }
 
 void SparseRowStore::drainPrefetch() { impl_->adoptPrefetches(); }
@@ -503,6 +537,7 @@ SparseRowStats SparseRowStore::stats() const {
   SparseRowStats result;
   result.table = s.table.name;
   result.tableBytes = s.table.rows * s.table.rowBytes;
+  result.fileCachePayloadBytes = s.reader->fileCachePayloadBytes();
   result.cacheBytes = committedBytes();
   result.cacheCapacityRows = s.capacity;
   {

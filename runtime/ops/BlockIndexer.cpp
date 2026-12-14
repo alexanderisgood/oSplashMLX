@@ -62,7 +62,7 @@ BlockIndexerTreeParams treeParams(const IndexerTreeRows &rows) {
 void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer query, metal::MetalBuffer key,
                               const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                               metal::MetalBuffer queries, metal::MetalBuffer keys, metal::MetalBuffer layout,
-                              const LayoutRows &rows) {
+                              const LayoutRows &rows, bool projectQueries) {
   requireLayoutRows(rows);
   if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
   const uint64_t count = rows.rows;
@@ -78,7 +78,7 @@ void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer que
             {std::move(query), std::move(key), queryNorm.buffer, std::move(ropeCos), std::move(ropeSin),
              std::move(queries), std::move(keys), std::move(layout)},
             BlockIndexerProjectParams{.sequences = rows.sequences, .rows = rows.rows},
-            {rows.bound, BLOCK_INDEXER_HEADS + 1, rows.sequences}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+            {rows.bound, projectQueries ? BLOCK_INDEXER_HEADS + 1 : 1u, rows.sequences}, {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
 void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks,

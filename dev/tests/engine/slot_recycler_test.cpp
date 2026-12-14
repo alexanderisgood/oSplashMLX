@@ -5,6 +5,7 @@
 #include "model/SlotRecycler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -326,6 +327,96 @@ void compactsToTheFloorOnce() {
   }
 }
 
+void aScanSharesTheRoomDecodeLeaves() {
+  Arena arena(18);
+  static_cast<void>(arena.route({100, 101}, false));
+  static_cast<void>(arena.route({101}, false)); // 100 recent, 101 frequent
+  static_cast<void>(arena.route({0, 1, 2, 3, 4, 5, 6, 7}, true));
+  const std::array<uint32_t, 8> first{2, 3, 4, 5, 6, 7, 8, 9}, hotA{5, 2, 7, 1, 0, 3, 4, 6};
+  const uint64_t before = allocations;
+  arena.order.rankScans(first, hotA, 3);
+  const bool allocated = before != allocations;
+  require(!allocated, "ranking a scan allocated storage");
+  static_cast<void>(arena.route({8, 9, 10, 11, 12, 13, 14, 15}, true));
+  const std::array<uint32_t, 8> second{10, 11, 12, 13, 14, 15, 16, 17}, hotB{3, 4, 1, 0, 2, 5, 6, 7};
+  arena.order.rankScans(second, hotB, 3);
+  // Sixteen slots for scans, eight for the next block. Three of each
+  // earlier block's four go last, older block first, hottest key last.
+  for (uint32_t key : {15, 14, 13, 10, 8, 6, 4, 3, 1, 0, 7, 2, 5, 9, 12, 11}) {
+    const auto slot = arena.order.find(key);
+    require(slot && arena.order.claim(1000 + key, 5, true) == *slot, "wrong shared scan victim");
+  }
+  require(arena.order.find(100) && arena.order.find(101) && !arena.order.ghosts(),
+          "ranking a scan displaced a decode key or created ghosts");
+
+  // No ordinary T1 key. Compaction keeps the hot keys and a decode hit
+  // upgrades one to T2, which even the next scan must leave alone.
+  Arena smaller(8);
+  static_cast<void>(smaller.route({0, 1, 2, 3}, true));
+  const std::array<uint32_t, 4> slots{0, 1, 2, 3}, hot{3, 2, 1, 0};
+  smaller.order.rankScans(slots, hot, 2);
+  smaller.compact(2);
+  require(smaller.order.find(2) && smaller.order.find(3), "compaction lost a hot scan key");
+  static_cast<void>(smaller.route({2}, false));
+  static_cast<void>(smaller.route({3}, true));
+  const std::array<uint32_t, 4> kept{UINT32_MAX, UINT32_MAX, *smaller.order.find(2), *smaller.order.find(3)};
+  smaller.order.rankScans(kept, hot, 2);
+  static_cast<void>(smaller.route({4}, true));
+  require(smaller.order.find(2) && !smaller.order.find(3), "a former scan key lost its decode priority");
+}
+
+void aNewScanReplacesTheOldRanking() {
+  Arena arena(16);
+  static_cast<void>(arena.route({100, 101, 102, 103, 104, 105, 106, 107}, false));
+  static_cast<void>(arena.route({104, 105, 106, 107}, false));
+  // Four ordinary keys in T1 and four in T2. Only eight slots remain
+  // for scans. Reserving four leaves two per block, one preferred.
+  const std::array<uint32_t, 4> first{8, 9, 10, 11}, second{12, 13, 14, 15}, hot{3, 2, 1, 0};
+  static_cast<void>(arena.route({0, 1, 2, 3}, true));
+  arena.order.rankScans(first, hot, 3);
+  static_cast<void>(arena.route({4, 5, 6, 7}, true));
+  arena.order.rankScans(second, hot, 3);
+  // The next scan of the first block routes only 0 and 1. Previously
+  // hot 3 is now cold, ahead of the second block's cold keys.
+  static_cast<void>(arena.route({0, 1}, true));
+  const std::array<uint32_t, 2> now{0, 1};
+  arena.order.rankScans(first, now, 3);
+  require(arena.order.pinned(first[0], arena.load) && arena.order.pinned(first[1], arena.load) &&
+              !arena.order.pinned(first[3], arena.load),
+          "refreshing a ranking changed a pin");
+  for (uint32_t key : {3, 2, 6}) {
+    const auto slot = arena.order.find(key);
+    require(slot && arena.order.claim(200 + key, arena.load, true) == *slot,
+            "a stale ranking or an oversized share spared a cold key");
+  }
+}
+
+void warmupYieldsToTheFirstScan() {
+  Arena arena(6);
+  static_cast<void>(arena.route({0, 1, 2, 3, 4}, false));
+  static_cast<void>(arena.route({2, 4}, false));
+  const uint64_t before = allocations;
+  arena.order.finishWarmup();
+  require(allocations == before, "changing warmup priority allocated storage");
+  for (uint32_t key = 0; key < 5; ++key)
+    require(arena.order.find(key) == key && arena.order.pinned(key, key == 2 || key == 4 ? 2 : 1),
+            "warmup moved or unpinned a resident key");
+  require(arena.route({0, 1, 2, 3}, true) == 4, "the first scan lost a warmup hit");
+  const std::array<uint32_t, 4> first{0, 1, 2, 3}, hot{1, 3, 2, 0};
+  arena.order.rankScans(first, hot, 2);
+  arena.compact(1);
+  require(arena.order.find(1) == 0 && !arena.order.ghosts(), "a synthetic repeat outranked a hot prompt key");
+
+  SlotRecycler small(2);
+  const uint32_t a = small.claim(10, 1, false);
+  small.touch(a, 2, false);
+  static_cast<void>(small.claim(11, 3, false));
+  static_cast<void>(small.claim(12, 4, false));
+  small.finishWarmup();
+  require(small.ghosts() == 1 && small.claim(11, 5, false) == a && small.ghostHits() == 1,
+          "warmup erased active ARC history");
+}
+
 void aScanSparesTheFrequent() {
   Arena arena(6);
   const std::vector<uint64_t> frequent{0, 1, 2};
@@ -398,6 +489,9 @@ int main() {
     compactsAtTheTarget();
     compactionsKeepTheBounds();
     compactsToTheFloorOnce();
+    aScanSharesTheRoomDecodeLeaves();
+    aNewScanReplacesTheOldRanking();
+    warmupYieldsToTheFirstScan();
     aScanSparesTheFrequent();
     aRoutedCoreOutlivesMoreLanes();
     claimsAllocateNothing();

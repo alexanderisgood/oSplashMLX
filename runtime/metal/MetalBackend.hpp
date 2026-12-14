@@ -44,12 +44,7 @@ class CommandTicket;
 // the base allocation alive and do not increase the tracked allocation count.
 class MetalBuffer final {
 public:
-  MetalBuffer();
-  ~MetalBuffer();
-  MetalBuffer(const MetalBuffer &);
-  MetalBuffer &operator=(const MetalBuffer &);
-  MetalBuffer(MetalBuffer &&) noexcept;
-  MetalBuffer &operator=(MetalBuffer &&) noexcept;
+  MetalBuffer() = default;
 
   [[nodiscard]] explicit operator bool() const noexcept;
   [[nodiscard]] uint64_t sizeBytes() const noexcept;
@@ -282,6 +277,15 @@ struct EventStep {
   // the buffers its work writes, of which they use no 128-byte line.
   size_t beside = 0;
   std::vector<MetalBuffer> writes{};
+  // The host can wait on the Metal event while dispatches beside the
+  // work run. This does not affect the GPU's own wake policy.
+  bool waitForSignal = false;
+  // Called on the runner immediately after successful work. When true,
+  // omit the single dispatch after this step's beside work and the next
+  // host step, including its spin. The dispatch following the pair must
+  // then consume this step's results. Profiling and snapshots may still
+  // execute the full path, which must give the same result.
+  std::function<bool()> omitNext{};
 };
 
 // What one submission encodes: its dispatches in order, and the event steps

@@ -35,6 +35,7 @@
 #include "metal/MetalBackend.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Sampling.hpp"
 
@@ -569,7 +570,7 @@ const std::array<SamplingPolicy, kLanes> kMixedPolicies{
 void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                bool argmaxPath, uint32_t &changedSelections) {
   Random random(0x70656e + uint64_t{vocabulary} * 8 + lanes * 2 + argmaxPath);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, KernelCalibration::of(backend.capabilities()));
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   for (uint32_t row = 0; row < batch.rows; ++row) {
@@ -1101,7 +1102,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                  bool minP) {
   Random random(0x77696465 + uint64_t{vocabulary} * 8 + lanes +
                 (minP ? 64 : 0));
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, KernelCalibration::of(backend.capabilities()));
   const Batch batch = makeBatch(backend, vocabulary, lanes);
   const SamplingPolicy narrow{20, 0.9F, 0.95F, false};
   const SamplingPolicy disabled{0, 1.0F, 0.95F, false};
@@ -1547,7 +1548,7 @@ void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
 // pads its other places with SPLASH_NO_TOKEN, which excludes no token.
 void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, KernelCalibration::of(backend.capabilities()));
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const auto best = [&](uint32_t row) {
     return 5 + row * 7919 % (vocabulary - 8);
@@ -1689,7 +1690,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
       end.push_back(vocabulary - 6 - index % 5);
     end.push_back(close);
   }
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, KernelCalibration::of(backend.capabilities()));
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   // Each row's best token, far above the rest, unless the row prefers top.
   const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };
@@ -2027,7 +2028,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
 // the first one cut has none.
 void ties(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 248320;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, KernelCalibration::of(backend.capabilities()));
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   const std::array<uint32_t, 1> tableRows{1};
@@ -2094,6 +2095,138 @@ void ties(MetalBackend &backend) {
     for (uint32_t row = 0; row < kRows; ++row)
       requireSampledRow(batch, row, target,
                         std::string(c.name) + " row " + std::to_string(row));
+  }
+}
+
+// An all-admitting mask forces the ordinary search on exactly the same
+// rows. Compare the entire cutoff and draw even at a rounding boundary
+// where a double reference would allow more than one answer.
+void smallTopKCutoffs(MetalBackend &backend) {
+  static_assert(SPLASH_TARGET_SAMPLING_SHARDS == 16 &&
+                SPLASH_TARGET_VOCABULARY_THREADS == 1024);
+  constexpr uint32_t vocabulary = 65540, head = vocabulary - 1;
+  const auto &device = backend.capabilities();
+  const bool fast = device.appleGpuFamily == 10 && device.gpuCoreCount == 20;
+  const Sampling ordinary(vocabulary), sampling(vocabulary, KernelCalibration::of(device));
+  Batch batch = makeBatch(backend, vocabulary, 2);
+  // A float-aligned view with no padding after the last quad.
+  const uint64_t bytes = batch.buffers.logits.sizeBytes();
+  batch.buffers.logits = backend.view(allocate(backend, bytes + 4), 4, bytes);
+  std::memset(batch.masks(), 0xff, batch.buffers.constraintMasks.sizeBytes());
+  const auto plan = [&](const Sampling &sampler, std::span<const SamplingPolicy> policies,
+                        bool small) {
+    CommandGraph graph;
+    sampler.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(2)),
+                      kStopTokens, {});
+    const auto ds = graph.dispatches();
+    const char *search = small ? "decode_sample_vocabulary_search_small_k"
+                               : "decode_sample_vocabulary_search";
+    require(ds.size() == 3 && ds[0].pipelineName == "decode_sample_mass_sharded" &&
+                ds[1].pipelineName == search && ds[1].threadsPerThreadgroup.x == 1024 &&
+                ds[2].pipelineName == "decode_sample_vocabulary_draw",
+            "unexpected sampling pipelines or grid");
+    return graph;
+  };
+  // Plan synthetic devices and vocabulary boundaries without submitting
+  // them. Warmup's constrained searches and mixed batches share a pipeline.
+  const SamplingPolicy masked{20, 1.0F, 0.95F, true};
+  const std::array warmup{masked, masked};
+  for (const auto &[family, cores] : {std::pair{9u, 20u}, {10u, 0u}, {10u, 16u},
+                                     {10u, 20u}, {10u, 32u}, {11u, 20u}}) {
+    splash::DeviceCapabilities mock;
+    mock.appleGpuFamily = family;
+    mock.gpuCoreCount = cores;
+    const auto calibration = KernelCalibration::of(mock);
+    for (const uint32_t n : {65532u, 65536u, 65537u, vocabulary})
+      plan(Sampling(n, calibration), warmup,
+           family == 10 && cores == 20 && n >= 65536 && n % 4 == 0);
+  }
+  for (uint32_t r = 0; r < kRows; ++r) {
+    const uint32_t shape = r % 8;
+    float *x = batch.row(r);
+    std::fill_n(x, vocabulary, -std::numeric_limits<float>::infinity());
+    x[head] = 16.0F;
+    if (shape < 4) {
+      // The first bracket [-48, -16) has 19 tokens above it. C(-48)
+      // of 1024 resolves ranked, 1025 and 1043 unranked, 1044 only
+      // after narrowing again. All four have the same top 20.
+      constexpr uint32_t counts[] = {1024, 1025, 1043, 1044};
+      std::fill_n(x + 64, 18, -1.25F);
+      for (uint32_t i = 0; i < 21; ++i)
+        x[256 * (i % 16) + 19 + i / 16] = -20.0F;
+      std::fill_n(x + 4096, counts[shape] - 40, -42.0F);
+    } else if (shape == 4) {
+      // The shard maxima cover only 16 tokens. The previous pivot
+      // below 8 is needed to include the next ties.
+      for (uint32_t s = 1; s < 16; ++s)
+        x[256 * s] = 11.5F;
+      std::fill_n(x + 4096, 8, 7.5F);
+    } else if (shape < 7) {
+      // Exactly 1024 and 1025 hits, including the last token.
+      for (uint32_t s = 0; s < 16; ++s)
+        x[256 * s] = -0.0F;
+      std::fill_n(x + 4096, 1007 + (shape - 5), 0.0F);
+    } else {
+      // The gather overflows at 9.125. The second pass's upper
+      // integer pivot still certifies the 40 largest logits.
+      for (uint32_t s = 1; s < 16; ++s)
+        x[256 * s] = 9.125F;
+      std::fill_n(x + 32, 39, 11.5F);
+      std::fill_n(x + 4096, 1030, 9.25F);
+    }
+    std::copy_n(x, vocabulary, batch.row(kRows + r));
+    batch.uniforms()[r] = batch.uniforms()[kUniforms + r] =
+        r % 2 ? 0.0F : std::nextafter(1.0F, 0.0F);
+  }
+  constexpr float nearOne = 1.0F - 0x1p-22F;
+  for (const SamplingPolicy &policy : {SamplingPolicy{20, 1.0F, nearOne},
+                                       SamplingPolicy{20, 1.0F, 1.0F},
+                                       SamplingPolicy{2, 1.0F, 0.95F}}) {
+    std::array policies{policy, policy};
+    policies[1].constrained = true;
+    // Compare the calibrated entry with the original kernel as well as
+    // its own per-lane fallback. Neither dispatch changes these logits.
+    batch.poison();
+    const auto reference = plan(ordinary, policies, false);
+    static_cast<void>(backend.submitCommandAsync(reference.dispatches()).wait());
+    std::array<TargetVocabularyRow, 2 * kRows> records;
+    std::array<uint32_t, 2 * kRows> tokens;
+    for (uint32_t r = 0; r < 2 * kRows; ++r) {
+      records[r] = batch.record(r);
+      tokens[r] = batch.outputTokens()[r];
+      requireArrivalsReturned(batch, r, "ordinary top-k");
+    }
+    batch.poison();
+    const auto graph = plan(sampling, policies, fast);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    for (uint32_t r = 0; r < 2 * kRows; ++r)
+      require(std::memcmp(&records[r], &batch.record(r), sizeof(records[r])) == 0 &&
+                  tokens[r] == batch.outputTokens()[r],
+              "calibrated search changed the ordinary cutoff or draw");
+    for (uint32_t r = 0; r < kRows; ++r) {
+      const std::string label = "top-k " + std::to_string(policy.topK) +
+                                " row " + std::to_string(r);
+      const auto &actual = batch.record(r), &control = batch.record(kRows + r);
+      require(std::memcmp(&actual, &control, sizeof(actual)) == 0,
+              label + ": an all-admitting mask changed the cutoff");
+      require(batch.outputTokens()[r] < vocabulary &&
+                  batch.outputTokens()[r] == batch.outputTokens()[kRows + r],
+              label + ": an all-admitting mask changed the draw");
+      requireArrivalsReturned(batch, r, label);
+      requireArrivalsReturned(batch, kRows + r, label);
+      if (policy.topP == 1.0F) {
+        constexpr uint32_t twentieth[] = {19, 19, 19, 19, 4099, 4098, 4098, 50};
+        require(actual.end_last == twentieth[r % 8], label + ": wrong last tie");
+      }
+    }
+    if (policy.topP == nearOne) {
+      // Each exp(-17.25) rounds away when added to 1. Together in
+      // one simdgroup the 18 add about five ulps. Only the unranked
+      // prefix therefore puts the nucleus above 1, retaining the tie.
+      require(batch.record(0).end_last == head && batch.record(1).end_last == 19 &&
+                  batch.record(2).end_last == 19 && batch.record(3).end_last == head,
+              "ranked and unranked top-k sums lost their distinct nucleus cuts");
+    }
   }
 }
 
@@ -2289,7 +2422,7 @@ void speculativeWholeVocabulary(MetalBackend &backend) {
 constexpr double kExtremeSearchBound = 24.0;
 void extremeSearches(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 248320;
-  Sampling sampling(vocabulary);
+  Sampling sampling(vocabulary, KernelCalibration::of(backend.capabilities()));
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   const std::array<uint32_t, 1> tableRows{2};
@@ -3740,6 +3873,8 @@ int main(int argc, char **argv) {
     nonFiniteRowsSelectTheSentinel(backend);
     stage = "ties";
     ties(backend);
+    stage = "small top-k cutoffs";
+    smallTopKCutoffs(backend);
     stage = "min_p cuts";
     minPCuts(backend);
     stage = "speculative acceptance over broad distributions";

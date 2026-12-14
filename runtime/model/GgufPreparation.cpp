@@ -1,10 +1,15 @@
 #include "model/GgufPreparation.hpp"
 
+#include "Checked.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/GgufRepack.h"
 #include "model/Bfloat16.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -15,6 +20,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -175,10 +181,30 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
 // greater, the end of the range farther from zero is the bias, the scale is
 // adjusted so that 0 falls on a code unless that code is 0, each code is
 // round((w - bias) / scale), halves away from zero, clamped to [0, 15], and
-// scale and bias are stored as BF16. The loops have no early exit, so they
-// vectorize; the sign of a zero minimum or maximum, which the order of a
-// vector reduction may change, does not reach any output.
+// scale and bias are stored as BF16. The sign of a zero minimum or maximum
+// does not reach any output.
 void quantizeGroup(const uint8_t *weights, uint8_t *block) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  // Use all eight lanes for the range pass. Reversing the magnitude
+  // bits of negative BF16 values puts the finite values in signed
+  // integer order. Either sign of infinity or NaN lies beyond them,
+  // so the extrema suffice for the finiteness check too.
+  std::array<uint16x8_t, 8> raw;
+  int16x8_t lo = vdupq_n_s16(INT16_MAX), hi = vdupq_n_s16(INT16_MIN);
+  for (size_t i = 0; i < raw.size(); ++i) {
+    raw[i] = vreinterpretq_u16_u8(vld1q_u8(weights + i * 16));
+    const uint16x8_t negative = vcltzq_s16(vreinterpretq_s16_u16(raw[i]));
+    const int16x8_t key = vreinterpretq_s16_u16(veorq_u16(raw[i], vshrq_n_u16(negative, 1)));
+    lo = vminq_s16(lo, key);
+    hi = vmaxq_s16(hi, key);
+  }
+  const auto value = [](int16_t key) {
+    return widenBfloat16(static_cast<uint16_t>(key) ^ (key < 0 ? 0x7FFFu : 0u));
+  };
+  float minimum = value(vminvq_s16(lo)), maximum = value(vmaxvq_s16(hi));
+  if (!std::isfinite(minimum) || !std::isfinite(maximum))
+    throw GgufError("non-finite weight in a BF16 projection");
+#else
   std::array<float, 64> w;
   bool finite = true;
   for (size_t i = 0; i < w.size(); ++i) {
@@ -193,9 +219,13 @@ void quantizeGroup(const uint8_t *weights, uint8_t *block) {
     minimum = std::min(minimum, value);
     maximum = std::max(maximum, value);
   }
+#endif
   maximum = std::max(0.0F, maximum);
   const bool minimumEdge = std::fabs(minimum) > std::fabs(maximum);
   float step = std::max((maximum - minimum) / 15.0F, 1e-7F);
+  // Opposite finite BF16 extremes can overflow the FP32 range.
+  // An infinite scale would turn even a zero code into a NaN.
+  if (!std::isfinite(step)) throw GgufError("non-finite scale in a BF16 projection");
   if (!minimumEdge) step = -step;
   const float edge = minimumEdge ? minimum : maximum;
   const float q0 = std::round(edge / step);
@@ -204,13 +234,41 @@ void quantizeGroup(const uint8_t *weights, uint8_t *block) {
     step = edge / q0;
     offset = edge;
   }
-  std::array<uint8_t, 64> code;
-  for (size_t i = 0; i < w.size(); ++i)
-    code[i] = static_cast<uint8_t>(std::clamp(std::round((w[i] - offset) / step), 0.0F, 15.0F));
   const uint16_t scale = roundBfloat16(step), bias = roundBfloat16(offset);
   std::memcpy(block, &scale, 2);
   std::memcpy(block + 2, &bias, 2);
+  // For a huge positive constant, edge / -1e-7 can overflow and
+  // edge / q0 becomes -0. Every weight equals the bias, so write
+  // zero codes directly to avoid converting 0 / 0 to an integer.
+  if (step == 0.0F) {
+    std::memset(block + 4, 0, 32);
+    return;
+  }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  // Widen BF16 exactly by inserting zero low halves. Divide by the
+  // unrounded step. FCVTAU rounds ties away from zero and saturates
+  // negative results to zero. Clamp the upper end before narrowing.
+  const auto four = [&](uint16x8_t halves) {
+    const auto quotient = vdivq_f32(vsubq_f32(vreinterpretq_f32_u16(halves), vdupq_n_f32(offset)),
+                                     vdupq_n_f32(step));
+    return vreinterpretq_u16_u32(vminq_u32(vcvtaq_u32_f32(quotient), vdupq_n_u32(15)));
+  };
+  const auto eight = [&](uint16x8_t bits) {
+    const auto zero = vdupq_n_u16(0);
+    return vreinterpretq_u8_u16(vuzp1q_u16(four(vzip1q_u16(zero, bits)), four(vzip2q_u16(zero, bits))));
+  };
+  for (size_t i = 0; i < raw.size(); i += 2) {
+    // Each pair is even | odd << 8. Fold the odd code into the high
+    // nibble of the low byte, then keep just that byte of each pair.
+    const auto pairs = vreinterpretq_u16_u8(vuzp1q_u8(eight(raw[i]), eight(raw[i + 1])));
+    vst1_u8(block + 4 + i * 4, vmovn_u16(vorrq_u16(pairs, vshrq_n_u16(pairs, 4))));
+  }
+#else
+  std::array<uint8_t, 64> code;
+  for (size_t i = 0; i < w.size(); ++i)
+    code[i] = static_cast<uint8_t>(std::clamp(std::round((w[i] - offset) / step), 0.0F, 15.0F));
   for (size_t i = 0; i < w.size(); i += 2) block[4 + i / 2] = static_cast<uint8_t>(code[i] | code[i + 1] << 4);
+#endif
 }
 
 // Native af4g64 bytes [column, column + span) of `count` rows of a BF16
@@ -224,11 +282,35 @@ void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
     throw GgufError("a BF16 weight is quantized into whole af4g64 groups: " + rows.name);
   const uint64_t groupBytes = format.block_elements * 2, groups = rows.rowBytes / format.block_bytes;
   const uint64_t perRead = span == rows.rowBytes ? count : 1, spanGroups = span / format.block_bytes;
-  std::vector<uint8_t> weights(perRead * spanGroups * groupBytes);
+  const auto &source = *rows.safetensors.bfloat16;
+  const uint64_t bytes = perRead * spanGroups * groupBytes;
+  const bool paged = span == rows.rowBytes && bytes >= 4 * kHostPageBytes && bytes <= kGgufRepackStagingBytes;
+  // Allow for alignment and for two partial pages at the ends.
+  auto scratch = std::make_unique_for_overwrite<uint8_t[]>(bytes + (paged ? 3 * kHostPageBytes : 0));
   for (uint64_t row = 0; row < count; row += perRead) {
-    rows.safetensors.bfloat16->read(((start + row) * groups + column / format.block_bytes) * groupBytes, weights);
+    const uint64_t at = ((start + row) * groups + column / format.block_bytes) * groupBytes;
+    uint8_t *weights = scratch.get();
+    if (paged) {
+      requireRange(at, bytes, source.bytes);
+      // As in stageAffine, align uncached reads to the host page. Share
+      // a boundary page between adjacent reads, staying inside the tensor.
+      // Only the original group range reaches the quantizer.
+      const uint64_t phase = (source.file->dataOffset() + source.offset + at) % kHostPageBytes;
+      const auto address = reinterpret_cast<uintptr_t>(weights);
+      uint8_t *aligned = weights + (alignUp(address) - address);
+      const uint64_t end = phase + bytes;
+      const uint64_t beginPage = at < phase ? kHostPageBytes : 0;
+      const uint64_t endPage = source.bytes - at - bytes < alignUp(end) - end
+                                   ? end - end % kHostPageBytes : alignUp(end);
+      if (beginPage) source.read(at, {aligned + phase, beginPage - phase});
+      source.read(at + beginPage - phase, {aligned + beginPage, endPage - beginPage});
+      if (endPage < end) source.read(at + (endPage - phase), {aligned + endPage, end - endPage});
+      weights = aligned + phase;
+    } else {
+      source.read(at, {weights, bytes});
+    }
     for (uint64_t group = 0; group < perRead * spanGroups; ++group)
-      quantizeGroup(weights.data() + group * groupBytes, to + row * span + group * format.block_bytes);
+      quantizeGroup(weights + group * groupBytes, to + row * span + group * format.block_bytes);
   }
 }
 
@@ -570,7 +652,11 @@ std::array<uint64_t, 3> planeOffsets(const gguf::Repack &repack) {
 // very wide rows split within the same bound.
 struct RepackChunk {
   uint64_t rows = 0, columns = 0, inputBytes = 0;
+  bool paged = false;
+  bool alignCodes = false;
 };
+
+bool stageAsAffine(const gguf::Repack &repack, const RepackChunk &chunk);
 
 RepackChunk repackChunk(const gguf::Repack &repack) {
   const QuantFormat &format = kQuantFormats[repack.format];
@@ -583,6 +669,16 @@ RepackChunk repackChunk(const gguf::Repack &repack) {
       ? std::min<uint64_t>(repack.rows, kGgufRepackStagingBytes / tileBytes * QUANT_TILE_ROWS)
       : QUANT_TILE_ROWS;
   chunk.inputBytes = chunk.rows * ggufRowBytes(format, chunk.columns);
+  // Give each of the three planes room for two partial pages. Keep
+  // both the staging bound and the number of GPU commands unchanged.
+  constexpr uint64_t padding = 6 * kHostPageBytes;
+  if (chunk.rows < repack.rows && chunk.inputBytes > padding && stageAsAffine(repack, chunk)) {
+    const uint64_t batch = (chunk.inputBytes - padding) / tileBytes * QUANT_TILE_ROWS;
+    if (batch && (repack.rows - 1) / batch == (repack.rows - 1) / chunk.rows) {
+      chunk.paged = true;
+      chunk.rows = batch;
+    }
+  }
   return chunk;
 }
 
@@ -640,12 +736,87 @@ std::vector<uint8_t> paramBytes(const Params &params) {
   return bytes;
 }
 
+// A single unpermuted MLX affine tensor can go straight into the shared
+// staging as codes, then scales, then biases. Its GPU repack reads those
+// planes as a streamed expert's does, skipping the CPU's interleave of
+// every block. Keep the native reader for padding, column slices and conversions.
+bool stageAsAffine(const gguf::Repack &repack, const RepackChunk &chunk) {
+  if (chunk.columns != repack.columns || !quant_affine_format(repack.format) || repack.sources.size() != 1)
+    return false;
+  const gguf::TensorRows &source = repack.sources.front();
+  return source.rows == repack.rows && source.windows == 1 && !source.order.reversed &&
+         source.order.from == UINT64_MAX && rowReader(source) == RowReader::Safetensors &&
+         !source.scale.rowsPerValue &&
+         gguf_format_of(source.type) == repack.format;
+}
+
+// For paged chunks, match each plane's file and staging offsets within a
+// host page. On page-aligned staging the full pages can bypass the buffer
+// cache with F_NOCACHE. Extend to pages shared with adjacent chunks and
+// split off partial pages at tensor boundaries.
+std::function<void(uint8_t *)> stageAffine(const gguf::TensorRows &source, uint64_t first, uint64_t rows,
+                                           const RepackChunk &chunk, GgufAffineRepackParams &params) {
+  static_assert(kChunkReadBytes % kHostPageBytes == 0);
+  struct Read {
+    const SourceTensor *tensor;
+    uint64_t offset, destination, bytes;
+  };
+  std::vector<Read> reads;
+  uint64_t next = 0;
+  const auto plane = [&](const SourceTensor *tensor, uint64_t stride, uint32_t &at) {
+    if (!tensor || !tensor->file || !stride) throw GgufError("incomplete affine tensor: " + source.name);
+    requireRange(source.first, source.rows, tensor->bytes / stride);
+    const uint64_t start = (source.first + first) * stride, size = rows * stride;
+    // A smaller projection in a larger staging can move its first plane
+    // to the codes' file offset within a page. Keep the exact source
+    // range, even for a slice. The two short planes still follow it
+    // immediately, each read as before without splitting its end pages.
+    const bool codes = chunk.alignCodes && next == 0;
+    const bool paged = chunk.paged || codes;
+    const uint64_t phase = paged ? (tensor->file->dataOffset() + tensor->offset + start) % kHostPageBytes : 0;
+    const uint64_t extent = chunk.paged ? alignUp(phase + size) : phase + size;
+    requireRange(next, extent, chunk.inputBytes);
+    at = static_cast<uint32_t>(next + phase);
+    const uint64_t begin = codes ? phase : phase - std::min(phase, start);
+    const uint64_t end = phase + size + std::min(extent - phase - size, tensor->bytes - start - size);
+    for (uint64_t pos = begin; pos < end;) {
+      uint64_t bytes = std::min(kChunkReadBytes, end - pos);
+      if (paged && pos % kHostPageBytes)
+        bytes = std::min(bytes, kHostPageBytes - pos % kHostPageBytes);
+      else if (paged && bytes >= kHostPageBytes)
+        bytes -= bytes % kHostPageBytes;
+      reads.push_back({tensor, start + pos - phase, next + pos, bytes});
+      pos += bytes;
+    }
+    next += extent;
+  };
+  const QuantFormat &format = nativeFormat(source);
+  const StoredBlock block = storedBlock(gguf_format_of(source.type), format);
+  const uint64_t blocks = source.rowBytes / format.block_bytes;
+  plane(source.safetensors.codes, blocks * block.codes, params.src_codes);
+  plane(source.safetensors.scales, blocks * block.scales, params.src_scales);
+  plane(source.safetensors.biases, blocks * block.scales, params.src_biases);
+  return [reads = std::move(reads)](uint8_t *host) {
+    parallelFor(reads.size(), [&](size_t index, unsigned) {
+      const Read &read = reads[index];
+      read.tensor->read(read.offset, {host + read.destination, read.bytes});
+    });
+  };
+}
+
 // A repack's chunks: threads read a chunk's rows into the staging, and the
 // GPU writes their planes in place into image.
 void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Repack &repack,
                      const RepackChunk &chunk, std::vector<GpuChunk> &chunks) {
   const QuantFormat &format = kQuantFormats[repack.format];
   const auto offsets = planeOffsets(repack);
+  const bool affine = stageAsAffine(repack, chunk);
+  // The vector stores require aligned output. Each chunk advances by
+  // whole 64-row tiles, so the alignment holds for every dispatch.
+  const bool af5 = affine && repack.format == GGUF_FMT_AF5G64 && (repack.columns == 512 || repack.columns == 2048) &&
+                   reinterpret_cast<uintptr_t>(image.contents()) % 16 == 0 && offsets[0] % 16 == 0 &&
+                   offsets[1] % 4 == 0 && offsets[2] % 4 == 0;
+  const char *pipeline = af5 ? "gguf_repack_af5g64" : affine ? "gguf_repack_affine_planes" : "gguf_repack";
   for (uint64_t firstRow = 0; firstRow < repack.rows; firstRow += chunk.rows) {
     const uint64_t rows = std::min(chunk.rows, repack.rows - firstRow);
     for (uint64_t firstColumn = 0; firstColumn < repack.columns; firstColumn += chunk.columns) {
@@ -665,7 +836,8 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
       const uint64_t extent = at[2] + lengths[2] - at[0];
       if ((lengths[1] && at[1] < at[0]) || at[2] < at[0] || extent > std::numeric_limits<uint32_t>::max())
         throw GgufError("a repack's planes do not follow its plane0 within 4 GiB");
-      GgufRepackParams params{};
+      GgufAffineRepackParams input{};
+      GgufRepackParams &params = input.repack;
       params.rows = static_cast<uint32_t>(rows);
       params.input_size = static_cast<uint32_t>(columns);
       params.fmt = repack.format;
@@ -674,16 +846,20 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
       params.dst_meta = static_cast<uint32_t>(at[2] - at[0]);
       // The sources' rows in image order, then zero rows, a task for each
       // run of rows within kChunkReadBytes.
-      const auto stage = [&repack, firstRow, rows, column, chunkRowBytes](uint8_t *host) {
+      const auto native = [&repack, firstRow, rows, column, chunkRowBytes](uint8_t *host) {
         struct Read {
           const gguf::TensorRows *tensor;
           uint64_t first, count;
           uint8_t *to;
         };
         std::vector<Read> reads;
-        const uint64_t batch = std::max<uint64_t>(1, kChunkReadBytes / chunkRowBytes);
         uint64_t start = 0;
         for (const gguf::TensorRows &tensor : repack.sources) {
+          // Partition a draft projection by the size of its BF16 input.
+          constexpr auto af4 = kQuantFormats[GGUF_FMT_AF4G64];
+          constexpr uint64_t limit = kChunkReadBytes / (af4.block_elements * 2) * af4.block_bytes;
+          const uint64_t bytes = rowReader(tensor) == RowReader::QuantizedBfloat16 ? limit : kChunkReadBytes;
+          const uint64_t batch = std::max<uint64_t>(1, bytes / chunkRowBytes);
           const uint64_t begin = std::max(firstRow, start), end = std::min(firstRow + rows, start + tensor.rows);
           for (uint64_t row = begin; row < end; row += batch)
             reads.push_back(
@@ -699,11 +875,13 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
           std::memset(host + (zero - firstRow) * chunkRowBytes, 0, (firstRow + rows - zero) * chunkRowBytes);
         }
       };
-      // One thread per row and 32-column group, rounded up to whole
-      // threadgroups: an odd number of 64-row tiles by an odd number of
-      // 64-column spans leaves half a threadgroup, which the kernel bounds.
-      chunks.push_back({stage, "gguf_repack", 0, {{1, backend.view(image, at[0], extent)}}, 2, paramBytes(params),
-                        rows * (columns / 32)});
+      // The AF5 tile has 256 threads per 64 rows by 512 columns. The
+      // general kernels bound the last partial threadgroup themselves.
+      decltype(GpuChunk::stage) stage = affine ? stageAffine(repack.sources.front(), firstRow, rows, chunk, input)
+                                                : decltype(GpuChunk::stage)(native);
+      chunks.push_back({std::move(stage), pipeline, 0,
+                        {{1, backend.view(image, at[0], extent)}}, 2, affine ? paramBytes(input) : paramBytes(params),
+                        rows * (columns / (af5 ? 128 : 32))});
     }
   }
 }
@@ -915,8 +1093,18 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
     for (uint32_t row = 0; row < ids; ++row) id[row] = row;
   }
   std::vector<GpuChunk> gpuChunks;
-  for (size_t i = 0; i < plan.repacks.size(); ++i)
-    addRepackChunks(backend, image, plan.repacks[i], chunks[i], gpuChunks);
+  for (size_t i = 0; i < plan.repacks.size(); ++i) {
+    const auto &repack = plan.repacks[i];
+    auto &chunk = chunks[i];
+    // The largest repack already sets the allocation for both buffers.
+    // Borrow at most one unused page for a single multi-MiB projection.
+    if (chunk.rows == repack.rows && chunk.inputBytes >= 2 * kChunkReadBytes &&
+        staging - chunk.inputBytes >= kHostPageBytes && stageAsAffine(repack, chunk)) {
+      chunk.alignCodes = true;
+      chunk.inputBytes += kHostPageBytes;
+    }
+    addRepackChunks(backend, image, repack, chunk, gpuChunks);
+  }
   for (const gguf::Copy *copy : decoded) addDecodedChunks(backend, image, *copy, rowIds, gpuChunks);
   // Two staging buffers serve every repack and decoded copy of the image,
   // one while a single chunk has nothing to overlap.

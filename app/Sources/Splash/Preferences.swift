@@ -326,6 +326,9 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     var maxContextTokens: Int?
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
+    /// Some families have a different default for affine MLX checkpoints.
+    /// The install record calls every safetensors target "mlx-affine".
+    var mlxAffineActivations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
@@ -334,6 +337,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case mlxAffineActivations = "mlx_affine_activations"
     }
 
     /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.
@@ -356,7 +360,12 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// template renders a request that sends no effort like one of its efforts, or doesn't think.
     /// nil for any other.
     func standard(_ flag: String) -> String? {
-        if flag == "--activations" { return activations ?? "auto" }
+        if flag == "--activations" {
+            // Let the engine choose from the checkpoint when there is no
+            // single family default. Keep every explicit override in that case.
+            if let mlxAffineActivations, mlxAffineActivations != activations { return nil }
+            return activations ?? "auto"
+        }
         guard flag == Self.effort, let reasoning else { return nil }
         return reasoning.standard ?? (reasoning.thinks == false ? "none" : nil)
     }
@@ -663,8 +672,9 @@ extension LaunchOption {
             requires: [Requirement("Needs Neural Engine for long prompts on.") { $0["--disable-ane"] != "true" }]),
         LaunchOption(
             flag: "--activations", title: "Activations",
-            help: "Auto does some of the GPU’s math in 8 bits where M5 and later Macs run it faster, at a small cost in precision. 16-bit does none.",
-            section: .requests, kind: .choice(standard: "Auto", choices: [("auto", "Auto"), ("bf16", "16-bit")], custom: nil)),
+            help: "Auto uses 8-bit math where M5 and later Macs run it faster. Auto with streamed experts also uses it for eligible experts read from disk during long prompts. This can change answers. If the cache persists across restarts, this option uses separate entries. The 16-bit setting keeps GPU activations in BF16.",
+            section: .requests, kind: .choice(standard: "Model Default", choices: [("auto", "Auto"), ("bf16", "16-bit"),
+                                                                           ("auto-streamed", "Auto with streamed experts")], custom: nil)),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",

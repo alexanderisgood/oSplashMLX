@@ -2,6 +2,7 @@
 
 #include "metal/abi/Sampling.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/KernelCalibration.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -124,6 +125,13 @@ Sampling::Sampling(uint32_t vocabulary)
     : vocabulary_(vocabulary), maskWords_((vocabulary + 31) / 32) {
   if (!vocabulary)
     throw std::invalid_argument("invalid sampling geometry");
+}
+
+// Choose one search pipeline per model. Its lanes check their own policies,
+// so even a mixed batch uses the same pipeline as startup warmup.
+Sampling::Sampling(uint32_t vocabulary, const KernelCalibration &calibration)
+    : Sampling(vocabulary) {
+  smallTopK_ = vocabulary >= calibration.smallTopKFromVocabulary && vocabulary % 4 == 0;
 }
 
 SamplingPenaltyParams Sampling::penaltyParams(std::span<const SamplingPolicy> policies,
@@ -301,7 +309,7 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
     graph.add("decode_sample_mass_sharded",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.laneRows}, params,
               {most * kTargetShards, lanes, 1});
-    graph.add("decode_sample_vocabulary_search",
+    graph.add(smallTopK_ ? "decode_sample_vocabulary_search_small_k" : "decode_sample_vocabulary_search",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.vocabularyRows,
                buffers.laneRows},
               params, {most, lanes, 1}, {kVocabularyThreads, 1, 1});

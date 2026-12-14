@@ -36,23 +36,36 @@ kernel void prep(device const bfloat *q [[buffer(0)]], device const bfloat *k [[
                  uint lane [[thread_index_in_simdgroup]]) {
   const uint vh = group.x, kh = vh / (Heads / KeyHeads), begin = group.y * C;
   device auto &block = chunks[ulong(group.y) * Heads + vh];
-  threadgroup bfloat keys[C][D], qv[C][D];
-  threadgroup float gram[C][C], d[C], b[C], prefix[C];
+  // A partial chunk only needs padded values after the inverse solve.
+  union Workspace { float gram[C][C]; bfloat values[C][D]; };
+  threadgroup Workspace work;
+  threadgroup auto &gram = work.gram;
+  threadgroup float d[C], b[C], prefix[C];
   // Gram and attention consume all ratios before the inverse overwrites them.
   union Factors { float ratio[C][C]; Coef tw[C][C]; };
   threadgroup Factors factors;
   threadgroup Coef tu[C][C];
-  // Live rows alone are read from device memory, even for runs shorter than C.
-  for (uint i = 0; i < C; ++i) {
-    const ulong at = (ulong(begin + i) * KeyHeads + kh) * D + tid;
-    keys[i][tid] = begin + i < p.tokens ? k[at] : bfloat(0);
-    qv[i][tid] = begin + i < p.tokens ? q[at] : bfloat(0);
-  }
-  if (p.tokens - begin < C && vh % (Heads / KeyHeads) == 0) {
+  // Read full chunks in place, as in scan(). A final short chunk uses
+  // this head's unwritten W/U storage for its own padded query and key.
+  const bool partial = p.tokens - begin < C;
+  const uint stride = partial ? D : KeyHeads * D;
+  const ulong base = (ulong(begin) * KeyHeads + kh) * D;
+  device bfloat *queries = const_cast<device bfloat *>(q + base);
+  device bfloat *keys = const_cast<device bfloat *>(k + base);
+  if (partial) {
+    queries = reinterpret_cast<device bfloat *>(block.w[0]);
+    keys = reinterpret_cast<device bfloat *>(block.u[0]);
     auto tail = reinterpret_cast<device GdnWyTail<bfloat> *>(chunks + ulong(group.y + 1) * Heads) + kh;
     for (uint i = 0; i < C; ++i) {
-      tail->key[i][tid] = keys[i][tid];
-      tail->query[i][tid] = qv[i][tid];
+      const ulong at = base + i * KeyHeads * D + tid;
+      const bfloat key = begin + i < p.tokens ? k[at] : bfloat(0);
+      const bfloat query = begin + i < p.tokens ? q[at] : bfloat(0);
+      keys[i * D + tid] = key;
+      queries[i * D + tid] = query;
+      if (vh % (Heads / KeyHeads) == 0) {
+        tail->key[i][tid] = key;
+        tail->query[i][tid] = query;
+      }
     }
   }
   if (tid < C) {
@@ -72,34 +85,58 @@ kernel void prep(device const bfloat *q [[buffer(0)]], device const bfloat *k [[
     for (uint j = tid + 1; j < C; ++j) acc *= d[j];
     block.tail[tid] = acc;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(partial ? mem_flags::mem_threadgroup | mem_flags::mem_device
+                              : mem_flags::mem_threadgroup);
   const uint row0 = (sg % 2) * 16;
-  product<16, C, D, true>(tile<D, 16>(sg < 2 ? keys[row0] : qv[row0], D), tile<D, C>(keys[0], D),
+  product<16, C, D, true>(tile<D, 16>((sg < 2 ? keys : queries) + row0 * stride, stride), tile<D, C>(keys, stride),
       [&](uint r, uint j, float dot) {
         const uint i = row0 + r;
-        if (sg < 2) gram[i][j] = j < i ? b[i] * factors.ratio[i][j] * dot : 0;
+        if (sg < 2) gram[j][i] = j < i ? b[i] * factors.ratio[i][j] * dot : 0;
         else block.attention[i][j] = Coef(j <= i ? factors.ratio[i][j] * dot : 0);
       });
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Each SIMD group solves eight columns of (I + L) T = I. A lane holds
-  // one equation and broadcasts its solved pivot directly to later rows.
-  for (uint j = sg; j < C; j += 4) {
-    float x = float(lane == j);
-    for (uint pivot = j; pivot < C - 1; ++pivot) {
-      const float solved = simd_shuffle(x, pivot);
-      if (lane > pivot) x = fma(-gram[lane][pivot], solved, x);
+  // Solve four neighboring columns together, broadcasting each pivot
+  // once per vector. Pair early and late columns to equalize the work.
+  // Storing Gram by pivot lets the lanes read consecutive rows.
+  static_assert(C == 32, "four SIMD groups each solve two sets of four columns");
+  for (uint halfBlock = 0; halfBlock < 2; ++halfBlock) {
+    const uint j = halfBlock ? C - 4 - 4 * sg : 4 * sg;
+    float4 x = float4(lane == j, lane == j + 1, lane == j + 2, lane == j + 3);
+    // Start each column at its own diagonal, in the scalar solve's order.
+    const float first = simd_shuffle(x.x, ushort(j));
+    if (lane > j) x.x = fma(-gram[j][lane], first, x.x);
+    const float2 second = simd_shuffle(x.xy, ushort(j + 1));
+    if (lane > j + 1) x.xy = fma(float2(-gram[j + 1][lane]), second, x.xy);
+    const float3 third = simd_shuffle(x.xyz, ushort(j + 2));
+    if (lane > j + 2) x.xyz = fma(float3(-gram[j + 2][lane]), third, x.xyz);
+    for (uint pivot = j + 3; pivot < C - 1; ++pivot) {
+      const float4 solved = simd_shuffle(x, ushort(pivot));
+      if (lane > pivot) x = fma(float4(-gram[pivot][lane]), solved, x);
     }
-    tu[lane][j] = Coef(x * b[j]);
-    factors.tw[lane][j] = Coef(x * b[j] * prefix[j]);
+    for (uint c = 0; c < 4; ++c) {
+      tu[lane][j + c] = Coef(x[c] * b[j + c]);
+      factors.tw[lane][j + c] = Coef(x[c] * b[j + c] * prefix[j + c]);
+    }
   }
-  for (uint i = 0; i < C; ++i)
-    qv[i][tid] = begin + i < p.tokens ? v[(ulong(begin + i) * Heads + vh) * D + tid] : bfloat(0);
+  if (partial) {
+    // Retire the Gram reads and the last reads of W as padded queries.
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    for (uint i = 0; i < C; ++i)
+      work.values[i][tid] = begin + i < p.tokens ? v[(ulong(begin + i) * Heads + vh) * D + tid] : bfloat(0);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint col = sg * 32;
-  product<C, 32, C, false>(tile<C, C>(factors.tw[0], C), tile<32, C>(keys[0] + col, D),
+  product<C, 32, C, false>(tile<C, C>(factors.tw[0], C), tile<32, C>(keys + col, stride),
       [&](uint i, uint c, float x) { block.w[i][col + c] = Coef(x); });
-  product<C, 32, C, false>(tile<C, C>(tu[0], C), tile<32, C>(qv[0] + col, D),
-      [&](uint i, uint c, float x) { block.u[i][col + c] = Coef(x); });
+  const auto storeU = [&](uint i, uint c, float x) { block.u[i][col + c] = Coef(x); };
+  if (partial) {
+    // U still held the keys until the W product finished.
+    threadgroup_barrier(mem_flags::mem_device);
+    product<C, 32, C, false>(tile<C, C>(tu[0], C), tile<32, C>(work.values[0] + col, D), storeU);
+  } else {
+    device bfloat *values = const_cast<device bfloat *>(v + (ulong(begin) * Heads + vh) * D);
+    product<C, 32, C, false>(tile<C, C>(tu[0], C), tile<32, C>(values + col, Heads * D), storeU);
+  }
 }
 
 template <uint Heads, class State, class Coef, uint R>

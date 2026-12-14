@@ -164,6 +164,7 @@ void testServerCommandLines(const char *path) {
       // names the value, so a change of the engine's default fails it.
       {"verify_rows_auto", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::Auto; }},
       {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
+      {"activations_streamed", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::OnStreamed; }},
       {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 8; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
       {"kv_format_default", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
@@ -183,6 +184,13 @@ void testServerCommandLines(const char *path) {
          read.maxContext = 102400;
          read.relaunchContext = 61433;
          read.maxMemoryBytes = 32 * kGiB;
+       }},
+      {"relaunch_streamed",
+       [](NativeArguments &read) {
+         read.int8Activations = ops::Int8Activations::OnStreamed;
+         read.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB};
+         read.persistentCache = true;
+         read.relaunchContext = 61433;
        }},
       // Past the native window, YaRN by the context over it.
       {"yarn",
@@ -279,13 +287,14 @@ void testNeuralEngine() {
           "--ane did not reach the arguments as given");
 }
 
-// Activations may round to int8 under --activations auto and stay bf16 under
-// --activations bf16; without the option the arguments name neither, and the
-// model's family gives its default (ModelDescriptor::activations).
+// Omission defers to the checkpoint. An explicit setting must survive
+// parsing even when this particular model has no streamed experts.
 void testInt8Activations() {
   const ModelDirectory model;
   require(!parse(model, {"auto", "auto"}).int8Activations &&
               parse(model, {"auto", "auto", "--activations", "auto"}).int8Activations == ops::Int8Activations::On &&
+              parse(model, {"auto", "auto", "--activations", "auto-streamed"}).int8Activations ==
+                  ops::Int8Activations::OnStreamed &&
               parse(model, {"auto", "auto", "--activations", "bf16"}).int8Activations == ops::Int8Activations::Off,
           "--activations did not reach the arguments as given");
 }
@@ -341,8 +350,9 @@ void testRefusals() {
           "--idle-sleep requires prevent or allow");
   refuses({"auto", "auto", "--ane", "gpu"}, "--ane requires on or off");
   refuses({"auto", "auto", "--ane-calibration", "on"}, "--ane-calibration requires again");
-  for (const char *value : {"on", "off", "BF16", ""})
-    refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
+  for (const char *value : {"on", "off", "BF16", "int8", "auto-stream", ""})
+    refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16 or auto-streamed");
+  refuses({"auto", "auto", "--activations"}, "--activations requires auto or bf16 or auto-streamed");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
     refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
   for (const char *requests : {"0", "9", "-1", "eight", ""})

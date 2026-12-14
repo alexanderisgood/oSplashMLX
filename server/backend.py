@@ -7,6 +7,7 @@ import math
 import queue
 import threading
 import time
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -161,7 +162,7 @@ class NativeResult:
 @dataclass
 class Job:
     request_id: int
-    prompt_tokens: list
+    prompt_tokens: list | array
     max_new_tokens: int
     seed: int
     sampling: wire.SamplingParameters
@@ -180,7 +181,9 @@ class Job:
     # (NativeBackend._thinking_budget).
     thinking_token_budget: int | None = None
     reasoning_tokens: int = 0
-    events: queue.Queue = field(default_factory=queue.Queue)
+    # One unbounded FIFO per request. The HTTP consumer waits with a
+    # timeout, and neither side needs Queue's task accounting.
+    events: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
     cancelled: threading.Event = field(default_factory=threading.Event)
     # The failure the server cancelled the job for (NativeBackend.cancel).
     ended_by: APIError | None = None
@@ -283,21 +286,15 @@ class CallbackStreamer:
         self.run_text = []
         self.decode_stream = DecodeStream(skip_special_tokens=True)
         self.token_ids = []
-        # The text sent, as the tokens decode, and the text a stop sequence
-        # may yet begin in, each piece whether it is a tag's.
-        self.emitted = []
+        # Text a stop sequence may yet begin in, each piece whether it
+        # is a tag's. This can span completed runs.
         self.pending = collections.deque()
         self.pending_length = 0
         self.stop_sequence = None
 
-    @property
-    def pending_text(self):
-        return "".join(text for text, _ in self.pending)
-
     def _send(self, text, tag=False):
         if not text:
             return
-        self.emitted.append(text)
         if tag or not self.spelled:
             # A tag's token ends any spelling of one before it.
             text, self.unmarked = self.unmarked + text, ""
@@ -315,6 +312,7 @@ class CallbackStreamer:
     def _send_pending(self, length):
         """Send the first `length` characters of the text held for the stop
         sequences, each piece as a tag's or not as it came."""
+        pieces = None
         while length > 0 and self.pending:
             text, tag = self.pending[0]
             if len(text) > length:
@@ -323,8 +321,19 @@ class CallbackStreamer:
             else:
                 self.pending.popleft()
             self.pending_length -= len(text)
-            self._send(text, tag)
             length -= len(text)
+            # Join adjacent pieces of the same kind only as they are sent.
+            # A long overlapping stop can hold thousands of tokens while
+            # just one character is released for each new one.
+            if length and self.pending and self.pending[0][1] == tag:
+                if pieces is None:
+                    pieces = []
+                pieces.append(text)
+                continue
+            if pieces is not None:
+                pieces.append(text)
+                text, pieces = "".join(pieces), None
+            self._send(text, tag)
 
     def _emit(self, text, tag=False):
         if not text or self.stop_sequence is not None:
@@ -332,24 +341,37 @@ class CallbackStreamer:
         if self.stops is None:
             self._send(text, tag)
             return
-        # A piece joins the one before it where both are tags or both text,
-        # so that text held for a long stop is one piece.
-        if self.pending and self.pending[-1][1] == tag:
+        found = self.stops.search(text)
+        held = self.stops.held
+        if found is None and not held and not self.pending:
+            self._send(text, tag)
+            return
+        # Bound both joins and splits. A long decoded piece can introduce
+        # an entire stop prefix that later tokens release a character at a time.
+        limit = 64
+        if (
+            self.pending
+            and self.pending[-1][1] == tag
+            and len(self.pending[-1][0]) + len(text) <= limit
+        ):
             self.pending[-1] = (self.pending[-1][0] + text, tag)
+        elif len(text) > limit:
+            for start in range(0, len(text), limit):
+                self.pending.append((text[start : start + limit], tag))
         else:
             self.pending.append((text, tag))
         self.pending_length += len(text)
-        found = self.stops.search(text)
         if found is not None:
             self.stop_sequence, back = found
             self._send_pending(self.pending_length - back)
             self.pending.clear()
             self.pending_length = 0
             self._flush()
-            if self.on_stop is not None:
-                self.on_stop()
+            # A concurrent detach clears the callback.
+            if (on_stop := self.on_stop) is not None:
+                on_stop()
             return
-        self._send_pending(self.pending_length - self.stops.held)
+        self._send_pending(self.pending_length - held)
 
     def put_tokens(self, token_ids):
         if self.stop_sequence is not None:
@@ -378,34 +400,37 @@ class CallbackStreamer:
                 self.decode_stream = None
                 continue
             if text:
-                if self.visible:
-                    self.run_text.append(text)
+                self.run_text.append(text)
                 self._emit(text)
                 if self.stop_sequence is not None:
                     break
 
-    def _end_run(self):
-        """Finish the run before a visible tag as _decode decodes it, and
-        start a new stream for the run after it."""
-        decoded = self._decode_run(self.run)
+    def _remaining_text(self):
+        """Check the current run and return the text its decoder held.
+        Earlier runs have each passed this check at their closing tag.
+        run_text includes any text still held for a possible stop."""
+        decoded = self._decode_run(self.run if self.visible else self.token_ids)
         sent = "".join(self.run_text)
         if not decoded.startswith(sent):
             raise RuntimeError("incremental tokenizer output diverged")
-        self._emit(decoded[len(sent) :])
+        return decoded[len(sent) :]
+
+    def _end_run(self):
+        """Finish the run before a visible tag as _decode decodes it, and
+        start a new stream for the run after it."""
+        self._emit(self._remaining_text())
         self.run, self.run_text = [], []
         self.decode_stream = DecodeStream(skip_special_tokens=True)
 
     def end(self):
         if self.stop_sequence is not None:
             return
-        decoded = self._decode(self.token_ids)
-        handled = "".join(self.emitted) + self.pending_text
-        if not decoded.startswith(handled):
-            raise RuntimeError("incremental tokenizer output diverged")
         # Bytes of a multi-byte character the output ends inside decode to
         # U+FFFD; DecodeStream held them back for the rest. Drop the trailing
         # U+FFFD; one that text follows stays.
-        self._emit(decoded[len(handled) :].rstrip("\ufffd"))
+        if tail := self._remaining_text().rstrip("\ufffd"):
+            self.run_text.append(tail)
+            self._emit(tail)
         if self.stop_sequence is None:
             self._send_pending(self.pending_length)
             self._flush()
@@ -1133,7 +1158,7 @@ class NativeBackend:
             absolute_deadline_unix_micros=0,
             remaining_deadline_micros=0,
             logical_max_output_tokens=job.max_new_tokens,
-            prompt_tokens=tuple(job.prompt_tokens),
+            prompt_tokens=wire.freeze_prompt(job.prompt_tokens),
             sampling=job.sampling,
             seed=job.seed,
             constraint=constraint,

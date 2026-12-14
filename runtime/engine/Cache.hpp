@@ -50,6 +50,9 @@ struct CacheLookup final {
   // A matched block is one a reply's decode published (KvCache::noteReply):
   // the prompt renders an earlier reply back, as far as that block at least.
   bool rendersReply = false;
+  // The isolated reader had no earlier state at lookup. Keep its identity
+  // even if allocating the lane reclaims every deeper state.
+  uint64_t midpointPublication = 0;
 
   [[nodiscard]] uint32_t resumeBoundary() const noexcept {
     return state ? state->boundary() : 0;
@@ -552,6 +555,13 @@ public:
   // The state at this block, in either tier, matches nothing any more and
   // leaves once nothing uses it.
   void invalidateState(uint64_t block) noexcept { states_.invalidate(block); }
+  [[nodiscard]] bool currentPublication(StateCheckpoint point) const noexcept {
+    return point && point.publication && states_.publication(point.kvBlock) == point.publication;
+  }
+  void invalidateRestoredState(StateCheckpoint point) noexcept {
+    if (point && (!point.publication || currentPublication(point)))
+      states_.invalidate(point.kvBlock);
+  }
   // A request begins in its mode; endRequest returns what remains of its
   // commitment, as suspension does by ending it.
   void beginRequest(uint64_t requestId, KvMode mode = KvMode::Resident);
@@ -759,14 +769,17 @@ public:
   // it matches nothing any more, and its copy goes with the block.
   void poisonCopy(uint64_t block);
 
+  // A midpoint is hidden unless the caller supplies a positive limit and
+  // there is no other state to resume from. All matched KV remains visible.
   // Scheduling probe only: does not pin, touch recency, or count a hit.
   [[nodiscard]] CacheProbe
-  probe(std::span<const uint32_t> prompt, PromptIdentity identity);
+  probe(std::span<const uint32_t> prompt, PromptIdentity identity,
+        uint32_t coldLimit = 0);
   // Brings a probe this cache made up to date: after a change of the KV
   // graph its chain is cut at the first block that no longer matches and
   // matched on from there; its cached tokens follow the states either way.
   void refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
-               PromptIdentity identity);
+               PromptIdentity identity, uint32_t coldLimit = 0);
 
   // Pin the usable prefix before potentially evicting for active allocations.
   // Accounting is separate: failed admission retries are not extra samples.
@@ -775,7 +788,8 @@ public:
   [[nodiscard]] CacheLookup lookup(
       std::span<const uint32_t> prompt,
       PromptIdentity identity,
-      const CacheProbe *probe = nullptr);
+      const CacheProbe *probe = nullptr,
+      uint32_t coldLimit = 0);
   void recordLookup(const CacheLookup &lookup);
   // Gives a state the lookup restored from disk the RAM copy `copy` takes
   // (StateRestore::snapshot, in a claim of the request), asked only while
@@ -839,10 +853,14 @@ public:
                                   uint32_t committedTokens,
                                   PromptIdentity identity);
   [[nodiscard]] uint64_t blockAt(uint64_t requestId, uint32_t boundary) const;
-  [[nodiscard]] bool reuseCompositeState(uint64_t kvBlock, bool checkpoint);
+  [[nodiscard]] bool reuseCompositeState(uint64_t kvBlock, bool checkpoint) {
+    return states_.reuseCompositeState(kvBlock, checkpoint);
+  }
   // Reuses the state at this block in either tier, as reuseCompositeState()
   // does a RAM copy.
-  [[nodiscard]] bool reuseStoredState(uint64_t kvBlock, bool checkpoint = false);
+  [[nodiscard]] bool reuseStoredState(uint64_t kvBlock, bool checkpoint = false) {
+    return states_.reuseStoredState(kvBlock, checkpoint);
+  }
   // A windowed layout's state is published only where every block of its
   // tail holds its window unit or takes one, in the same step, from `lane`,
   // the publishing request, which holds the block's base page with the
@@ -872,11 +890,28 @@ public:
   [[nodiscard]] uint32_t stateDepth(uint64_t kvBlock) const { return kv_.chainLength(kvBlock) * KvCache::pageTokens; }
   // Pins the state at this block, out of every victim choice, while the lease lives.
   [[nodiscard]] std::optional<CompositeStateLease> pinState(uint64_t block) { return states_.acquireDeepest({&block, 1}); }
-  [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept;
+  [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept {
+    return states_.checkpointState(kvBlock);
+  }
   // The state at this block has a RAM copy.
-  [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
+  [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept {
+    return states_.stateResident(kvBlock);
+  }
   // False only while this exact disposable publication is pinned.
-  bool retireCheckpointState(StateCheckpoint checkpoint) noexcept;
+  bool retireCheckpointState(StateCheckpoint checkpoint) noexcept {
+    return states_.retireCheckpointState(checkpoint);
+  }
+  [[nodiscard]] bool isMidpoint(StateCheckpoint point) const noexcept {
+    return point && point.kvBlock == midpoint_.kvBlock && point.publication == midpoint_.publication &&
+           states_.contains(point.kvBlock) &&
+           checkpointState(point.kvBlock).publication == point.publication;
+  }
+  // A live disposable state on a layout eligible for midpoint retention.
+  [[nodiscard]] uint64_t midpointStateBytes(StateCheckpoint point) const noexcept;
+  // Keep a funded checkpoint instead of retiring it. An idle former spare can rotate out.
+  [[nodiscard]] bool keepMidpoint(StateCheckpoint point, uint64_t available);
+  // A replay or head denied a buffer may give back the idle spare first.
+  [[nodiscard]] bool yieldIdleMidpoint();
   // Notes the request's published blocks from its `first` on as its reply's (KvCache::noteReply).
   void noteReply(uint64_t requestId, uint32_t first) {
     for (const std::vector<uint64_t> &chain = request(requestId).cachedBlocks; first < chain.size(); ++first)
@@ -1067,6 +1102,8 @@ private:
                      PromptIdentity identity) const;
   // The tokens up to the deepest of these blocks that holds a state.
   [[nodiscard]] uint32_t stateTokens(std::span<const uint64_t> blocks) const;
+  [[nodiscard]] std::span<const uint64_t> admissionPrefix(std::span<const uint64_t> blocks,
+                                                          uint32_t coldLimit) const;
 
   struct Request final {
     // Its blocks' base pages by logical page, and its window tables
@@ -1443,6 +1480,8 @@ private:
                                    const std::unordered_set<uint64_t> &released = {},
                                    const KvCache::Gone &gone = {},
                                    const std::unordered_set<uint64_t> &evicted = {}) const;
+  // The spare's block only while no reader needs this publication.
+  [[nodiscard]] uint64_t idleMidpointBlock() const;
   // The checkpoint is a running lane's recovery point: on a page a request
   // holds, no deeper state superseded it, and a reclaim would drop it, not
   // write it. It is no disposable checkpoint (Checkpoints) but goes by use,
@@ -2224,6 +2263,8 @@ private:
   CacheRecency recency_;
   KvCache kv_;
   StateCache states_;
+  // Non-owning. Ordinary promotion, replacement or eviction invalidates this publication.
+  StateCheckpoint midpoint_;
   std::unordered_map<uint64_t, Request> requests_;
   // The chains requests waiting to start restore (setWantedChains).
   RestoredChains wanted_;

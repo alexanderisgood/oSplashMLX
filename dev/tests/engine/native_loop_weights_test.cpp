@@ -876,6 +876,58 @@ struct StoreMemory final : model::WeightMemory {
   uint32_t floors = 0;
 };
 
+// The shared arenas are a single part after the images and before the
+// experts. A timeout on the next part must give the arenas back too.
+void testArenaRestoreWaitsAndRollsBack() {
+  constexpr double wait = 400.0;
+  constexpr uint64_t limit = 8ULL << 30;
+  test::metalStatistics() = {};
+  metal::MetalBackend backend("unused");
+  MemoryGovernor governor(backend, limit, 1, 0, [] { return hostMemory(64ULL << 30); }, 0);
+  Weights images;
+  StoreMemory arenas, experts;
+  uint32_t loads = 0;
+  ReleasableMemory memory({&images, &experts}, ReleasableMemory::Split{[] { return true; }, [&] {
+    require(!images.released() && !arenas.released() && !experts.released(), "the split loaded too early");
+    ++loads;
+  }});
+  memory.addArenas(&arenas);
+  engine::NativeLoopConfig config;
+  config.engine.maxContext = 1024;
+  config.engine.resourceWaitTimeoutMilliseconds = wait;
+  engine::connectToGovernor(config.engine, governor);
+  config.engine.weights = WeightResidencyConfig{.weights = &memory, .admit = governor.allocationAdmission()};
+  LoopFixture fixture(config);
+  auto &loop = fixture.loop;
+  fixture.executor.beginObserver = [&] { require(loads == 1, "a request started during the restore"); };
+  loop.announceReady(protocol::peer::kTestReady);
+  require(releaseAnswer(fixture, 1).released && arenas.released() && experts.released(),
+          "release left part of the runtime resident");
+  require(loop.receive(protocol::peer::serialize(request(1))), "the first request failed");
+  for (uint32_t i = 0; i < Weights::kImages; ++i)
+    require(loop.tick() && arenas.released() && experts.released(), "a part preceded the images");
+  test::metalStatistics().allocatedBytes = limit - StoreMemory::kFloorBytes + 1;
+  require(!loop.tick() && !images.released() && arenas.released() && experts.released() &&
+              loop.resourceWaitSnapshot().memory == 1,
+          "the combined arena allocation passed a budget one byte short");
+  test::metalStatistics() = {};
+  governor.setPressure(MemoryPressure::Warning);
+  require(loop.tick() && !arenas.released() && experts.released() && !loads && !loop.resourceWaitSnapshot().memory,
+          "the arenas failed to restore alone as a floor claim");
+  governor.setPressure(MemoryPressure::Critical);
+  require(!loop.tick() && !arenas.released() && experts.released(), "the expert floor passed critical pressure");
+  fixture.monotonic += wait;
+  require(loop.tick() && loop.engineHealthy() && loop.weightsSnapshot().restoreFailures == 1 &&
+              images.released() && arenas.released() && experts.released() && !loads,
+          "an abandoned restore kept the arenas or loaded the split");
+  governor.setPressure(MemoryPressure::Normal);
+  require(loop.receive(protocol::peer::serialize(request(2))), "the retry failed");
+  runUntilIdle(loop);
+  require(arenas.floors == 2 && experts.floors == 1 && loads == 1 && loop.statusSnapshot().completed == 1 &&
+              loop.weightsSnapshot().restores == 1,
+          "the retry did not restore each part once");
+}
+
 // The expert store's idle restore takes its floor back, in one admission, as
 // memory the request waiting needs: the request runs at once. The chunks
 // above the floor come back as the ledger grows the store's pool
@@ -945,6 +997,7 @@ std::span<const test::TestCase> weightsTests() {
       {"testRequestsWaitForTheWeightsEachOnItsOwnClock", testRequestsWaitForTheWeightsEachOnItsOwnClock},
       {"testRestoreTriesAgainAtTheLimit", testRestoreTriesAgainAtTheLimit},
       {"testARestoredRequestWaitsAfreshAtItsStart", testARestoredRequestWaitsAfreshAtItsStart},
+      {"testArenaRestoreWaitsAndRollsBack", testArenaRestoreWaitsAndRollsBack},
       {"testIdleRestoreTakesTheFloorForTheRequest", testIdleRestoreTakesTheFloorForTheRequest},
       {"testRestoreTakesTheFloorWhateverTheHostSpares", testRestoreTakesTheFloorWhateverTheHostSpares},
   };

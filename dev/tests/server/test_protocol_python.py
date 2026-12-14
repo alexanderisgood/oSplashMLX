@@ -1,3 +1,4 @@
+import array
 import itertools
 import random
 import struct
@@ -953,6 +954,49 @@ class ProtocolPythonTests(unittest.TestCase):
                     lambda invalid=invalid: p.serialize_message(invalid),
                 )
                 self.assertEqual(issue.request_id, request.request_id)
+
+    def test_packed_prompts_keep_the_same_frame_and_quarantine_fingerprint(self):
+        for original in (
+            example_request(),
+            example_image_request(),
+            example_score_request(),
+            replace(example_request(), prompt_tokens=tuple(range(65536))),
+        ):
+            with self.subTest(count=len(original.prompt_tokens)):
+                ids = array.array("I", original.prompt_tokens)
+                snapshot = p.freeze_prompt(ids)
+                ids[0] ^= 1
+                request = replace(original, prompt_tokens=snapshot)
+                self.assertEqual(tuple(snapshot), original.prompt_tokens)
+                self.assertEqual(
+                    p.request_fingerprint(request), p.request_fingerprint(original)
+                )
+                self.assertEqual(
+                    p.serialize_message(request), p.serialize_message(original)
+                )
+                self.assertNotEqual(
+                    p.request_fingerprint(request),
+                    p.request_fingerprint(
+                        replace(request, prompt_tokens=p.freeze_prompt(ids))
+                    ),
+                )
+
+    def test_packed_prompts_require_immutable_whole_words_and_count_limits(self):
+        for bad in (bytearray(8), bytes(7), memoryview(bytearray(8)).toreadonly()):
+            with self.assertRaises(ValueError):
+                p.PackedPrompt(bad)
+        for ids in (
+            array.array("I"),
+            array.array("I", [0]) * (p.MAX_PROMPT_TOKENS + 1),
+            array.array("i", [-1, 0, 1]),
+            [1, 2, True],
+        ):
+            request = replace(example_request(), prompt_tokens=p.freeze_prompt(ids))
+            self.assert_protocol_error(
+                p.FailureClass.REQUEST_ERROR,
+                p.IssueCode.LIMIT_EXCEEDED,
+                lambda request=request: p.serialize_message(request),
+            )
 
     def test_token_words_must_be_exact_uint32_ints(self):
         base = example_request()

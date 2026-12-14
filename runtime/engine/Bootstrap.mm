@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <span>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -520,6 +522,25 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       ledger.addPool(*pool);
     ledger.setDecisionLog([](std::string_view line) { logLine(line); });
     config.nativeLoop.engine.spill = resources->spillConfig();
+    // An optional exact state for a later edit uses the memory governor's
+    // ordinary checkpoint budget. Keep the default placement and precision.
+    if (const char *keep = std::getenv("OSPLASHMLX_KEEP_EDIT_CHECKPOINT");
+        keep && std::string_view(keep) == "1") {
+      const auto &disk = config.resources.cacheDisk;
+      const auto commands = modelRuntime->commandLimits();
+      const auto &device = resources->backend().capabilities();
+      if (config.resources.exactCachedStates && config.resources.stateFormat == ops::GdnStateFormat::Float32 &&
+          commands.streamsWeights && commands.commandRows == 4 * model::ExecutionLimits::prefillTokenBudget &&
+          !disk.automatic && !disk.bytes && device.gpuClass() == GpuClass::Apple10 && device.gpuCoreCount == 20) {
+        config.nativeLoop.engine.midpointPairBytes =
+            std::min<uint64_t>(192ULL << 20, resources->memoryPlan().breakdown().dynamicBudgetBytes / 16);
+        logLine("Edit checkpoint pair allowance ", config.nativeLoop.engine.midpointPairBytes, " bytes.");
+      } else {
+        logLine("Edit checkpoint disabled for this device or memory plan. It requires streamed weights, "
+                "exact cached FP32 state and the disk cache off.");
+      }
+    }
+    resources->releasableMemory().addArenas(modelRuntime->releasableArenas());
     config.nativeLoop.engine.weights = WeightResidencyConfig{
         .weights = &resources->releasableMemory(),
         .admit = resources->memoryGovernor().allocationAdmission(),

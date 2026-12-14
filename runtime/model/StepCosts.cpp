@@ -15,14 +15,19 @@ namespace {
 // A step of each rows T over `chances.size()` lanes of up to `cap` rows a
 // lane, each lane's chances its first cap - 1 (which its tree took in
 // order): T's expected accepted tokens, its anchors and its T - lanes
-// largest chances, expected[T - lanes]; and the most rows a lane of it
-// holds, its anchor and its chances among them, widest[T - lanes].
+// largest chances, expected[T - lanes]. The same merge also gives the
+// narrow cap's prefixes by skipping each lane's rows past its first block.
 struct Pool final {
-  std::vector<double> expected;
-  std::vector<uint32_t> widest;
+  // One prefix per proposal, plus the anchors. The verify ABI bounds a
+  // step to 8 lanes, so the merge needs no allocation per decode cycle.
+  static constexpr size_t kWide = StepCosts::kLanes * (StepCosts::kWideCap - 1) + 1;
+  static constexpr size_t kNarrow = StepCosts::kLanes * (StepCosts::kNarrowCap - 1) + 1;
+  uint32_t extra = 0, narrowExtra = 0;
+  std::array<double, kWide> expected{};
+  std::array<double, kNarrow> narrow{};
   // Its passes over history, the sum over lanes of a lane's history in
   // thousands of tokens times the passes its rows take (`contexts` given).
-  std::vector<double> passes;
+  std::array<double, kWide> passes{};
 };
 
 // The passes a lane of `rows` rows takes, a pass a draft's block of rows.
@@ -33,25 +38,30 @@ Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::
   double anchors = 0.0;
   for (size_t lane = 0; lane < chances.size(); ++lane)
     anchors += history(lane);
-  Pool pool{{double(chances.size())}, {1}, {anchors}};
-  std::vector<uint32_t> held(chances.size(), 1);
+  Pool pool;
+  pool.expected[0] = pool.narrow[0] = double(chances.size());
+  pool.passes[0] = anchors;
+  std::array<uint32_t, StepCosts::kLanes> held;
+  held.fill(1);
   const auto next = [&](size_t lane) { return chances[lane][held[lane] - 1]; };
   for (;;) {
-    // The lane whose next chance is the largest; among equal ones, the lane
-    // holding the fewest rows, then the earlier: a forced chain's certain
-    // rows beside a first cycle's take the narrow cap where they fit it.
+    // Keep the earlier lane on ties, as the GPU selector does when ranking
+    // candidates in lane order. This determines which history gets a second pass.
     std::optional<size_t> taker;
     for (size_t lane = 0; lane < chances.size(); ++lane)
       if (held[lane] < std::min<size_t>(chances[lane].size() + 1, cap) &&
-          (!taker || next(lane) > next(*taker) || (next(lane) == next(*taker) && held[lane] < held[*taker])))
+          (!taker || next(lane) > next(*taker)))
         taker = lane;
     if (!taker)
       return pool;
-    pool.expected.push_back(pool.expected.back() + std::clamp(double(next(*taker)), 0.0, 1.0));
-    ++held[*taker];
-    pool.widest.push_back(std::max(pool.widest.back(), held[*taker]));
-    pool.passes.push_back(pool.passes.back() +
-                          (passesOf(held[*taker]) - passesOf(held[*taker] - 1)) * history(*taker));
+    const double chance = std::clamp(double(next(*taker)), 0.0, 1.0);
+    const uint32_t row = ++held[*taker], i = ++pool.extra;
+    pool.expected[i] = pool.expected[i - 1] + chance;
+    if (row <= StepCosts::kNarrowCap) {
+      const uint32_t n = ++pool.narrowExtra;
+      pool.narrow[n] = pool.narrow[n - 1] + chance;
+    }
+    pool.passes[i] = pool.passes[i - 1] + (passesOf(row) - passesOf(row - 1)) * history(*taker);
   }
 }
 
@@ -245,18 +255,6 @@ bool StepCosts::measured(uint32_t lanes) const {
 
 double StepCosts::price(uint32_t lanes, uint32_t rows, uint32_t cap) const {
   const std::vector<Point> &points = table(lanes);
-  const uint32_t narrow = std::min(lanes * kNarrowCap, points.back().last);
-  // What the wide cap adds at a draft's block a lane (or the most rows), which a narrow class's
-  // step at the wide cap adds to its point (none at one lane, whose narrow
-  // steps hold no lane past the narrow cap). The wide cap runs the narrow
-  // cap's kernels over more rows a lane, so it adds no less than none: a
-  // measurement below that is noise (Qwen3.6-35B-A3B's three lanes, -0.4%).
-  const auto atNarrow = [&](uint32_t c) {
-    return std::ranges::find_if(points, [&](const Point &p) { return p.last == narrow && p.cap == c; });
-  };
-  const double wider = atNarrow(kWideCap) == points.end()
-                           ? 0.0
-                           : std::max(atNarrow(kWideCap)->milliseconds - atNarrow(kNarrowCap)->milliseconds, 0.0);
   // The anchors alone, a class no table measures, cost at most the lowest
   // point.
   if (rows <= lanes)
@@ -272,7 +270,19 @@ double StepCosts::price(uint32_t lanes, uint32_t rows, uint32_t cap) const {
                                   (point->milliseconds - std::prev(point)->milliseconds) *
                                       (double(rows) - std::prev(point)->last) / (point->last - std::prev(point)->last)
                             : point->milliseconds;
-  return atRows + (cap > point->cap ? wider : 0.0);
+  if (cap <= point->cap) return atRows;
+  const uint32_t narrow = std::min(lanes * kNarrowCap, points.back().last);
+  // What the wide cap adds at a draft's block a lane (or the most rows), which a narrow class's
+  // step at the wide cap adds to its point (none at one lane, whose narrow
+  // steps hold no lane past the narrow cap). The wide cap runs the narrow
+  // cap's kernels over more rows a lane, so it adds no less than none: a
+  // measurement below that is noise (Qwen3.6-35B-A3B's three lanes, -0.4%).
+  const auto atNarrow = [&](uint32_t c) {
+    return std::ranges::find_if(points, [&](const Point &p) { return p.last == narrow && p.cap == c; });
+  };
+  const auto wide = atNarrow(kWideCap);
+  if (wide == points.end()) return atRows;
+  return atRows + std::max(wide->milliseconds - atNarrow(kNarrowCap)->milliseconds, 0.0);
 }
 
 namespace {
@@ -308,7 +318,16 @@ void StepCosts::observeStep(const ops::StepRows &step, std::span<const uint32_t>
   const double base = price(step.lanes, step.rows, step.laneCap);
   const double observed = milliseconds - perPass_ * passes;
   const double prediction = base + perPass_ * passes;
-  if (milliseconds < 0.4 * prediction || milliseconds > 2.5 * prediction || observed <= 0.0) return;
+  if (milliseconds > 2.5 * prediction) return;
+  // A history estimate learned at a short prompt can exceed the whole
+  // next cycle. Correct only the slope and only with a positive excess.
+  // A sample at or below the base can otherwise erase the fit at a long
+  // prompt, leaving ordinary cycles above the stall cutoff indefinitely.
+  if (observed <= 0.0 || milliseconds < 0.4 * prediction) {
+    if (passes >= 1.0 && milliseconds > base)
+      observeContext(step, laneRows, contexts, milliseconds);
+    return;
+  }
   // Give a first long history to the context fit before using it to move the intercept.
   if (passesSquared_ == 0.0 && passes >= 1.0) {
     observeContext(step, laneRows, contexts, milliseconds);
@@ -317,12 +336,17 @@ void StepCosts::observeStep(const ops::StepRows &step, std::span<const uint32_t>
   auto &points = table(step.lanes);
   auto last = std::ranges::lower_bound(points, step.rows, {}, &Point::last);
   if (last == points.end()) return;
-  if (last->last == step.rows && last + 1 != points.end() &&
-      last[1].last == step.rows && last[1].cap == step.laneCap) ++last;
-  // Wide steps inside a narrow-cap class pay a separate surcharge in price().
   // A rising class interpolates its two end points. Shift both by the same residual.
   auto first = last;
   if (last->rises && step.rows < last->last) --first;
+  if (last + 1 != points.end() && last[1].last == last->last && last[1].cap == step.laneCap) {
+    // At the shared endpoint price() charges at least the narrow price.
+    // Inside this class, moving the narrow endpoint alone would cancel
+    // the update in the wide surcharge. Move the paired point with it.
+    last[1].milliseconds = std::max(last[1].milliseconds, last->milliseconds);
+    ++last;
+    if (step.rows == last->last) first = last;
+  }
   const double delta = 0.05 * (observed - base);
   for (auto point = first; point <= last; ++point)
     point->milliseconds = std::max(point->milliseconds + delta, point->milliseconds * 0.4);
@@ -344,24 +368,32 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
     // A draft's block a lane at the narrow cap, --verify-rows all's step, as
     // far as the lanes' chances fill it.
     const Pool block = poolOf(chances, kNarrowCap);
-    const uint32_t rows = std::min(lanes - 1 + uint32_t(block.expected.size()), points.back().last);
+    const uint32_t rows = std::min(lanes + block.extra, points.back().last);
     return {.step = {lanes, rows, kNarrowCap}, .expected = block.expected[rows - lanes]};
   }
   const Pool pool = poolOf(chances, kWideCap, contexts);
   // The most rows the lanes' chances fill.
-  const auto bound = static_cast<uint32_t>(lanes - 1 + pool.expected.size());
-  // A step of `rows` rows takes the wide cap where a lane of it holds more
-  // than a draft's block.
-  const auto capOf = [&](uint32_t rows) { return pool.widest[rows - lanes] > kNarrowCap ? kWideCap : kNarrowCap; };
-  // Every step the chances fill, at its price and its passes over history.
+  const uint32_t bound = lanes + pool.extra;
+  // Compare the two caps at the same row count. A lane's ninth row can
+  // outrank another lane's eighth but cost an extra pass over its history.
+  // The narrow cap lets the selector spend that row on the other lane.
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
               .milliseconds = price(lanes, lanes, kNarrowCap) + perPass_ * pool.passes[0]};
   for (uint32_t rows = lanes + 1; rows <= std::min(bound, points.back().last); ++rows) {
-    const uint32_t cap = capOf(rows);
-    const double milliseconds = price(lanes, rows, cap) + perPass_ * pool.passes[rows - lanes];
-    if (pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
-      best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
+    const auto consider = [&](uint32_t cap, double expected, double passes) {
+      const double milliseconds = price(lanes, rows, cap) + perPass_ * passes;
+      if (expected / milliseconds > best.expected / best.milliseconds)
+        best = {.step = {lanes, rows, cap}, .expected = expected, .milliseconds = milliseconds};
+    };
+    const uint32_t extra = rows - lanes;
+    if (extra <= pool.narrowExtra) {
+      consider(kNarrowCap, pool.narrow[extra], pool.passes[0]);
+      // The wide cap cannot be cheaper or take fewer passes.
+      if (pool.expected[extra] <= pool.narrow[extra])
+        continue;
+    }
+    consider(kWideCap, pool.expected[extra], pool.passes[extra]);
   }
   return best;
 }

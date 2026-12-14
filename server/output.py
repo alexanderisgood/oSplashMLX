@@ -5,6 +5,7 @@ import functools
 import re
 import threading
 from dataclasses import dataclass
+from itertools import chain
 
 from jsonschema.exceptions import ValidationError
 from referencing.exceptions import Unresolvable
@@ -35,16 +36,31 @@ _SURROGATE = re.compile("[\ud800-\udfff]")
 MAX_STOP_CHARACTERS = 16 * 1024
 
 
+@functools.lru_cache(maxsize=64)
+def _partial_tags(markers):
+    """Proper prefixes of a chat format's fixed tags, shared across tokens."""
+    prefixes = {tag[:length] for tag in markers for length in range(1, len(tag))}
+    initials = {prefix[0] for prefix in prefixes}
+    first = next(iter(initials)) if len(initials) == 1 else None
+    return max(map(len, prefixes), default=0), first, initials, prefixes
+
+
 def hold_partial(text, *markers):
     """`text` split before its longest end that begins one of `markers`, which
     more text may complete."""
-    longest = max(len(marker) for marker in markers)
-    for length in range(min(len(text), longest - 1), 0, -1):
-        if any(
-            length < len(marker) and text.endswith(marker[:length])
-            for marker in markers
-        ):
-            return text[:-length], text[-length:]
+    longest, first, initials, prefixes = _partial_tags(markers)
+    # Most tags share a single initial, usually '<' or a newline. Find
+    # that character in C, searching only the possible suffix.
+    if first is not None:
+        start = text.find(first, -longest)
+        while start >= 0:
+            if (suffix := text[start:]) in prefixes:
+                return text[:start], suffix
+            start = text.find(first, start + 1)
+    else:
+        for start in range(max(0, len(text) - longest), len(text)):
+            if text[start] in initials and (suffix := text[start:]) in prefixes:
+                return text[:start], suffix
     return text, ""
 
 
@@ -58,9 +74,17 @@ def hold_partial(text, *markers):
 SPELLED_TAG_MARK = "﷐"
 
 
+def _tag_initial(tags):
+    """The shared first character, or None when every piece needs checking."""
+    initials = {tag[:1] for tag in tags}
+    return initials.pop() if len(initials) == 1 else None
+
+
 @functools.cache
 def _spelling(tags):
-    return re.compile("|".join(map(re.escape, sorted(tags, key=len, reverse=True))))
+    first = _tag_initial(tags)
+    pattern = re.compile("|".join(map(re.escape, sorted(tags, key=len, reverse=True))))
+    return first, pattern
 
 
 def mark_spelled_tags(text, tags):
@@ -70,7 +94,10 @@ def mark_spelled_tags(text, tags):
     which more text may complete."""
     if not tags:
         return text, ""
-    marked = _spelling(tuple(tags)).sub(
+    first, pattern = _spelling(tuple(tags))
+    if first is not None and first not in text:
+        return text, ""
+    marked = pattern.sub(
         lambda match: match[0][0] + SPELLED_TAG_MARK + match[0][1:], text
     )
     return hold_partial(marked, *tags)
@@ -313,17 +340,26 @@ def _json_value(text, depth=2):
         value = json_codec.loads(text)
     except ValueError:
         return _NOT_JSON
-    pending = [(value, depth)]
-    while pending:
-        item, depth = pending.pop()
-        if isinstance(item, str):
-            if _SURROGATE.search(item):
-                return _NOT_JSON
-        elif isinstance(item, (dict, list)):
-            if depth > MAX_ARGUMENTS_DEPTH:
-                return _NOT_JSON
-            children = [*item, *item.values()] if isinstance(item, dict) else item
-            pending.extend((child, depth + 1) for child in children)
+    # Keep one iterator per level. A wide array or object then needs no
+    # separate list of its children or (child, depth) pair for every item.
+    levels = [iter((value,))]
+    while levels:
+        for item in levels[-1]:
+            if isinstance(item, str):
+                if not item.isascii() and _SURROGATE.search(item):
+                    return _NOT_JSON
+            elif isinstance(item, (dict, list)):
+                if depth > MAX_ARGUMENTS_DEPTH:
+                    return _NOT_JSON
+                children = (
+                    chain(item, item.values()) if isinstance(item, dict) else iter(item)
+                )
+                levels.append(children)
+                depth += 1
+                break
+        else:
+            levels.pop()
+            depth -= 1
     return value
 
 
@@ -415,15 +451,14 @@ class StreamingToolCallProjector:
         # The request's tools, under whose names its calls are returned where
         # they name one (ToolPolicy.declared_name).
         self.policy = policy
-        # The output from the open call on (put), and where in it the call's
-        # opening begins: a call that is not returned is the text the model
-        # wrote.
-        self.text = ""
-        self.call_start = None
+        # Only a held call can still become text. Keep its original pieces
+        # until it streams, closes or is rejected. Appending to a string here
+        # copied the entire call at every token.
+        self.raw_call = None
         # A closed call returned as text, until the text after its close
         # shows where the call ends; and why each call that was not returned
         # was not (REJECTED_CALL_REASONS).
-        self.rejected_call = None
+        self.rejected_call = False
         self.rejections = []
         # Whether the output streams: a call then streams once its arguments
         # begin as an object (_start_call), as OpenAI and Anthropic stream
@@ -438,12 +473,18 @@ class StreamingToolCallProjector:
         self.request_id = request_id
         # The layout its calls are read in, which a tool policy needs.
         self.syntax = syntax
+        if policy is not None:
+            self.argument_tags = syntax.argument_tags
+            self.value_ends = syntax.value_ends
+            self.value_initial = _tag_initial(self.value_ends)
         # The close of the chat format's reasoning, dropped where text holds it.
         self.think_close = think_close
         self.text_tags = (
             (syntax.call_open, think_close) if policy is not None else (think_close,)
         )
+        self.text_initial = _tag_initial(self.text_tags)
         self.pending = ""
+        self.padding = None
         self.state = "output" if structured else "content"
         self.call_index = 0
         # The open call, None while the text names none: the declared tool it
@@ -464,6 +505,7 @@ class StreamingToolCallProjector:
         self.value_streams = False
         self.value_started = False
         self.value_parts = []
+        self.body_parts = []
         self.content_fragments = []
         # How many content fragments the stream has published (the rest are
         # whitespace it holds), and whether the text since the start of the
@@ -483,15 +525,26 @@ class StreamingToolCallProjector:
         # frames the calls and is dropped; between two texts it separates
         # them and streams with the later one.
         if not self.text_visible:
-            if not value.strip():
+            if value.isspace():
                 return
             self.text_visible = True
-        unsent = self.content_fragments[self.streamed_count :]
+        # Only held whitespace needs merging with the new fragment.
+        if self.streamed_count + 1 < len(self.content_fragments):
+            value = "".join(self.content_fragments[self.streamed_count :])
         self.streamed_count = len(self.content_fragments)
-        events.append(("content", "".join(unsent)))
+        events.append(("content", value))
 
-    def _streamed_content(self):
-        return "".join(self.content_fragments[: self.streamed_count])
+    def _send_arguments(self, text, events):
+        if not text:
+            return
+        # A token normally fits in one event. A held value can be far larger.
+        chunks = (
+            (text,) if len(text) <= TOOL_ARGUMENT_DELTA_CHARS else argument_deltas(text)
+        )
+        for chunk in chunks:
+            events.append(
+                ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
+            )
 
     def _emit_argument(self, fragment, events):
         # A held call streams once it has closed and been read as one
@@ -499,10 +552,7 @@ class StreamingToolCallProjector:
         # sent nothing. A started one streams each fragment.
         self.argument_fragments.append(fragment)
         if self.call_streams:
-            events.extend(
-                ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
-                for chunk in argument_deltas(fragment)
-            )
+            self._send_arguments(fragment, events)
 
     def _start_call(self, events):
         """Stream the open call from here on: its header, then the arguments
@@ -511,12 +561,9 @@ class StreamingToolCallProjector:
             # Whitespace before the first text only framed the calls.
             self.content_fragments.clear()
         events.append(self._header())
-        events.extend(
-            ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
-            for chunk in argument_deltas("".join(self.argument_fragments))
-            if chunk
-        )
+        self._send_arguments("".join(self.argument_fragments), events)
         self.call_streams = True
+        self.raw_call = None
 
     def _header(self):
         return (
@@ -529,15 +576,11 @@ class StreamingToolCallProjector:
             },
         )
 
-    def _consumed(self):
-        """Where in the output the text put() has read ends."""
-        return len(self.text) - len(self.pending)
-
     def _not_a_call(self, name, events):
         """An opening that names no function, and the text after it, as
         content: nothing of a call has streamed yet."""
         self.state = "content"
-        self.call_start = None
+        self.raw_call = None
         self.call_id = self.function_name = self.written_name = None
         self._emit_content(self.syntax.call_open + name, events)
 
@@ -605,7 +648,7 @@ class StreamingToolCallProjector:
         if not text:
             return
         if self.value_streams:
-            self._emit_argument(json_codec.dumps(text)[1:-1], events)
+            self._emit_argument(json_codec.string_fragment(text), events)
         else:
             self.value_parts.append(text)
 
@@ -637,6 +680,10 @@ class StreamingToolCallProjector:
             text = text.rstrip()
             self._emit_argument(text.removesuffix("}"), events)
         else:
+            if self.body_parts:
+                self.body_parts.append(text)
+                text = "".join(self.body_parts)
+                self.body_parts = []
             try:
                 value = json_codec.loads(text)
             except ValueError:
@@ -679,10 +726,7 @@ class StreamingToolCallProjector:
                 # Whitespace before the first text only framed the calls.
                 self.content_fragments.clear()
             events.append(self._header())
-            events.extend(
-                ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
-                for chunk in argument_deltas(arguments)
-            )
+            self._send_arguments(arguments, events)
         if returned:
             self.closed_calls.append(
                 {
@@ -693,9 +737,9 @@ class StreamingToolCallProjector:
             )
             self.call_index += 1
             self.text_visible = False
-            self.call_start = None
+            self.raw_call = None
         else:
-            self.rejected_call = self.call_start
+            self.rejected_call = True
         self.call_id = None
         self.function_name = None
         self.written_name = None
@@ -707,8 +751,10 @@ class StreamingToolCallProjector:
     def _settle_rejected(self, events):
         """The text of the call _finish_call did not return, as content, once
         put() has read past the call's close."""
-        start, self.rejected_call, self.call_start = self.rejected_call, None, None
-        self._emit_content(self.text[start : self._consumed()], events)
+        raw = "".join(self.raw_call)
+        self.rejected_call, self.raw_call = False, None
+        # The unread suffix belongs to the next text or call.
+        self._emit_content(raw[: len(raw) - len(self.pending)], events)
 
     def _next_tag(self, *tags):
         """The tag of `tags` that the pending text spells first, and where."""
@@ -727,15 +773,21 @@ class StreamingToolCallProjector:
         return name
 
     def put(self, text):
-        if self.call_start is None and self.rejected_call is None:
-            # Outside a call only the text not yet read is kept.
-            self.text = self.pending
+        if self.raw_call is not None:
+            self.raw_call.append(text)
+        if self.padding is not None:
+            spaces = NAME_SPACE if self.state == "closing" else None
+            if not text.strip(spaces):
+                if text:
+                    self.padding.append(text)
+                return []
+            self.padding.append(text)
+            text, self.padding = "".join(self.padding), None
         self.pending += text
-        self.text += text
         events = []
         syntax = self.syntax
         while self.pending:
-            if self.rejected_call is not None and self.state == "content":
+            if self.rejected_call and self.state == "content":
                 self._settle_rejected(events)
             if self.state == "output":
                 first = self.pending.lstrip()
@@ -749,6 +801,11 @@ class StreamingToolCallProjector:
                 self.pending = ""
                 break
             if self.state == "content":
+                # Without a tag's initial there is no whole or partial tag.
+                if self.text_initial and self.text_initial not in self.pending:
+                    self._emit_content(self.pending, events)
+                    self.pending = ""
+                    break
                 start, tag = self._next_tag(*self.text_tags)
                 if tag is None:
                     ready, self.pending = hold_partial(self.pending, *self.text_tags)
@@ -757,7 +814,7 @@ class StreamingToolCallProjector:
                 self._emit_content(self.pending[:start], events)
                 if tag != self.think_close:
                     # A call's opening, the other tag.
-                    self.call_start = self._consumed() + start
+                    self.raw_call = [self.pending[start:]]
                     self.state = "name"
                 self.pending = self.pending[start + len(tag) :]
                 continue
@@ -826,11 +883,17 @@ class StreamingToolCallProjector:
                     if ready:
                         self._emit_argument(ready, events)
                     self.pending = held
+                else:
+                    # An object with a nonstandard layout is read whole at
+                    # its close. Only a partial close needs scanning again.
+                    ready, self.pending = hold_partial(self.pending, syntax.call_close)
+                    if ready:
+                        self.body_parts.append(ready)
                 break
             if self.state == "arguments":
                 # Text between parameters is dropped, but for a tag it may
                 # begin.
-                tags = syntax.argument_tags
+                tags = self.argument_tags
                 start, tag = self._next_tag(*tags)
                 if tag is None:
                     self.pending = hold_partial(self.pending, *tags)[1]
@@ -857,13 +920,14 @@ class StreamingToolCallProjector:
                     and syntax.value_open.startswith(self.pending)
                 ):
                     break
-                start, tag = self._next_tag(*syntax.value_ends)
+                if self.value_initial and self.value_initial not in self.pending:
+                    self._put_value(self.pending, events)
+                    self.pending = ""
+                    break
+                start, tag = self._next_tag(*self.value_ends)
                 if tag is None:
-                    held = hold_partial(self.pending, *syntax.value_ends)[1]
-                    self._put_value(
-                        self.pending[: len(self.pending) - len(held)], events
-                    )
-                    self.pending = held
+                    ready, self.pending = hold_partial(self.pending, *self.value_ends)
+                    self._put_value(ready, events)
                     break
                 self._end_parameter(self.pending[:start], events)
                 # The tag after the close stays for the arguments to read.
@@ -877,7 +941,19 @@ class StreamingToolCallProjector:
                 elif syntax.call_close.startswith(rest):
                     break
                 self.state = "content"
-        if self.rejected_call is not None and self.state == "content":
+        # These states may hold arbitrary whitespace, possibly after the
+        # JSON object's final brace. Stop copying and scanning a long run on
+        # every token. A partial close still needs the next character.
+        if len(self.pending) > 128 and (
+            self.state == "output"
+            or (self.state == "closing" and not self.pending.strip(NAME_SPACE))
+            or (
+                self.state == "body_arguments"
+                and not self.pending.removeprefix("}").strip()
+            )
+        ):
+            self.padding, self.pending = [self.pending], ""
+        if self.rejected_call and self.state == "content":
             self._settle_rejected(events)
         return events
 
@@ -909,6 +985,12 @@ class StreamingToolCallProjector:
         visible text has followed since the start or the last call.
         Otherwise the content is the text outside calls without whitespace
         that only frames them and, when cut, a trailing partial tag."""
+        if self.padding is not None:
+            # Closing drops padding, and _end_body strips it and any held
+            # brace. Rejected calls already have the original in raw_call.
+            if self.state == "output":
+                self.pending = "".join(self.padding)
+            self.padding = None
         events = []
         cut_call = incomplete and self.in_call
         streamed_cut = None
@@ -928,9 +1010,8 @@ class StreamingToolCallProjector:
                 self.cut_call = self.call_id
             self.pending = ""
             self.state = "content"
-            self.call_id = self.function_name = self.written_name = self.call_start = (
-                None
-            )
+            self.call_id = self.function_name = self.written_name = self.raw_call = None
+            self.body_parts = []
             self.call_streams = False
             self.argument_fragments = []
         if not incomplete:
@@ -954,7 +1035,7 @@ class StreamingToolCallProjector:
         if self.state == "closing":
             self.pending = ""
             self.state = "content"
-        if self.rejected_call is not None:
+        if self.rejected_call:
             self._settle_rejected(events)
         if (
             self.state in ("content", "output", "json")
@@ -972,15 +1053,15 @@ class StreamingToolCallProjector:
         calls = list(self.closed_calls)
         if streamed_cut is not None:
             calls.append(streamed_cut)
-        streamed = self._streamed_content()
-        content = (
-            streamed
-            if (calls or cut_call) and incomplete
-            else "".join(self.content_fragments)
-        )
-        if unsent := content[len(streamed) :]:
-            events.append(("content", unsent))
-        return content, calls, events
+        # The stream already owns the first streamed_count fragments. Only
+        # join the tail separately when the stream is still owed that text.
+        if self.streamed_count < len(self.content_fragments):
+            if (calls or cut_call) and incomplete:
+                del self.content_fragments[self.streamed_count :]
+            else:
+                unsent = "".join(self.content_fragments[self.streamed_count :])
+                events.append(("content", unsent))
+        return "".join(self.content_fragments), calls, events
 
 
 # Why a call the model wrote was not returned whole: its arguments are not a

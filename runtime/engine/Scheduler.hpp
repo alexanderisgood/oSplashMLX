@@ -65,6 +65,8 @@ struct LaneShape final {
   uint32_t rowCap = std::numeric_limits<uint32_t>::max();
   bool spill = false;
   bool ended = false;
+  // A lone lane's first command after restoring an extra prompt checkpoint.
+  bool alignColdGroup = false;
 };
 
 // The command between its passes as planning reads it: its plan at its next
@@ -155,6 +157,8 @@ public:
   // request: a Neural Engine split joined the model's commands
   // (model::RuntimeModel::setAneFfn).
   void setLimits(const model::CommandLimits &limits) noexcept { config_.limits = limits; }
+  // Whether the cold groups of a streamed text prompt all fit uncut.
+  [[nodiscard]] bool fitsColdGroups(uint32_t total) const;
 
   void submit(RequestSpec request);
   // At each tick: a request in no command in flight gains the time since the

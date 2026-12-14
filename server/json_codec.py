@@ -24,6 +24,9 @@ _ESCAPED = re.compile("[\ud800-\udfff\u0085\u2028\u2029]")
 
 
 def _escape(text):
+    # Every separator and surrogate in _ESCAPED is outside ASCII.
+    if text.isascii():
+        return text
     return _ESCAPED.sub(lambda match: f"\\u{ord(match[0]):04x}", text)
 
 
@@ -67,6 +70,15 @@ def dumps(value):
         return _escape(_ENCODER.encode(value))
     except (TypeError, ValueError, RecursionError) as error:
         raise JSONEncodingError("value is not JSON serializable") from error
+
+
+def string_fragment(text):
+    """The inside of a JSON string, including the stream's extra escapes."""
+    # Keep printable ASCII verbatim when possible. Route controls, quotes,
+    # backslashes, non-ASCII separators and surrogates through the codec.
+    if text.isascii() and text.isprintable() and '"' not in text and "\\" not in text:
+        return text
+    return dumps(text)[1:-1]
 
 
 def encode(value):

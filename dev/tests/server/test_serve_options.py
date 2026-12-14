@@ -145,7 +145,9 @@ OPTIONS = {
         [["--recalibrate-ane", "--disable-ane"]],
     ),
     "--activations": values(
-        "--activations", {"auto": "auto", "bf16": "bf16"}, ("", "on", "off", "BF16")
+        "--activations",
+        {"auto": "auto", "bf16": "bf16", "auto-streamed": "auto-streamed"},
+        ("", "on", "off", "BF16", "int8", "auto-stream"),
     ),
     "--verify-rows": values(
         "--verify-rows",

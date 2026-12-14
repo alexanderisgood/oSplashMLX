@@ -629,8 +629,11 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
                            GdnScan scan) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) + " " +
                             std::string(splash::ops::formatName(format)) + " captured states: ";
+  // The 97-row lane must match a separate 96-row prefill and a one-row
+  // replay, including under compact WY with an FP32 state.
   const std::vector<RaggedLane> lanes{
-      {0, 37, {17}}, {37, 1000, {1, 333, 998, 1000}}, {1037, 611, {300, 302}}, {1648, 400, {}}};
+      {0, 37, {17}}, {37, 1000, {1, 333, 335, 1000}}, {1037, 611, {300, 302}},
+      {1648, 97, {96}}, {1745, 303, {}}};
   const uint32_t tokens = 2048;
   GdnPrefillBuffers source = randomPrefill(backend, shape, tokens);
   const uint64_t elements = source.recurrentIn.sizeBytes() / 4;
@@ -679,7 +682,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
   captured.captures.resize(lanes.size());
   split.captures.resize(lanes.size());
   CommandGraph capturing, whole, parts;
-  uint64_t dispatches = 0;
+  uint64_t dispatches = 0, largestRun = 0;
   for (size_t lane = 0; lane < lanes.size(); ++lane) {
     const RaggedLane &ragged = lanes[lane];
     // The split's states are the running ones, the command's their codes.
@@ -689,10 +692,11 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
       split.captures[lane].push_back(
           {row, shared(backend, carriedBytes, "split conv"), shared(backend, stateBytes, "split state")});
     }
-    GDN::addPrefill(capturing, backend,
-                    rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
-                         captured.convolution[lane], captured.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane], true, scan);
+    auto b = rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
+                  captured.convolution[lane], captured.recurrent[lane]);
+    b.selectScanPerRun = true;
+    GDN::addPrefill(capturing, backend, b, shape, ragged.tokens, format, GdnHeadOrder::Grouped,
+                    captured.captures[lane], true, scan);
     const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
     dispatches += 1 + ragged.captures.size(); // final gate and one codec pass per capture
     GDN::addPrefill(whole, backend,
@@ -706,6 +710,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
       const bool last = part + 1 == splitParts;
       const uint32_t end = last ? ragged.tokens : ragged.captures[part];
       dispatches += expectWy(scan, end - begin) ? 3 : 2;
+      largestRun = std::max(largestRun, GDN::prefillScratchBytes(shape, end - begin, scan));
       const MetalBuffer convolutionOut = last ? split.convolution[lane] : split.captures[lane][part].convolution;
       const MetalBuffer recurrentOut = last ? split.recurrent[lane] : split.captures[lane][part].recurrent;
       GDN::addPrefill(parts, backend,
@@ -761,19 +766,40 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     }
   // A cached state in the running format (--cached-states exact) captures
   // the split's state as it is, byte for byte.
+  // Exercise the serving layout in the same command. The longest run
+  // ends at the second lane's final capture. All lanes share just that
+  // much WY space, and each writes its gate over its own value rows.
+  constexpr uint64_t guard = 256;
+  const auto storage = shared(backend, largestRun + 2 * guard, "guarded WY workspace");
+  auto *raw = data<uint8_t>(storage);
+  std::memset(raw, 0xa5, guard);
+  std::memset(raw + guard + largestRun, 0xa5, guard);
+  const auto scratch = largestRun ? backend.view(storage, guard, largestRun) : MetalBuffer{};
   RaggedRun exact = run();
   exact.captures.resize(lanes.size());
   CommandGraph exactCapturing;
   for (size_t lane = 0; lane < lanes.size(); ++lane) {
-    for (uint32_t row : lanes[lane].captures)
-      exact.captures[lane].push_back(
-          {row, shared(backend, carriedBytes, "exact conv"), shared(backend, stateBytes, "exact state")});
-    GDN::addPrefill(exactCapturing, backend,
-                    rows(exact, lanes[lane].rowBegin, lanes[lane].tokens, source.convolutionIn, source.recurrentIn,
-                         exact.convolution[lane], exact.recurrent[lane]),
-                    shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped, exact.captures[lane], false, scan);
+    for (uint32_t row : lanes[lane].captures) {
+      const auto carry = row == lanes[lane].tokens ? MetalBuffer{} : shared(backend, carriedBytes, "exact conv");
+      exact.captures[lane].push_back({row, carry, shared(backend, stateBytes, "exact state")});
+    }
+    auto b = rows(exact, lanes[lane].rowBegin, lanes[lane].tokens, source.convolutionIn, source.recurrentIn,
+                  exact.convolution[lane], exact.recurrent[lane]);
+    b.hidden = b.values;
+    b.wyScratch = scratch;
+    b.selectScanPerRun = true;
+    GDN::addPrefill(exactCapturing, backend, b, shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped,
+                    exact.captures[lane], false, scan);
   }
+  require(exactCapturing.dispatches().size() == dispatches, label + "wrong scan plan for captured runs");
+  for (const auto &pass : exactCapturing.dispatches())
+    if (pass.pipelineName.starts_with("prefill_gdn_wy_"))
+      require(pass.buffers[pass.pipelineName.starts_with("prefill_gdn_wy_prep") ? 5 : 2].buffer.sameView(scratch),
+              label + "captured run bypassed the planned workspace");
   submit(exactCapturing);
+  for (uint64_t i = 0; i < guard; ++i)
+    require(raw[i] == 0xa5 && raw[guard + largestRun + i] == 0xa5, label + "WY workspace guard overwritten");
+  same(exact.rows.values, split.rows.hidden, "planned gate rows differ from the split");
   for (size_t lane = 0; lane < lanes.size(); ++lane)
     for (size_t index = 0; index < lanes[lane].captures.size(); ++index) {
       const bool end = lanes[lane].captures[index] == lanes[lane].tokens;
@@ -915,6 +941,93 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                                 });
 }
 
+// Captures between chunks must keep the FP32 prefill's scan, even when
+// all its runs fall below the compact cutoff or the last needs padding.
+void checkAlignedWyCaptures(MetalBackend &backend) {
+  if (backend.capabilities().appleGpuFamily < 10) return;
+  constexpr GdnShape shape{16, 32, 128, 8192, 12544, true};
+  for (const auto scan : {GdnScan::ChunkedWYCompact, GdnScan::ChunkedWYCompactR64}) {
+    for (const auto &ends : {std::vector{32u, 63u}, std::vector{32u, 64u}, std::vector{32u, 64u, 65u},
+                             std::vector{32u, 95u}, std::vector{32u, 96u, 128u}}) {
+      const uint32_t tokens = ends.back();
+      const std::string label = "aligned WY captures at " + std::to_string(tokens) + " rows ";
+      auto whole = randomPrefill(backend, shape, tokens);
+      submitPrefill(backend, whole, shape, tokens, label, GdnHeadOrder::Tiled, GdnStateFormat::Float32, scan);
+      auto captured = prefillBuffers(backend, shape, tokens, whole.packed, whole.convolutionIn, whole.recurrentIn,
+                                     whole.convolutionWeights, whole.decayWeights, whole.timeBias, whole.mixerNorm);
+      std::vector<GdnPrefillCapture> captures;
+      for (uint32_t end : ends)
+        captures.push_back({end, end == tokens ? MetalBuffer{} : shared(backend, whole.convolutionOut.sizeBytes(), "carry"),
+                            shared(backend, whole.recurrentOut.sizeBytes(), "exact capture")});
+      // One 64-row run between two single chunks, sharing just its workspace.
+      if (tokens == 128)
+        captured.wyScratch = shared(backend, GDN::prefillScratchBytes(shape, 64, scan), "planned WY scratch");
+      CommandGraph graph;
+      GDN::addPrefill(graph, backend, captured, shape, tokens, GdnStateFormat::Float32, GdnHeadOrder::Tiled,
+                      captures, false, scan);
+      require(graph.dispatches().size() == 1 + (expectWy(scan, tokens) ? 4 : 3) * captures.size(),
+              label + "changed the scan within the command");
+      (void)backend.submitCommandAsync(graph.dispatches()).wait();
+      const auto same = [&](const MetalBuffer &got, const MetalBuffer &want, const char *name) {
+        requireSameBytes(got, want, 0, want.sizeBytes(), label + "changed " + name);
+      };
+      same(captured.recurrentRows, whole.recurrentRows, "recurrent rows");
+      same(captured.hidden, whole.hidden, "gate outputs");
+      same(captured.convolutionOut, whole.convolutionOut, "convolution carry");
+      same(captured.recurrentOut, whole.recurrentOut, "FP32 state");
+      same(captures.back().recurrent, whole.recurrentOut, "the final snapshot");
+    }
+  }
+}
+
+// A batch's sequences reuse one WY buffer. Each gate overwrites its own
+// value rows after the scan, leaving all earlier outputs intact.
+void checkPlannedWyScratch(MetalBackend &backend) {
+  if (backend.capabilities().appleGpuFamily < 10) return;
+  constexpr GdnShape shape{16, 48, 128, 10240, 16640};
+  constexpr auto scan = GdnScan::ChunkedWYCompact;
+  const uint64_t bytes = GDN::prefillScratchBytes(shape, 95, scan);
+  require(bytes > GDN::prefillScratchBytes(shape, 96, scan), "WY tail must fit beside the last chunk");
+  const auto scratch = shared(backend, bytes, "planned WY scratch");
+  const auto first = randomPrefill(backend, shape, 95), second = randomPrefill(backend, shape, 96);
+  const auto add = [&](CommandGraph &graph, GdnPrefillBuffers buffers, uint32_t rows) {
+    GDN::addPrefill(graph, backend, buffers, shape, rows, GdnStateFormat::Float32, GdnHeadOrder::Grouped,
+                    {}, true, scan);
+  };
+  {
+    CommandGraph reference;
+    add(reference, first, 95);
+    add(reference, second, 96);
+    (void)backend.submitCommandAsync(reference.dispatches()).wait();
+  }
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  CommandGraph planned;
+  const auto append = [&](GdnPrefillBuffers buffers, uint32_t rows) {
+    buffers.hidden = buffers.values;
+    buffers.wyScratch = scratch;
+    add(planned, buffers, rows);
+  };
+  append(first, 95);
+  append(second, 96);
+  require(planned.dispatches().size() == 8 && planned.dispatches()[1].buffers[5].buffer.sameView(scratch) &&
+              planned.dispatches()[5].buffers[5].buffer.sameView(scratch) && backend.memoryStats().allocatedBytes == before,
+          "a planned WY run took another allocation");
+  (void)backend.submitCommandAsync(planned.dispatches()).wait();
+  requireSameBytes(first.values, first.hidden, 0, first.hidden.sizeBytes(), "first WY gate changed");
+  requireSameBytes(second.values, second.hidden, 0, second.hidden.sizeBytes(), "second WY gate changed");
+  // A serving plan that selected serial passes a present, empty buffer.
+  // A standalone operator instead leaves the optional unset.
+  for (const auto &workspace : {MetalBuffer{}, backend.view(scratch, 0, bytes - 1)}) {
+    auto shortRun = first;
+    shortRun.wyScratch = workspace;
+    CommandGraph fallback;
+    add(fallback, shortRun, 95);
+    require(fallback.dispatches().size() == 3 && fallback.dispatches()[1].pipelineName == "prefill_gdn_scan" &&
+                backend.memoryStats().allocatedBytes == before,
+            "an undersized WY workspace did not select the sequential scan within budget");
+  }
+}
+
 void checkDefaultScan(MetalBackend &backend) {
   constexpr GdnShape shape{16, 32, 128, 8192, 12544};
   const auto buffers = randomPrefill(backend, shape, 64);
@@ -984,6 +1097,8 @@ void timeScan(MetalBackend &backend) {
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
   checkDefaultScan(backend);
+  checkAlignedWyCaptures(backend);
+  checkPlannedWyScratch(backend);
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
     // The reference cases and the fp32 state's extents run norms of each
     // type the shape's families store; the other cases draw F32 ones.
@@ -1012,11 +1127,16 @@ void run(const std::string &metallib) {
       runCapturedStatesCase(backend, shape, format, GdnScan::Sequential);
       if (backend.capabilities().appleGpuFamily >= 10)
         runCapturedStatesCase(backend, shape, format, splash::ops::GdnScan::ChunkedWY);
-      if (backend.capabilities().appleGpuFamily >= 10 && shape.valueHeads == 32) {
+      if (backend.capabilities().appleGpuFamily >= 10) {
         for (GdnScan scan : {GdnScan::ChunkedWYCompact, GdnScan::ChunkedWYCompactR64}) {
-          for (uint32_t tokens : {63u, 64u, 97u})
-            runCase(backend, shape, tokens, true, scan, format);
-          runCapturedStatesCase(backend, shape, format, scan);
+          // Check a 31-row tail after two strided chunks on every head count.
+          // The compact prep reuses this head's W and U as padded Q and K.
+          runCase(backend, shape, 95, true, scan, format);
+          if (shape.valueHeads == 32) {
+            for (uint32_t tokens : {63u, 64u, 97u})
+              runCase(backend, shape, tokens, true, scan, format);
+            runCapturedStatesCase(backend, shape, format, scan);
+          }
         }
       }
     }

@@ -231,6 +231,7 @@ class Collected:
 class FrontendHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     methods = "GET, HEAD, POST, DELETE, OPTIONS"
+    _disconnect_poller = None
 
     def setup(self):
         self.response_started = False
@@ -784,9 +785,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def client_disconnected(self):
         # A poll object holds no descriptor: running out of descriptors
-        # must not read as a disconnect.
-        poller = select.poll()
-        poller.register(self.connection, select.POLLIN)
+        # must not read as a disconnect. Each handler owns a single
+        # connection, so its registration lasts through every event.
+        poller = self._disconnect_poller
+        if poller is None:
+            poller = select.poll()
+            poller.register(self.connection, select.POLLIN)
+            self._disconnect_poller = poller
         try:
             # The body is already consumed and every response closes the
             # connection. Drain unexpected trailing bytes so they cannot hide EOF.
@@ -871,7 +876,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 publish(projector.put(text))
             elif text := unmark(text):
                 (reasoning if field == "reasoning_content" else content).append(text)
-                publish([(field, text)])
+                if on_text is not None:
+                    on_text(field, text)
 
         while result is None:
             kind, value = self.next_event(job, on_idle)
@@ -1395,6 +1401,10 @@ def _start_failed(error):
 
 def main():
     args = parse_args()
+    # Large Qwen prompts can encode several independent spans at once.
+    # Keep the tokenizer from starting a worker on every CPU while the
+    # engine is serving other requests. Respect an explicit Rayon setting.
+    os.environ.setdefault("RAYON_NUM_THREADS", "4")
     server = None
     runtime = None
     backend = None
@@ -1502,7 +1512,9 @@ def main():
             relaunch_command=lambda first: _native_command(
                 args, model_root, first.max_context_tokens
             ),
-            engine_environment={"OSPLASHMLX_REPLY_CHECKPOINT_TOKENS": str(args.reply_checkpoint_tokens)},
+            engine_environment={
+                "OSPLASHMLX_REPLY_CHECKPOINT_TOKENS": str(args.reply_checkpoint_tokens)
+            },
             pending_limit=args.queue_size,
         )
         runtime.on_warming = warming
@@ -1522,7 +1534,7 @@ def main():
                 f"cannot load the tokenizer of {args.model}: "
                 f"{type(error).__name__}: {error}"
             ) from error
-        validate_tokenizer(tokenizer, family.chat_format)
+        required_vocabulary = validate_tokenizer(tokenizer, family.chat_format)
         thinking_end = thinking_end_tokens(
             tokenizer, args.thinking_end_text, family.chat_format
         )
@@ -1574,7 +1586,12 @@ def main():
         # The engine is authoritative for what it serves: it refuses a
         # --max-context it cannot serve.
         served = runtime.capabilities
-        check_capabilities(tokenizer, family.chat_format, served)
+        check_capabilities(
+            tokenizer,
+            family.chat_format,
+            served,
+            required_vocabulary=required_vocabulary,
+        )
         app = Frontend(
             tokenizer,
             backend,

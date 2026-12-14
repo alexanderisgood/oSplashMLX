@@ -195,6 +195,15 @@ preflight: model-selection
 	@$(PYTHON) -m pip check >/dev/null
 	@TRANSFORMERS_VERBOSITY=error $(PYTHON) -c 'import server.server'
 
+# A source start runs make for the platform and Python setup, recursively
+# for the locked Python setup, then once for the actual build. Leave the
+# native rules and their configuration checks to that last invocation.
+# Default and mixed build goals still get all the rules.
+ENVIRONMENT_GOALS := install-environment _install-environment
+ENVIRONMENT_ONLY := $(if $(filter-out platform-check $(ENVIRONMENT_GOALS),$(MAKECMDGOALS)),,\
+	$(filter $(ENVIRONMENT_GOALS),$(MAKECMDGOALS)))
+ifeq ($(strip $(ENVIRONMENT_ONLY)),)
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
@@ -481,7 +490,7 @@ $(TEST_CONFIG_TARGETS): BUILD_CONFIG := $(TEST_CONFIG_DIGEST)
 $(SANITIZER_CONFIG_TARGETS): BUILD_CONFIG := $(SANITIZER_CONFIG_DIGEST)
 $(TEST_KERNEL_CONFIG_TARGETS): BUILD_CONFIG := $(TEST_KERNEL_CONFIG)
 # Each output named with the configuration it was built with, all in one call
-# of the tool: every make parses this, the launcher's start three times.
+# of the tool for each make invocation that parses the native rules.
 config-pairs = $(foreach output,$(2),$(1)=$(output))
 STALE_CONFIG_TARGETS := $(shell $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) stale \
 	$(call config-pairs,$(CONFIG_DIGEST),$(PRODUCTION_CONFIG_TARGETS)) \
@@ -495,3 +504,5 @@ STALE_CONFIG_TARGETS := $(shell $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) stale \
 ifneq ($(strip $(STALE_CONFIG_TARGETS)),)
 $(STALE_CONFIG_TARGETS): force-build-config
 endif
+
+endif # Native rules

@@ -91,6 +91,7 @@ private:
                           gguf::Float16Weights weights);
 
   std::shared_ptr<Planned> planned_;
+  uint64_t physicalMemoryBytes_;
   bool float32Norms_ = false;
 };
 

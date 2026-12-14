@@ -1097,6 +1097,8 @@ void testShortSuffixContinuesCheckpointDraftState() {
       prompt.begin(), prompt.begin() + kPrefillCheckpointTokens + 209);
   engine.submit(request(481, shorter));
   h.runUntilIdle();
+  require(executor.plans.at(480).selectScanPerRun && executor.plans.at(481).selectScanPerRun,
+          "cold and restored prompts must both choose the scan between saved states");
   require(events.starts.back() == kPrefillCheckpointTokens &&
               executor.restoredDraft &&
               draftContextRows(executor.plans.at(481)) == 209 &&
@@ -1206,6 +1208,569 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
   require(events.starts.back() == 4064 &&
               !checkpointPlanned(4) && engine.snapshot().checkpointPublications == 0,
           "a request checkpointed within a chunk of the state it resumed from");
+}
+
+// A streamed request swaps shared pages for the donor's at command ends.
+// The restored request must do so at the same depth as the control, even
+// when its first group has one fewer chunk.
+void testMidpointStreamedGroups() {
+  for (const uint32_t length : {17039u, 19029u}) {
+    for (const bool enabled : {false, true}) {
+      GovernedHost host;
+      host.setPressure(MemoryPressure::Normal);
+      const auto config = host.connect({.prefillCheckpointTokens = 4096,
+                                        .midpointPairBytes = enabled ? 2 * State().bytes() : 0});
+      test::EngineHarness h({.pages = 2048, .engine = config, .shape = test::commandShape(8192, 3, true)});
+      std::vector<uint32_t> prompt(17039, 17);
+      h.engine.submit(h.request(1, prompt));
+      h.runUntilIdle();
+      prompt.resize(length, 17);
+      prompt[8771] = 18;
+      h.engine.submit(h.request(2, prompt));
+      h.runUntilIdle();
+      const auto start = enabled ? 8192u : 0u;
+      require(h.events.starts.back() == start && h.events.completedCount == 2 && !h.events.failedCount &&
+                  h.engine.snapshot().deduplicatedKvTokens == 8768 - start,
+              "the streamed edit did not resume and deduplicate the expected rows");
+      std::vector<uint32_t> ends;
+      auto at = start;
+      for (const auto &command : h.commands())
+        if (command.kind == WorkKind::Prefill && !command.pass && command.lanes.front() == 2)
+          ends.push_back(at += command.rows.front());
+      std::vector<uint32_t> expected = length == 17039 ? std::vector{6144u, 12288u, length}
+                                                       : std::vector{8192u, 14336u, length};
+      if (enabled) expected.erase(expected.begin());
+      require(ends == expected, "midpoint restore shifted the command that swaps the branch's shared pages");
+      prompt[8771] = 19;
+      require(h.cache.probe(prompt, {}).cachedTokens() == 8768, "the edit failed to retain its junction");
+    }
+  }
+}
+
+// An extra checkpoint can skip only the prefix the isolated streamed
+// reader would have run with full chunks from zero.
+void testIsolatedMidpointAdmission() {
+  enum class Case {
+    Eligible, Origin, NewHead, EarlierState, WarmDonor, ShortReader, PeerDuringDonor, PeerBeforeReader,
+    Paused, Resident, PausedResident, TwoChunks, ThreeChunks, DifferentInterval
+  };
+  for (const auto mode : {Case::Eligible, Case::Origin, Case::NewHead, Case::EarlierState, Case::WarmDonor,
+                          Case::ShortReader, Case::PeerDuringDonor, Case::PeerBeforeReader, Case::Paused,
+                          Case::Resident, Case::PausedResident, Case::TwoChunks, Case::ThreeChunks,
+                          Case::DifferentInterval}) {
+    GovernedHost host;
+    host.setPressure(MemoryPressure::Normal);
+    const bool resident = mode == Case::Resident || mode == Case::PausedResident;
+    const uint32_t rows = resident ? 2048u : mode == Case::TwoChunks ? 4096u : mode == Case::ThreeChunks ? 6144u : 8192u;
+    const auto config = host.connect({.prefillCheckpointTokens = mode == Case::DifferentInterval ? 3072u : 4096u,
+                                      .midpointPairBytes = 2 * State().bytes()});
+    test::EngineHarness h({.pages = 2048, .engine = config, .shape = test::commandShape(rows, 3, !resident)});
+    const auto addAncestor = [&] {
+      std::vector<uint32_t> prior(97, 17);
+      prior.back() = 19;
+      h.engine.submit(h.request(7, prior));
+      h.runUntilIdle();
+    };
+    const auto transientPeer = [&] {
+      h.engine.submit(h.request(8, std::vector<uint32_t>(65, 44)));
+      h.engine.cancel(8, h.now());
+    };
+    if (mode == Case::WarmDonor)
+      addAncestor();
+    const std::vector<uint32_t> prompt(17039, 17);
+    auto donor = h.request(1, prompt);
+    if (mode == Case::Origin)
+      donor.headTokens = 96;
+    h.engine.submit(std::move(donor));
+    if (mode == Case::PeerDuringDonor) {
+      require(h.tick() && h.engine.commandInFlight(), "missing donor command");
+      transientPeer();
+    }
+    if (mode == Case::Paused || mode == Case::PausedResident) {
+      runUntilCheckpoint(h, 1);
+      host.pause(true);
+      runUntilCheckpoint(h, 2);
+      host.pause(false);
+    }
+    h.runUntilIdle();
+    std::vector<uint32_t> edit(mode == Case::ShortReader ? 8193 : 16481, 17);
+    edit[mode == Case::ShortReader ? 8192 : 8771] = 18;
+    const bool spare = mode == Case::Eligible || mode == Case::NewHead || mode == Case::EarlierState ||
+                       mode == Case::ShortReader || mode == Case::PeerBeforeReader;
+    const bool hasAncestor = mode == Case::Origin || mode == Case::EarlierState || mode == Case::WarmDonor;
+    const uint32_t base = hasAncestor ? 96 : 0;
+    require(h.cache.probe(edit, {}, 8192u).cachedTokens() == (spare ? 8192 : base), "wrong isolated donor eligibility");
+    if (mode == Case::EarlierState)
+      addAncestor();
+    auto probe = h.cache.probe(edit, {});
+    h.cache.refresh(probe, edit, {});
+    require(probe.cachedTokens() == base && h.cache.lookup(edit, {}, &probe).resumeBoundary() == base &&
+                h.cache.probe(prompt, {}, 0u).cachedTokens() == 17024,
+            "a hidden midpoint obscured the original state or replay");
+    auto reader = h.request(2, edit);
+    if (mode == Case::Origin || mode == Case::NewHead)
+      reader.headTokens = 96;
+    h.engine.submit(std::move(reader));
+    if (mode == Case::PeerBeforeReader)
+      transientPeer();
+    h.runUntilIdle();
+    const uint32_t start = mode == Case::Eligible ? 8192 : base;
+    require(h.events.starts.back() == start && !h.events.failedCount && !h.cache.snapshot().stateCache.pinned,
+            "an ineligible reader restored the spare, or the eligible one lost it");
+    if (mode == Case::Eligible || mode == Case::Origin || mode == Case::EarlierState) {
+      std::vector<uint32_t> ends;
+      auto at = start;
+      for (const auto &command : h.commands())
+        if (command.kind == WorkKind::Prefill && !command.pass && command.lanes.front() == 2)
+          ends.push_back(at += command.rows.front());
+      const auto expected = start == 8192 ? std::vector{12288u, 16481u} : std::vector{6240u, 12384u, 16481u};
+      require(ends == expected, "an edit changed chunk origin or the donor KV swap");
+    }
+  }
+}
+
+// A 96-token replay added after the donor changes the chunk origin.
+// A short edit recomputes 8192 from it. Its next request must use that
+// new publication, even though the original spare has the same KV key.
+void testIsolatedMidpointRecapture() {
+  enum class Case { Recomputed, Pinned, Cancelled };
+  for (const auto mode : {Case::Recomputed, Case::Pinned, Case::Cancelled}) {
+    GovernedHost host;
+    host.setPressure(MemoryPressure::Normal);
+    const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = 2 * State().bytes()});
+    test::EngineHarness h({.pages = 2048, .engine = config, .shape = test::commandShape(8192, 3, true)});
+    h.engine.submit(h.request(1, std::vector<uint32_t>(17039, 17)));
+    h.runUntilIdle();
+    std::vector<uint32_t> edit(8193, 17);
+    edit.back() = 18;
+    auto pin = h.cache.lookup(edit, {}, nullptr, 8192u);
+    require(pin.resumeBoundary() == 8192 && pin.midpointPublication, "the fixture lacks the spare");
+    const auto block = pin.state->kvBlock();
+    const auto original = h.cache.checkpointState(block);
+    require(h.cache.isMidpoint(original), "the fixture promoted its midpoint early");
+    if (mode != Case::Pinned)
+      pin = {};
+    std::vector<uint32_t> prior(97, 17);
+    prior.back() = 19;
+    h.engine.submit(h.request(2, prior));
+    h.runUntilIdle();
+    require(h.cache.isMidpoint(original) && h.cache.probe(edit, {}, 8192u).cachedTokens() == 96,
+            "the earlier state did not take precedence over the spare");
+    const auto before = h.engine.snapshot();
+    h.engine.submit(h.request(3, edit));
+    require(h.tick() && h.engine.commandInFlight() && h.events.starts.back() == 96,
+            "the short edit failed to restore the earlier state");
+    if (mode == Case::Cancelled)
+      h.engine.cancel(3, h.now());
+    h.runUntilIdle();
+    pin = {};
+    const auto after = h.engine.snapshot();
+    require(!h.events.failedCount && !h.cache.snapshot().stateCache.pinned && !h.cache.snapshot().stateCache.inUse,
+            "recapture failed a reader or leaked a lease");
+    if (mode == Case::Recomputed) {
+      auto next = h.cache.lookup(edit, {}, nullptr, 0u);
+      require(next.resumeBoundary() == 8192 && !next.midpointPublication && !h.cache.currentPublication(original) &&
+                  !h.cache.checkpointState(block) && after.replayStatePublications == before.replayStatePublications + 1,
+              "a hidden midpoint was silently promoted in place of the recomputed replay");
+    } else {
+      const bool busy = mode != Case::Cancelled;
+      require(h.cache.isMidpoint(original) &&
+                  after.replayStatePublicationFailures == before.replayStatePublicationFailures + busy,
+              "a busy spare or a cancelled reader changed the source publication");
+    }
+  }
+}
+
+// Admission pins only the selected midpoint. Making room for the lane
+// can take both the rolling checkpoint and the replay point beneath it.
+void testIsolatedMidpointReclaimDuringAdmission() {
+  for (const uint32_t edit : {8192u, 8771u}) {
+    GovernedHost host;
+    host.setPressure(MemoryPressure::Normal);
+    const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = 2 * State().bytes()});
+    test::EngineHarness h({.pages = 2048, .engine = config, .shape = test::commandShape(8192, 3, true)});
+    h.model.decodeStateCaptures = false;
+    std::vector<uint32_t> prompt(17039, 17);
+    h.engine.submit(h.request(1, prompt));
+    h.runUntilIdle();
+    prompt[edit] = 18;
+    h.model.beginObserver = [&] {
+      require(h.model.lastRestoredTokens == 8192 && h.cache.snapshot().stateCache.pinned == 1 &&
+                  test::stateStep(h.cache).gave() && test::stateStep(h.cache).gave() &&
+                  h.cache.snapshot().stateCache.entries == 1,
+              "the reader did not keep its source while both deeper states were reclaimed");
+    };
+    h.engine.submit(h.request(2, prompt));
+    h.runUntilIdle();
+    std::vector<uint32_t> rows;
+    for (const auto &command : h.commands())
+      if (command.kind == WorkKind::Prefill && !command.pass && command.lanes.front() == 2)
+        rows.push_back(command.rows.front());
+    require(rows == std::vector{4096u, 4751u} && h.events.completedCount == 2 && !h.events.failedCount &&
+                !h.cache.snapshot().stateCache.pinned && !h.cache.snapshot().stateCache.inUse,
+            "admission reclaim shifted the first restored group or leaked its lease");
+    prompt[edit] = 19;
+    require(h.cache.probe(prompt, {}, 0u).cachedTokens() == edit / KvCache::pageTokens * KvCache::pageTokens,
+            "admission reclaim suppressed the ordinary junction for the next edit");
+  }
+}
+
+void testColdMidpointScheduler() {
+  constexpr uint64_t c = model::ExecutionLimits::prefillTokenBudget;
+  constexpr uint64_t pairs = (262144 - c) * c + c * (c + 1) / 2;
+  Executor work;
+  Scheduler scheduler({.limits = {.commandRows = 8192, .lanes = 2, .streamsWeights = true, .attentionPairs = pairs}},
+                      work);
+  require(scheduler.fitsColdGroups(17039) && !scheduler.fitsColdGroups(53 * c) &&
+              !scheduler.fitsColdGroups(94 * c), "the cold simulation ignored the attention bound");
+  scheduler.submit({.id = 1, .prefillTokens = 17039});
+  scheduler.resourcesReady(1, 8192);
+  scheduler.submit({.id = 2, .prefillTokens = 65});
+  scheduler.resourcesReady(2, 0);
+  const LaneShape shape{.requestId = 1, .alignColdGroup = true};
+  const PlanInputs in{.shapes = {&shape, 1}};
+  const auto other = scheduler.next(in);
+  require(other && other->items.size() == 1 && other->items.front().requestId == 2,
+          "a late short request took an unaligned part of the restored lane");
+  scheduler.cancel(2);
+  const auto own = scheduler.next(in);
+  require(own && own->items.size() == 1 && own->items.front().promptOffset == 8192 &&
+              own->items.front().tokenCount == 4096, "the first group shifted after a peer left");
+}
+
+// An exact junction merits promotion only after the first command.
+void testMidpointReaderLifetime() {
+  for (const bool cancelled : {false, true}) {
+    GovernedHost host;
+    host.setPressure(MemoryPressure::Normal);
+    const auto config = host.connect({.midpointPairBytes = 2 * State().bytes()});
+    test::EngineHarness h({.pages = 2048, .engine = config, .shape = test::commandShape(8192, 3, true)});
+    std::vector<uint32_t> edit(16289, 17);
+    h.engine.submit(h.request(1, edit));
+    h.runUntilIdle();
+    edit[8192] = 18;
+    auto pin = h.cache.lookup(edit, {}, nullptr, 8192u);
+    require(pin.resumeBoundary() == 8192 && pin.midpointPublication, "missing isolated midpoint");
+    const auto point = h.cache.checkpointState(pin.state->kvBlock());
+    pin = {};
+    h.engine.submit(h.request(2, edit));
+    require(h.tick() && h.engine.commandInFlight() && h.events.starts.back() == 8192 &&
+                h.cache.isMidpoint(point) && !h.cache.yieldIdleMidpoint(),
+            "the unproven reader promoted its source or lost it to replay");
+    if (cancelled)
+      h.engine.cancel(2, h.now());
+    h.runUntilIdle();
+    edit[8192] = 19;
+    const auto stats = h.cache.snapshot().stateCache;
+    require(!stats.pinned && !stats.inUse && !h.events.failedCount &&
+                (h.events.reasons.at(2) == EngineFinishReason::Cancelled) == cancelled &&
+                h.cache.isMidpoint(point) == cancelled && h.cache.probe(edit, {}, 8192u).cachedTokens() == 8192 &&
+                h.cache.probe(edit, {}).cachedTokens() == (cancelled ? 0u : 8192u),
+            "cancellation changed the spare or success failed to promote the junction");
+  }
+}
+
+void testMidpointReplacedUnderReader() {
+  for (const bool invalid : {false, true}) {
+    GovernedHost host;
+    host.setPressure(MemoryPressure::Normal);
+    const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = 2 * State().bytes()});
+    test::EngineHarness h({.pages = 2048, .engine = config, .shape = test::commandShape(8192, 1, true)});
+    const std::vector<uint32_t> donor(16289, 17);
+    h.engine.submit(h.request(1, donor));
+    h.runUntilIdle();
+    std::vector<uint32_t> edit(8192, 17);
+    edit.resize(10241, 19);
+    auto pin = h.cache.lookup(edit, {}, nullptr, 8192u);
+    require(pin.resumeBoundary() == 8192, "replacement fixture missed its midpoint");
+    const auto block = pin.state->kvBlock();
+    const auto original = h.cache.checkpointState(block);
+    if (invalid)
+      h.model.nonFinitePrefills.insert(2);
+    h.engine.submit(h.request(2, edit));
+    require(h.tick() && h.engine.commandInFlight() && h.events.starts.back() == 8192,
+            "the reader did not start from the old publication");
+    // Replace the invalidated copy while the old lease still holds its entry.
+    h.cache.invalidateState(block);
+    h.cache.publishCompositeState(block, std::make_shared<State>(), true);
+    pin = {};
+    const auto fresh = h.cache.checkpointState(block);
+    require(fresh && fresh.publication != original.publication && !h.cache.isMidpoint(fresh),
+            "the replacement inherited the old midpoint identity");
+    h.runUntilIdle();
+    require(h.events.failedCount == static_cast<uint32_t>(invalid) && h.cache.retireCheckpointState(original) &&
+                h.cache.checkpointState(block).publication == fresh.publication &&
+                h.cache.snapshot().stateCache.invalidations == 1 && !h.cache.snapshot().stateCache.pinned,
+            "a late reader result or stale retirement altered the new publication");
+  }
+}
+
+void testMidpointHostChange() {
+  GovernedHost host;
+  host.setPressure(MemoryPressure::Normal);
+  require(host.governor.admitsPromptMidpoint(State().bytes()), "the ample host refused the spare");
+  // Simulate another process consuming headroom after reservation. Keep
+  // system pressure normal and leave the governor's last sample untouched.
+  host.memory.setHost(host.memory.hostBytes(), MemoryPressure::Normal);
+  require(!host.governor.admitsPromptMidpoint(State().bytes()), "a stale sample admitted a spare");
+}
+
+void testRetainedPromptMidpoint() {
+  enum class Case { Ample, Small, Tier, Paused, Disabled };
+  for (const auto mode : {Case::Ample, Case::Small, Case::Tier, Case::Paused, Case::Disabled}) {
+    GovernedHost host;
+    host.setPressure(MemoryPressure::Normal);
+    const uint64_t cap = mode == Case::Disabled ? 0 : (mode == Case::Small ? 1 : 2) * State().bytes();
+    const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = cap});
+    test::HarnessOptions options{.pages = 3072, .engine = config, .shape = test::commandShape(8192, 1, true)};
+    if (mode == Case::Tier)
+      options.tier = test::TierOptions{};
+    test::EngineHarness h(std::move(options));
+    std::vector<uint32_t> prompt(32769, 17);
+    h.engine.submit(h.request(1, prompt));
+    runUntilCheckpoint(h, 2);
+    if (mode == Case::Paused)
+      host.pause(true);
+    runUntilCheckpoint(h, 3);
+    if (mode == Case::Paused)
+      host.pause(false);
+    h.runUntilIdle();
+    const bool kept = mode == Case::Ample;
+    const auto cache = h.cache.snapshot().stateCache;
+    require(cache.checkpointEntries == (kept ? 2u : 1u) && !cache.pinned &&
+                h.engine.snapshot().checkpointPublications == 4 &&
+                h.cache.lookup(prompt, {}).resumeBoundary() == 32768,
+            "midpoint retention changed the plan or displaced the replay point");
+    prompt[17011] = 18;
+    const auto rows = h.model.prefillRows;
+    h.engine.submit(h.request(2, prompt));
+    h.runUntilIdle();
+    const uint32_t hit = kept ? 16384 : 0;
+    require(h.events.starts.back() == hit && h.model.prefillRows - rows == prompt.size() - hit &&
+                h.events.completedCount == 2 && !h.events.failedCount,
+            "an edit inside the document resumed at the wrong checkpoint");
+  }
+}
+
+void testMidpointWithQueuedPeer() {
+  test::EngineHarness h({.pages = 3072, .engine = {.prefillCheckpointTokens = 4096,
+                                                  .midpointPairBytes = 2 * State().bytes()},
+                         .shape = test::commandShape(8192, 1, true)});
+  const std::vector<uint32_t> prompt(32769, 17);
+  h.engine.submit(h.request(1, prompt));
+  runUntilCheckpoint(h, 2);
+  auto peer = h.request(2, std::vector<uint32_t>(65, 18));
+  peer.priority = RequestPriority::Background;
+  h.engine.submit(std::move(peer));
+  runUntilCheckpoint(h, 3);
+  require(h.events.starts.size() == 1 && h.cache.snapshot().stateCache.checkpointEntries == 1 &&
+              h.cache.probe(prompt, {}).cachedTokens() == 20480,
+          "a queued request did not suppress midpoint retention");
+  h.runUntilIdle();
+  require(h.events.completedCount == 2 && !h.events.failedCount, "a queued peer failed");
+}
+
+void testMidpointReclaimWithPeer() {
+  GovernedHost host;
+  host.setPressure(MemoryPressure::Normal);
+  const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = 2 * State().bytes()});
+  test::EngineHarness h({.pages = 3072, .engine = config, .shape = [](Executor &shape) {
+                           test::commandShape(8192, 1, true)(shape);
+                           shape.maximumLanes = 2;
+                         }});
+  const std::vector<uint32_t> prompt(32769, 17);
+  std::vector<uint32_t> edit(16384, 17);
+  edit.resize(19457, 19);
+  auto donor = h.request(1, prompt);
+  donor.priority = RequestPriority::Background;
+  h.engine.submit(std::move(donor));
+  runUntilCheckpoint(h, 3);
+  // A probe observes both depths without refreshing either state's recency.
+  const auto intact = [&] {
+    return h.cache.probe(prompt, {}).cachedTokens() == 20480 && h.cache.probe(edit, {}, 16384u).cachedTokens() == 16384;
+  };
+  require(intact() && h.cache.snapshot().stateCache.checkpointEntries == 2, "missing midpoint fixture");
+
+  // Refuse the arriving lane's replay state once. A reclaim must give up
+  // the spare checkpoint while the donor is still in prefill.
+  host.pause(true);
+  h.model.deniedReservations = 1;
+  const std::vector<uint32_t> shortPrompt(65, 20);
+  auto peer = h.request(3, shortPrompt);
+  peer.priority = RequestPriority::Foreground;
+  h.engine.submit(std::move(peer));
+  h.runUntil([&] { return h.events.usage.contains(3); }, "the foreground lane did not finish");
+  const auto snapshot = h.engine.snapshot();
+  require(!h.events.usage.contains(1) && !h.model.suspensions && snapshot.recycledStatePublications == 1 &&
+              snapshot.resources.stateCache.checkpointEvictions == 1 && !snapshot.resources.stateCache.pinned &&
+              h.cache.probe(shortPrompt, {}).cachedTokens() == 64 && !h.cache.probe(edit, {}, 16384u).cachedTokens() &&
+              h.cache.probe(prompt, {}).cachedTokens() == 20480,
+          "pressure took the donor's recovery point before its spare midpoint");
+  host.pause(false);
+  h.runUntilIdle();
+  require(h.events.completedCount == 2 && !h.events.failedCount &&
+              !h.cache.snapshot().stateCache.inUse && h.cache.probe(prompt, {}).cachedTokens() == 32768,
+          "the donor did not finish cleanly after reclaim");
+}
+
+// Unrelated rolling states do not count against the new prompt's allowance.
+void testMidpointOnWarmSequence() {
+  for (const bool enabled : {false, true})
+    for (const uint32_t cut : {8192u, 8448u}) {
+      GovernedHost host;
+      host.setPressure(MemoryPressure::Normal);
+      const auto config = host.connect({.prefillCheckpointTokens = 4096,
+                                        .midpointPairBytes = enabled ? 2 * State().bytes() : 0});
+      test::EngineHarness h({.pages = 4096, .engine = config, .shape = test::commandShape(8192, 1, true)});
+      const auto run = [&](uint64_t id, const std::vector<uint32_t> &tokens, uint32_t expected) {
+        const auto rows = h.model.prefillRows;
+        h.engine.submit(h.request(id, tokens));
+        h.runUntilIdle();
+        require(h.events.completedCount == id && !h.events.failedCount && h.events.starts.back() == expected &&
+                    h.model.prefillRows - rows == tokens.size() - expected,
+                "the edit replayed the wrong number of rows");
+      };
+      for (uint32_t i = 0; i < 4; ++i)
+        run(i + 1, std::vector<uint32_t>(8193, 30 + i), 0);
+      require(h.cache.snapshot().stateCache.checkpointEntries == 4, "the warm fixture lost a rolling state");
+      const std::vector<uint32_t> prompt(16289, 17);
+      run(5, prompt, 0);
+      require(h.cache.snapshot().stateCache.checkpointEntries == (enabled ? 6u : 5u) &&
+                  h.cache.probe(prompt, {}).cachedTokens() == 16288,
+              "unrelated rolling points or the terminal replay state changed");
+      for (uint32_t i = 0; i < 4; ++i) {
+        std::vector<uint32_t> unrelated(8193, 30 + i);
+        unrelated[4352] = 51;
+        require(h.cache.probe(unrelated, {}).cachedTokens() == 4096, "an unrelated rolling point was displaced");
+      }
+      auto edit = prompt;
+      edit[cut] = 18;
+      require(!h.cache.probe(edit, {.images = {}, .salt = {.lo = 7}}, 8192u).cachedTokens(),
+              "a midpoint crossed the request's cache salt");
+      run(6, edit, enabled ? 8192 : 0);
+      // At 8448, a midpoint hit leaves only 256 rows to the edit. The
+      // junction the cold control would create must still be retained.
+      // A different 16K donor takes the spare slot. A proven junction
+      // keeps ordinary priority even when the first cut was page-exact.
+      run(7, std::vector<uint32_t>(16289, 55), 0);
+      edit[cut] = 19;
+      run(8, edit, cut);
+      require(h.cache.probe(prompt, {}).cachedTokens() == 16288 && !h.cache.snapshot().stateCache.pinned,
+              "a branch displaced the donor's terminal state or leaked a lease");
+    }
+}
+
+void testMidpointRotation() {
+  for (const bool promote : {false, true}) {
+    GovernedHost host;
+    host.setPressure(MemoryPressure::Normal);
+    const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = 2 * State().bytes()});
+    test::EngineHarness h({.pages = 3072, .engine = config, .shape = test::commandShape(8192, 1, true)});
+    const auto donor = [&](uint64_t id, uint32_t token) {
+      std::vector<uint32_t> prompt(16289, token);
+      h.engine.submit(h.request(id, prompt));
+      h.runUntilIdle();
+      require(h.events.completedCount == id && !h.events.failedCount, "donor did not complete");
+      prompt[8448] = 18;
+      return prompt;
+    };
+    const auto first = donor(1, 17);
+    auto pin = h.cache.lookup(first, {}, nullptr, 8192u);
+    require(pin.resumeBoundary() == 8192 && pin.state, "fixture did not pin the midpoint");
+    const auto second = donor(2, 21);
+    require(h.cache.probe(first, {}, 8192u).cachedTokens() == 8192 && !h.cache.probe(second, {}, 8192u).cachedTokens(),
+            "a pinned point was rotated out or a second spare survived");
+    const auto block = pin.state->kvBlock();
+    pin = {};
+    if (promote)
+      require(h.cache.reuseStoredState(block), "the old midpoint did not become ordinary");
+    const auto third = donor(3, 22);
+    require(h.cache.probe(third, {}, 8192u).cachedTokens() == 8192 &&
+                h.cache.probe(first, {}, 8192u).cachedTokens() == (promote ? 8192u : 0u) &&
+                h.cache.probe(std::vector<uint32_t>(16289, 17), {}).cachedTokens() == 16288 &&
+                h.cache.snapshot().stateCache.checkpointEntries == 4 && !h.cache.snapshot().stateCache.pinned,
+            "rotation retired the wrong publication or retained too many spares");
+  }
+}
+
+void testIdleMidpointGoesBeforeAnOlderCheckpoint() {
+  GovernedHost host;
+  host.setPressure(MemoryPressure::Normal);
+  const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = 2 * State().bytes()});
+  test::EngineHarness h({.pages = 2048, .engine = config, .shape = test::commandShape(8192, 1, true)});
+  h.model.decodeStateCaptures = false;
+  h.engine.submit(h.request(1, std::vector<uint32_t>(8193, 11)));
+  h.runUntilIdle();
+  h.engine.submit(h.request(2, std::vector<uint32_t>(16289, 17)));
+  h.runUntilIdle();
+  const std::vector<uint32_t> spare(8193, 17);
+  const auto need = test::query({.cls = ClaimClass::InService}, {.stateBuffers = 1});
+  const auto first = h.cache.peek(need, nullptr);
+  require(first && h.cache.snapshot().stateCache.checkpointEntries == 3, "expected three disposable points");
+  const auto second = h.cache.peek(need, &*first);
+  require(second && first->key != second->key, "the walk returned the spare twice");
+  {
+    auto pin = h.cache.lookup(spare, {}, nullptr, 8192u);
+    const auto pinned = h.cache.peek(need, nullptr);
+    require(pin.resumeBoundary() == 8192 && pinned && pinned->key == second->key && !h.cache.yieldIdleMidpoint(),
+            "the walk skipped an older checkpoint after the spare or reclaimed a pin");
+  }
+  const auto probe = h.cache.probe(spare, {}, 8192u);
+  h.cache.setWantedChains({probe.restoredChain()});
+  require(!h.cache.yieldIdleMidpoint(), "direct reuse stole a queued reader's state");
+  h.cache.setWantedChains({});
+  require(test::stateStep(h.cache).gave() && !h.cache.probe(spare, {}, 8192u).cachedTokens() &&
+              h.cache.probe(std::vector<uint32_t>(4097, 11), {}).cachedTokens() == 4096 &&
+              h.cache.probe(std::vector<uint32_t>(12289, 17), {}).cachedTokens() == 12288,
+          "a newer spare displaced a rolling checkpoint under pressure");
+}
+
+// With 32,769 rows replay runs in its own command. With 32,737 rows
+// it shares the last command with the checkpoint at 28,672.
+void testMidpointYieldsToReplayCapture() {
+  for (const bool grouped : {false, true})
+    for (const bool pinned : {false, true}) {
+      GovernedHost host;
+      host.setPressure(MemoryPressure::Normal);
+      const auto config = host.connect({.prefillCheckpointTokens = 4096, .midpointPairBytes = 2 * State().bytes()});
+      test::EngineHarness h({.pages = 2048, .engine = config,
+                             .shape = test::commandShape(8192, 1, true)});
+      h.model.decodeStateCaptures = false;
+      const std::vector<uint32_t> prompt(grouped ? 32737 : 32769, 17);
+      constexpr uint32_t spare = 16384;
+      constexpr uint32_t latest = 28672;
+      const auto cached = [&](uint32_t end) {
+        return h.cache.probe(std::vector<uint32_t>(end + 1, 17), {}, end).cachedTokens();
+      };
+      h.engine.submit(h.request(1, prompt));
+      runUntilCheckpoint(h, grouped ? 3 : 4);
+      require(cached(spare) == spare && cached(latest) == (grouped ? 24576u : latest),
+              "the donor did not reach the command before its last checkpoint or replay");
+      CacheLookup pin;
+      if (pinned)
+        pin = h.cache.lookup(std::vector<uint32_t>(spare + 1, 17), {}, nullptr, spare);
+      // The grouped command can reserve its 28672 capture. The replay
+      // state in either case needs a state the cache lets go of.
+      bool oneFree = grouped;
+      *h.model.evictedStateBytes = 0;
+      h.model.reservationRoom = [&] {
+        if (std::exchange(oneFree, false))
+          return true;
+        if (*h.model.evictedStateBytes < State().bytes())
+          return false;
+        *h.model.evictedStateBytes -= State().bytes();
+        return true;
+      };
+      h.runUntilIdle();
+      require(h.events.completedCount == 1 && !h.events.failedCount && !h.engine.snapshot().replayStatePublicationFailures &&
+                  h.cache.probe(prompt, {}).cachedTokens() == prompt.size() - 1 &&
+                  cached(spare) == (pinned ? spare : 0u) &&
+                  cached(latest) == (pinned ? (grouped ? 24576u : spare) : latest),
+              "a refused replay capture spent a rolling state before an idle spare or took a pin");
+      pin = {};
+      require(!h.cache.snapshot().stateCache.pinned && !h.cache.snapshot().stateCache.inUse,
+              "a replay fallback leaked its lease or use");
+    }
 }
 
 void testDurableReplyCheckpoints() {
@@ -1345,6 +1910,21 @@ void testReplyCheckpointPromotionResumesAfterPressure() {
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testMidpointStreamedGroups", testMidpointStreamedGroups},
+      {"testIsolatedMidpointAdmission", testIsolatedMidpointAdmission},
+      {"testIsolatedMidpointRecapture", testIsolatedMidpointRecapture},
+      {"testIsolatedMidpointReclaimDuringAdmission", testIsolatedMidpointReclaimDuringAdmission},
+      {"testColdMidpointScheduler", testColdMidpointScheduler},
+      {"testMidpointReaderLifetime", testMidpointReaderLifetime},
+      {"testMidpointReplacedUnderReader", testMidpointReplacedUnderReader},
+      {"testMidpointHostChange", testMidpointHostChange},
+      {"testRetainedPromptMidpoint", testRetainedPromptMidpoint},
+      {"testMidpointWithQueuedPeer", testMidpointWithQueuedPeer},
+      {"testMidpointReclaimWithPeer", testMidpointReclaimWithPeer},
+      {"testMidpointOnWarmSequence", testMidpointOnWarmSequence},
+      {"testMidpointRotation", testMidpointRotation},
+      {"testIdleMidpointGoesBeforeAnOlderCheckpoint", testIdleMidpointGoesBeforeAnOlderCheckpoint},
+      {"testMidpointYieldsToReplayCapture", testMidpointYieldsToReplayCapture},
       {"testDurableReplyCheckpoints", testDurableReplyCheckpoints},
       {"testThinkingCloseReplyCheckpoint", testThinkingCloseReplyCheckpoint},
       {"testDurableReplyStatesUnderPressure", testDurableReplyStatesUnderPressure},

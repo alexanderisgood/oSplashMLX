@@ -5,10 +5,12 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace splash::model {
 namespace {
@@ -55,10 +57,20 @@ struct WeightSource::Impl {
       throw std::runtime_error("weight source is not a regular file: " + path.string());
     }
   }
-  ~Impl() { close(file); }
+  // A dup would share the original's uncached open. Resolve the current
+  // name once and avoid blocking on a FIFO substituted before open.
+  explicit Impl(const WeightSource &source) : path(source.path()), dataOffset(source.dataOffset()) {
+    char resolved[PATH_MAX];
+    if (fcntl(source.descriptor(), F_GETPATH, resolved) >= 0)
+      file = open(resolved, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW_ANY);
+  }
+  ~Impl() {
+    if (file >= 0) close(file);
+  }
 };
 
 WeightSource::WeightSource(const std::filesystem::path &path) : impl_(std::make_unique<Impl>(path)) {}
+WeightSource::WeightSource(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 WeightSource::~WeightSource() = default;
 const std::filesystem::path &WeightSource::path() const noexcept { return impl_->path; }
 int WeightSource::descriptor() const noexcept { return impl_->file; }
@@ -67,6 +79,13 @@ std::array<int64_t, 5> WeightSource::identity() const noexcept {
   const struct stat &opened = impl_->state;
   return {int64_t(opened.st_dev), int64_t(opened.st_ino), int64_t(opened.st_size), opened.st_mtimespec.tv_sec,
           opened.st_mtimespec.tv_nsec};
+}
+std::unique_ptr<const WeightSource> WeightSource::openCachedForRandomReads() const {
+  auto opened = std::make_unique<Impl>(*this);
+  if (opened->file < 0 || fstat(opened->file, &opened->state) || !S_ISREG(opened->state.st_mode)) return {};
+  std::unique_ptr<const WeightSource> reader(new WeightSource(std::move(opened)));
+  if (reader->identity() != identity() || fcntl(reader->descriptor(), F_RDAHEAD, 0) < 0) return {};
+  return reader;
 }
 void WeightSource::setDataOffset(uint64_t offset) {
   if (offset > bytes()) throw std::runtime_error("weight source data starts past its end: " + impl_->path.string());

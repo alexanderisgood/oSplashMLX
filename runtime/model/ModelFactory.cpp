@@ -186,7 +186,7 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
   return "verify budget step costs models " + model.manifestFingerprintSha256 + " kv " +
          std::string(kv::formatName(kvPages.layout().format)) + " state " +
          std::string(ops::formatName(stateStorage.layout().target.format)) + " int8 activations " +
-         std::to_string(operators.linear().int8Activations() == ops::Int8Activations::On) + " experts " +
+         std::to_string(operators.linear().int8Activations() != ops::Int8Activations::Off) + " experts " +
          std::to_string(experts.capBytes) + " floor " + std::to_string(experts.floorBytes) + " table " +
          std::to_string(table ? table->committedBytes() : 0) + " device " + backend.capabilities().deviceName +
          " macos " + kernel("kern.osproductversion") + " " + kernel("kern.osversion") + " build " +

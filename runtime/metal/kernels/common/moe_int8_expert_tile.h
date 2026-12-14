@@ -22,12 +22,26 @@ inline MoeTileDescriptor int8_strip(MoeTileDescriptor tile, uint columns, thread
 template <class Store>
 inline void expert_project(device const char *codes, device const float2 *scales, MoeTileDescriptor tile,
                            constant MoeInt8ExpertParams &p, MoeGgufSegment s, uint column, uint out_stride, ushort lane,
-                           float scale, Store store) {
+                           float scale, Store store, device const uint *grouped_routes = nullptr) {
+  // One lane per row of the 32-row strip resolves the token once. In the
+  // down pass the intermediate already has one contiguous row per route.
+  const uint first = grouped_routes ? 0 : tile.first_row;
+  const uint stride = grouped_routes ? p.rows : p.routes;
+  const uint source = grouped_routes ? grouped_routes[tile.first_row + min(uint(lane), tile.rows - 1)] / p.routes_per_row : 0;
+  const auto input_row = [&](int row) {
+    return grouped_routes ? int(simd_shuffle(source, ushort(row))) : row;
+  };
+  const auto strip = [&](auto format, auto fragments) {
+    prefill_int8_project<decltype(format)::value, decltype(fragments)::value>(
+        codes + ulong(first) * p.input_size, scales + first, s.w0, s.w1, s.meta, store,
+        {p.input_size, tile.rows, stride, out_stride, 0, p.input_size}, uint2(column / 2, 0),
+        lane, ushort(column % 2), scale, input_row);
+  };
+  // All lanes see the same live count. Keep the 32-row route descriptor and skip the unused
+  // activation loads, integer products and affine fold in strips ending in their first fragment.
   const auto project = [&](auto format) {
-    prefill_int8_project<decltype(format)::value>(
-        codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1, s.meta, store,
-        {p.input_size, tile.rows, p.routes, out_stride, 0, p.input_size}, uint2(column / 2, 0),
-        lane, ushort(column % 2), scale);
+    if (tile.rows <= uint(kInt8FragM)) return strip(format, integral_constant<int, 1>{});
+    return strip(format, integral_constant<int, kInt8RowFrags>{});
   };
   switch (s.format) {
     case GGUF_FMT_AF4G64: return project(integral_constant<uint, GGUF_FMT_AF4G64>{});

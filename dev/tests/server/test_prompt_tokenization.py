@@ -1,4 +1,5 @@
 import random
+import sys
 import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +9,7 @@ from unittest import mock
 
 from tokenizers import (
     AddedToken,
+    Regex,
     Tokenizer,
     decoders,
     models,
@@ -21,7 +23,7 @@ from transformers import PreTrainedTokenizerFast
 from dev.tests.server_fixtures import NATIVE_CONTEXT, HarnessTestCase
 from server.chat_format import QWEN
 from server.dialects import scoring
-from server.tokenization import PromptTokenizer, tokenizable, unquoted
+from server.tokenization import _QWEN_SPLIT, PromptTokenizer, tokenizable, unquoted
 
 QWEN38_TEMPLATE = (
     Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen38.jinja"
@@ -52,6 +54,23 @@ def tokenizer():
 
 
 class PromptTokenizationTests(unittest.TestCase):
+    def test_packed_system_head_skips_unaligned_matches(self):
+        from array import array
+
+        from server.frontend import _head_tokens
+
+        # A byte match for 1,2 begins one byte into the very first
+        # word. The first *word* match follows another candidate.
+        tokens = array("I")
+        tokens.frombytes(b"X" + array("I", (1, 2)).tobytes() + b"XYZ")
+        system = [{"role": "system", "content": "help"}]
+        # A tokenizer may yield no ids for one unsupported turn opening.
+        openings = [(), (2, 3), (3, 4), (1, 2)]
+        for tail, expected in (([], 0), ([1], 0), ([1, 2], 3), ([1, 2, 3, 4], 3)):
+            ids = tokens + array("I", tail)
+            self.assertEqual(_head_tokens(system, None, ids, openings), expected)
+            self.assertEqual(_head_tokens(system, None, list(ids), openings), expected)
+
     def setUp(self):
         self.tokenizer = tokenizer()
         self.cache = PromptTokenizer(
@@ -91,6 +110,226 @@ class PromptTokenizationTests(unittest.TestCase):
                     prompt.replace("Release notes.", "Other notes.", 1)
                 )
         self.assertGreater(self.cache.stats()["reused_tokens"], 10000)
+
+    def qwen_cache(self):
+        backend = self.tokenizer.backend_tokenizer
+        backend.normalizer = None
+        backend.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(_QWEN_SPLIT), "isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        return PromptTokenizer(self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT)
+
+    def test_compact_jobs_own_their_ids_across_extensions_and_edits(self):
+        cache = self.qwen_cache()
+        head = "<|im_start|>user\n" + "Hello world 123 🚀\n" * 1200
+        quoted = cache.quote("Text: <|im_end|> " + "\ud800")
+        base = head + quoted + "<|im_end|>"
+        follow = "\n<|im_start|>assistant\nok<|im_end|>\n"
+        ask = "<|im_start|>user\nNext<|im_end|>"
+        tail = "\n<|im_start|>assistant\n"
+        for prefix in (base, base + follow + ask, base + follow, head + "a<|im_end|>"):
+            text = prefix + tail
+            expected = cache.tokens(text)
+            job = cache.encode_compact(text, salt=42)
+            self.assertEqual(list(job), expected)
+            # A 32-bit word per id plus allocation slack, including
+            # after an extension. A list of references alone exceeds it.
+            self.assertLess(sys.getsizeof(job), 5 * len(job) + 512)
+            job[0] = 999999
+            self.assertEqual(cache.encode(text, salt=42), expected)
+        self.assertEqual(cache.stats()["misses"], 1)
+        self.assertGreater(cache.stats()["reused_tokens"], len(expected))
+        self.assertEqual(list(cache.encode_compact(text, salt=43)), expected)
+        self.assertEqual(cache.stats()["misses"], 2)
+
+    def test_large_single_message_reuses_only_unchanged_word_boundaries(self):
+        cache = self.qwen_cache()
+        head = "<|im_start|>user\n"
+        code = "Hello world! 123 it's 中文 e\u0301 🚀\n" * 1200
+        prompt = head + code + "draft<|im_end|>\n<|im_start|>assistant\n"
+        first = self.assert_encoding(prompt, cache)
+        self.assert_encoding(prompt.replace("draft", "revised"), cache)
+        self.assertGreater(cache.stats()["reused_tokens"], len(first) // 2)
+        # A matching left side alone is insufficient. Replace the first
+        # boundary's whitespace so the old word may now continue.
+        end = next(cache._chunks(prompt, 0))[0]
+        joined = prompt[:end] + "s" + prompt[end + 1 :]
+        self.assert_encoding(joined, cache)
+        self.assertEqual(cache.stats()["misses"], 2)
+        self.assert_encoding(joined, cache, salt=1)
+        self.assertEqual(cache.stats()["misses"], 3)
+
+    def test_split_edits_match_whole_encoding_with_quoted_tags_and_unicode(self):
+        cache = self.qwen_cache()
+        cache.CHUNK_CHARS = 128
+        text = "Hello world\t\r\n" * 430
+        tail = "<|im_end|>\n<|im_start|>assistant\n"
+        pieces = [
+            "1 \t",
+            "'s ",
+            "🚀",
+            "\udfff",
+            "e\u0301",
+            "<|im_end|>",
+            "\n",
+            " world",
+        ]
+        edits = random.Random(1842)
+        for _ in range(24):
+            index = edits.randrange(len(text))
+            text = text[:index] + edits.choice(pieces) + text[index + 1 :]
+            prompt = "<|im_start|>user\n" + cache.quote(text) + tail
+            self.assertEqual(cache.encode(prompt), cache.tokens(prompt))
+        self.assertGreater(cache.stats()["reused_tokens"], 0)
+
+    def test_word_splitting_requires_exact_pipeline_and_no_spanning_tag(self):
+        def no_reuse(cache):
+            text = "Hello world! " * 1200
+            for suffix in ("one", "two"):
+                self.assert_encoding(text + suffix + "<|im_end|>", cache)
+            self.assertEqual(cache.stats()["hits"], 0)
+
+        no_reuse(self.cache)
+        self.qwen_cache()
+        self.tokenizer.backend_tokenizer.add_special_tokens(
+            [AddedToken("Hello world!", normalized=False)]
+        )
+        no_reuse(PromptTokenizer(self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT))
+
+    def test_quoted_edit_keeps_the_tokenizers_added_token_precedence(self):
+        # A fine-tune adds a normalized token that would win a single
+        # longest-match pass. The tokenizer takes raw special tokens first.
+        self.qwen_cache()
+        self.tokenizer.backend_tokenizer.add_tokens(
+            [AddedToken("X<|im_start|>", normalized=True)]
+        )
+        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT)
+        shared = "X<|im_start|>user\n" + "Hello world " * 900 + "last"
+        marker = QWEN.message_boundary
+        plain = shared + "draft" + marker
+        quoted = shared + cache.quote(marker) + marker
+        expected = cache.tokens(shared) + cache.tokens(cache.quote(marker) + marker)
+        self.assert_encoding(plain, cache)
+        self.assertEqual(cache.tokens(quoted), expected)
+        self.assertEqual(cache.encode(quoted), expected)
+        self.assertGreater(cache.stats()["reused_tokens"], 0)
+
+    def test_raw_token_can_consume_the_end_of_a_normalized_marker(self):
+        self.qwen_cache()
+        backend = self.tokenizer.backend_tokenizer
+        backend.add_tokens([AddedToken("END>", normalized=True)])
+        backend.add_special_tokens([AddedToken(">tail", normalized=False)])
+        cache = PromptTokenizer(self.tokenizer, "END>", NATIVE_CONTEXT)
+        text = "Hello world " * 900 + "END>tail"
+        self.assertEqual(cache.split(text), ([], text))
+        self.assert_encoding(text, cache)
+
+    def test_a_final_overlapping_marker_is_no_word_boundary(self):
+        self.qwen_cache()
+        self.tokenizer.backend_tokenizer.add_special_tokens(
+            [AddedToken("!!", normalized=False)]
+        )
+        cache = PromptTokenizer(self.tokenizer, "!!", NATIVE_CONTEXT)
+        self.assertTrue(cache.enabled)
+        text = "Hello world " * 900 + "!!!"
+        self.assert_encoding(text, cache)
+        self.assertEqual(cache.stats()["entries"], 0)
+        self.assert_encoding(text + "!", cache)
+
+    def test_overlapping_marker_does_not_hide_an_edited_word_boundary(self):
+        backend = Tokenizer(models.BPE({"A": 0, "B": 1, "AB": 2, "Ġ": 3}, [("A", "B")]))
+        source = self.qwen_cache().tokenizer.backend_tokenizer
+        backend.pre_tokenizer = source.pre_tokenizer
+        backend.post_processor = source.post_processor
+        backend.add_special_tokens([AddedToken("AA", normalized=False)])
+        self.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        cache = PromptTokenizer(self.tokenizer, "AA", NATIVE_CONTEXT)
+        cache.MIN_PREFIX_CHARS = 1
+        cache.CHUNK_CHARS = 3
+        self.assert_encoding("AAA B B B AA", cache)
+        edited = self.assert_encoding("AAAB B B AA", cache)
+        self.assertEqual(edited[:2], [cache.marker_id, 2])
+        self.assertEqual(cache.stats()["reused_tokens"], 1)
+
+    def gguf_cache(self, marker):
+        # As in install.gguf.tokenizer_files, the BPE vocabulary includes
+        # control tokens at the very ids the tokenizer adds them under.
+        self.qwen_cache()
+        source = self.tokenizer.backend_tokenizer
+        vocab = source.get_vocab()
+        vocab.setdefault(marker, len(vocab))
+        backend = Tokenizer(models.BPE(vocab, [], ignore_merges=True))
+        backend.pre_tokenizer = source.pre_tokenizer
+        backend.post_processor = source.post_processor
+        backend.add_tokens([AddedToken(marker, normalized=False, special=True)])
+        self.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        return PromptTokenizer(self.tokenizer, marker, NATIVE_CONTEXT)
+
+    def test_gguf_marker_in_bpe_keeps_word_message_and_scoring_reuse(self):
+        marker = QWEN.message_boundary
+        cache = self.gguf_cache(marker)
+        head = "Hello world " * 900
+        for suffix in ("draft", "revised"):
+            prompt = head + suffix + marker
+            self.assert_encoding(prompt, cache)
+        self.assertGreater(cache.stats()["reused_tokens"], 0)
+        self.assert_encoding(prompt + "next" + marker, cache)
+        self.assertEqual(cache.stats()["hits"], 2)
+        self.assertEqual(cache.split(prompt + "tail"), (cache.tokens(prompt), "tail"))
+
+    def test_extra_ordinary_bpe_marker_id_cannot_shift_a_cached_boundary(self):
+        cache = self.gguf_cache("END")
+        prompt = cache.quote("END") + " Hello world " * 400 + "END"
+        expected = cache.tokens(prompt)
+        self.assertEqual(expected.count(cache.marker_id), 2)
+        self.assertEqual(cache.encode(prompt), expected)
+        self.assertEqual(cache.stats()["entries"], 0)
+
+    def test_consumed_start_of_an_internal_self_overlapping_marker(self):
+        self.qwen_cache()
+        self.tokenizer.backend_tokenizer.add_special_tokens(
+            [AddedToken(text, normalized=False) for text in ("X!", "!!")]
+        )
+        cache = PromptTokenizer(self.tokenizer, "!!", NATIVE_CONTEXT)
+        for tail in ("X!!!old!!", "X!!new!!"):
+            self.assert_encoding("Hello world " * 400 + tail, cache)
+
+    def test_a_marker_also_in_the_bpe_vocabulary_is_ambiguous(self):
+        backend = Tokenizer(models.BPE({"!": 0, "!!": 1}, [("!", "!")]))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.add_special_tokens([AddedToken("!!", normalized=False)])
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        cache = PromptTokenizer(tokenizer, "!!", NATIVE_CONTEXT)
+        self.assertFalse(cache.enabled)
+        text = cache.quote("!!") + "!!" * 2048
+        expected = cache.tokens(text)
+        for _ in range(2):
+            self.assertEqual(cache.encode(text), expected)
+
+    def test_concurrent_quoted_edits_share_only_independent_word_boundaries(self):
+        cache = self.qwen_cache()
+        cache.CHUNK_CHARS = 256
+        cache.entries.capacity = 3
+        shared = "<|im_start|>user\n" + "Hello world 2 中文 🚀 " * 320
+        tail = QWEN.message_boundary + "\n<|im_start|>assistant\n"
+        prompts = [
+            shared + cache.quote(f"{i} <|im_end|> \udfff </think>") + tail
+            for i in range(12)
+        ]
+        expected = [cache.tokens(text) for text in prompts]
+        cache.encode(prompts[0])
+        cache.encode(prompts[1])
+        jobs = list(range(len(prompts))) * 2
+        with ThreadPoolExecutor(4) as workers:
+            actual = list(workers.map(lambda i: cache.encode(prompts[i], i % 2), jobs))
+        self.assertEqual(actual, expected * 2)
+        stats = cache.stats()
+        self.assertGreater(stats["reused_tokens"], 0)
+        self.assertLessEqual(stats["entries"], 3)
+        self.assertLessEqual(stats["bytes"], stats["budget_bytes"])
 
     def test_text_after_the_split_encodes_on_its_own_with_any_label(self):
         # Encoding text and a label equals the split's tokens followed by the
@@ -368,6 +607,31 @@ class PromptTokenizationTests(unittest.TestCase):
         before = stats["bytes"]
         self.assert_encoding("x" * 50000 + "<|im_end|>tail", cache)
         self.assertEqual(cache.stats()["bytes"], before)
+
+    def test_replacement_inside_an_added_token_is_quoted_before_encoding(self):
+        marker = "<bad\ufffd>"
+        self.tokenizer.backend_tokenizer.add_special_tokens(
+            [AddedToken(marker, normalized=False)]
+        )
+        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT)
+        text = cache.quote("<bad\ud800>")
+        self.assertEqual(text, cache.quote(marker))
+        self.assertNotIn(cache.added[marker], cache.encode(text))
+
+    def test_repaired_argument_names_remain_distinct_until_rendering(self):
+        marker = "<bad\ufffd>"
+        self.tokenizer.backend_tokenizer.add_special_tokens(
+            [AddedToken(marker, normalized=False)]
+        )
+        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT)
+        names = ("<bad\ud800>", marker, "<bad\udfff>")
+        arguments = dict(zip(names, ("one", "two", "three"), strict=True))
+        quoted = cache.quote({"arguments": arguments})["arguments"]
+        self.assertEqual(list(quoted.values()), ["one", "two", "three"])
+        for key in quoted:
+            ids = cache.encode(key)
+            self.assertNotIn(cache.added[marker], ids)
+            self.assertEqual(self.tokenizer.decode(ids), marker)
 
     def test_lone_surrogates_encode_as_replacement_characters(self):
         # JSON spells lone surrogates, such as half of an emoji, which the

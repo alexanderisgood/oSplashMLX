@@ -20,6 +20,7 @@ from server import backend as backend_api
 from server import chat_messages
 from server import output as model_output
 from server.chat_format import (
+    INKLING2_JSON,
     QWEN,
     QWEN_XML,
     THINK_END,
@@ -729,6 +730,111 @@ class PartialToolOutputTests(unittest.TestCase):
             [call["function"]["arguments"] for call in expected[1]],
             ['{"city":"Paris"}'],
         )
+
+    def test_held_suffix_is_longest_proper_prefix_even_for_overlapping_tags(self):
+        for tags in (("ab", "abc", "b", "bc"), ("x",), QWEN_XML.value_ends):
+            for tag in tags:
+                for length in range(len(tag) + 1):
+                    text = "prefix 🚀" + tag[:length]
+                    held = max(
+                        (
+                            other[:i]
+                            for other in tags
+                            for i in range(1, len(other))
+                            if text.endswith(other[:i])
+                        ),
+                        key=len,
+                        default="",
+                    )
+                    ready, pending = model_output.hold_partial(text, *tags)
+                    self.assertEqual((ready + pending, pending), (text, held))
+
+    def test_rejected_call_preserves_only_its_own_original_text(self):
+        # An unreadable argument makes a held call text, exactly as written.
+        # Its closing tag may arrive with the opening of a second call.
+        rejected = weather_call("中文\n🚀\udfff")
+        text = "before" + rejected + PARIS + "after"
+        for size in (1, 4, 17, len(text)):
+            content, calls, events = project(text, weather_policy(), size=size)
+            self.assertEqual(content, "before" + rejected + "after")
+            self.assertEqual(streamed_text(events), content)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(streamed_arguments(events), '{"city":"Paris"}')
+
+    def test_streaming_large_call_does_not_retain_a_raw_copy(self):
+        projector = model_output.StreamingToolCallProjector(
+            weather_policy(), "stream", syntax=QWEN_XML, streaming=True
+        )
+        value = "def edit():\n    return '🚀'\n" * 1024
+        text = weather_call(value)
+        events = []
+        for offset in range(0, len(text), 5):
+            events += projector.put(text[offset : offset + 5])
+            if projector.call_streams:
+                self.assertIsNone(projector.raw_call)
+        content, calls, tail = projector.finish(False)
+        self.assertEqual(content, "")
+        arguments = streamed_arguments(events + tail)
+        self.assertEqual(calls[0]["function"]["arguments"], arguments)
+        self.assertEqual(json.loads(arguments), {"city": value})
+
+    def test_argument_events_preserve_fragment_boundaries_and_escapes(self):
+        projector = model_output.StreamingToolCallProjector(
+            weather_policy(), "edit", syntax=QWEN_XML, streaming=True
+        )
+        head, tail = weather_call("#VALUE#").split("#VALUE#")
+        events = projector.put(head + "first")
+        limit = model_output.TOOL_ARGUMENT_DELTA_CHARS
+        for piece in ("plain", 'a"b\\', "\x00\x85\u2028\u2029🚀", "x" * (limit + 1)):
+            sent = projector.put(piece)
+            events.extend(sent)
+            escaped = (
+                json.dumps(piece, ensure_ascii=False)[1:-1]
+                .replace("\x85", "\\u0085")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+            )
+            self.assertEqual(
+                [event["function"]["arguments"] for kind, event in sent],
+                [escaped[i : i + limit] for i in range(0, len(escaped), limit)],
+            )
+        events.extend(projector.put(tail))
+        _, calls, owed = projector.finish(False)
+        self.assertEqual(
+            streamed_arguments(events + owed), calls[0]["function"]["arguments"]
+        )
+
+    def test_long_padding_preserves_events_and_bounds_pending(self):
+        syntax = INKLING2_JSON
+        body = syntax.call_open + "weather" + syntax.name_close
+        args = body + syntax.json_prefix("weather")
+        closed = PARIS.removesuffix("\n" + TOOL_CALL_CLOSE)
+        gap = " \r\n\t" * 1024
+        for layout, head, tail in (
+            (QWEN_XML, "", '{"ok":true}'),
+            (QWEN_XML, closed, TOOL_CALL_CLOSE + "next"),
+            (QWEN_XML, closed, "\u00a0next"),
+            (syntax, args, "{}}" + syntax.call_close),
+            (syntax, args + "{}", "}" + syntax.call_close),
+            (syntax, args + "{}}", syntax.call_close),
+        ):
+            for suffix, cut in ((tail, False), ("", False), ("", True)):
+                whole, split = (
+                    model_output.StreamingToolCallProjector(
+                        weather_policy(),
+                        "padding",
+                        syntax=layout,
+                        structured=not head,
+                        streaming=True,
+                    )
+                    for _ in range(2)
+                )
+                self.assertEqual(whole.put(head), split.put(head))
+                for offset in range(0, len(gap), 4):
+                    self.assertEqual(split.put(gap[offset : offset + 4]), [])
+                    self.assertLessEqual(len(split.pending), 128)
+                self.assertEqual(whole.put(gap + suffix), split.put(suffix))
+                self.assertEqual(whole.finish(cut), split.finish(cut))
 
     def test_typed_parameter_value_keeps_pending_bounded(self):
         # A JSON value held whole until its close would be rescanned and

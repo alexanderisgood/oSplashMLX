@@ -1118,6 +1118,107 @@ void checkPipelineOrder() {
   check(events.empty(), "no chunk, no command");
 }
 
+// Three chunks with independent file offsets for the stored affine
+// planes. Mark both sides of each seam and compare with the CPU packer.
+// Removing the very last input byte must fail even when the kernel saw
+// complete pages on the preceding chunk.
+void checkPagedAffine(MetalBackend &backend, const std::filesystem::path &directory,
+                      Fmt f, uint32_t K, uint64_t skip, uint32_t tail) {
+  constexpr uint32_t page = 16384, tile = QUANT_TILE_ROWS, gap = 58;
+  const uint32_t bits = quant_affine_bits(f), groups = K / kQuantFormats[f].block_elements;
+  const uint32_t codesPerRow = K * bits / 8, coeffsPerRow = groups * 2;
+  const uint32_t tileBytes = rowBytes(f, K) * tile;
+  const uint32_t fullTiles = model::kGgufRepackStagingBytes / tileBytes;
+  const uint32_t chunk = (fullTiles * tileBytes - 6 * page) / tileBytes * tile;
+  const uint32_t rows = (2 * fullTiles + 8) * tile;
+  // A single 2–10 MiB projection borrows slack from the larger one.
+  // Mark its ends as well as the two tiles across the larger one's seam.
+  const uint32_t sliceRows = 96 * tile, sliceFirst = chunk - sliceRows / 2;
+  const uint64_t total = rows + skip, coeffBytes = total * coeffsPerRow, codeOffset = 2 * coeffBytes + gap;
+  const uint64_t prefix = 2 * page - tail - (codeOffset + skip * codesPerRow) % page;
+  const auto path = directory / "paged-affine";
+  std::vector<std::pair<uint32_t, Packed>> tiles;
+  {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    std::mt19937 rng(1138);
+    for (uint32_t first : {0U, sliceFirst, chunk - tile, chunk, sliceFirst + sliceRows - tile,
+                           2 * chunk - tile, 2 * chunk, rows - tile}) {
+      const auto mark = [&](uint64_t offset, uint32_t stride) {
+        std::vector<uint8_t> bytes(tile * stride);
+        for (auto &value : bytes) value = uint8_t(rng());
+        file.seekp(std::streamoff(prefix + offset + (first + skip) * stride));
+        file.write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+        splash::test::require(bool(file), "cannot write affine tile");
+        return bytes;
+      };
+      const auto codes = mark(codeOffset, codesPerRow), scales = mark(0, coeffsPerRow),
+                 biases = mark(coeffBytes + gap, coeffsPerRow);
+      const auto native = mlxNative(f, tile, K, codes, scales, biases);
+      tiles.emplace_back(first, repack(f, native, tile, K, nullptr));
+    }
+  }
+  model::WeightSource file(path);
+  file.setDataOffset(prefix);
+  const model::SourceTensor scales{&file, "BF16", {total, groups}, 0, coeffBytes};
+  const model::SourceTensor biases{&file, "BF16", {total, groups}, coeffBytes + gap, coeffBytes};
+  const model::SourceTensor codes{&file, "U32", {total, K * bits / 32}, codeOffset, total * codesPerRow};
+  model::gguf::TensorRows source{"m", kQuantFormats[f].ggml_type, 0, rows, rowBytes(f, K), {}, &file,
+                                {&codes, &scales, &biases}};
+  source.first = skip;
+  model::gguf::ImageBuilder builder("expert.bin", 0, 0);
+  auto whole = builder.planes(f, rows, K, "m");
+  whole.sources.push_back(source);
+  builder.repack(whole);
+  auto part = builder.planes(f, sliceRows, K, "slice");
+  source.first += sliceFirst;
+  source.rows = sliceRows;
+  part.sources.push_back(source);
+  builder.repack(part);
+  auto plan = builder.finish();
+  const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "expert");
+  backend.restartPeaks();
+  const auto before = backend.memoryStats().allocatedBytes;
+  model::writeGgufImage(backend, image, plan);
+  const auto written = model::contentsOf(image);
+  const auto compare = [&](const model::gguf::Repack &step, uint32_t first, const Packed &expected) {
+    const auto above = model::ggufPlaneBytes(kQuantFormats[f], first, K);
+    const auto same = [&](uint64_t at, const std::vector<uint8_t> &values) {
+      return std::equal(values.begin(), values.end(), written.begin() + at);
+    };
+    // The CPU reference provides a dummy w1 for single-plane formats.
+    // Their image has no such section, and offset zero belongs to plane0.
+    const bool high = kQuantFormats[f].plane1_bytes ? same(step.plane1 + above.plane1, expected.w1)
+                                                  : step.plane1 == 0 && above.plane1 == 0;
+    check(same(step.plane0 + above.plane0, expected.w0) && high && same(step.meta + above.meta, expected.meta),
+          std::string(fmtName(f)) + " paged affine from row " + std::to_string(first + step.sources.front().first));
+  };
+  for (const auto &[first, expected] : tiles) {
+    compare(whole, first, expected);
+    if (first >= sliceFirst && first < sliceFirst + sliceRows) compare(part, first - sliceFirst, expected);
+  }
+  check(backend.memoryStats().peakAllocatedBytes <= before + 2 * model::kGgufRepackStagingBytes,
+        "paged affine staging stays within the two original buffers");
+  if (f == Fmt(GGUF_FMT_AF5G64) && K == 512) {
+    // Zero-fill the larger projection to keep its staging capacity without
+    // reading the suffix. Leave the declared codes tensor intact and put
+    // EOF at the slice end, three bytes before a page boundary. This must
+    // succeed, then removing one more byte must fail in the slice itself.
+    plan.repacks.front().sources.clear();
+    std::filesystem::resize_file(path, prefix + codeOffset + (source.first + sliceRows) * codesPerRow);
+    model::writeGgufImage(backend, image, plan);
+  }
+  std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+  std::string reason;
+  try {
+    model::writeGgufImage(backend, image, plan);
+  } catch (const std::runtime_error &error) {
+    reason = error.what();
+  }
+  check(reason.find("truncated weight file") != std::string::npos && !backend.commandInFlight() &&
+            backend.memoryStats().allocatedBytes == before,
+        "paged affine truncation fails, ends the pending command and frees staging");
+}
+
 // A source that ends inside an image's second chunk fails its load while the
 // first chunk's command may still be in flight: the load fails naming the
 // truncation, keeps no image, and gives back the image's memory and both
@@ -1161,6 +1262,65 @@ void checkFailedLoad(MetalBackend &backend, const std::filesystem::path &directo
   check(backend.memoryStats().allocatedBytes == before, "a load that failed gives back its image and stagings");
 }
 
+// Three overlapping slices reuse the first staging buffer. The middle one
+// reverses its rows through the native reader. Both expert widths use
+// whole AF5 tiles. With 137 groups, each codes plane crosses a 1 MiB
+// read boundary mid-row, and the general grid ends in half a threadgroup.
+void checkAffineRefills(MetalBackend &backend, const std::filesystem::path &directory, uint32_t groups) {
+  constexpr Fmt f = Fmt(GGUF_FMT_AF5G64);
+  constexpr uint32_t rows = 3 * QUANT_TILE_ROWS, total = rows + 2;
+  const uint32_t K = 64 * groups;
+  const auto root = directory / ("mlx-refills-" + std::to_string(K));
+  std::mt19937 rng(1357);
+  const auto bytes = [&](size_t count) {
+    std::vector<uint8_t> data(count);
+    for (auto &byte : data) byte = uint8_t(rng());
+    return data;
+  };
+  auto codes = bytes(total * K * 5 / 8);
+  const auto scales = bytes(total * groups * 2), biases = bytes(scales.size());
+  // Exercise each one-hot bit in a 32-code input group. The remaining
+  // groups check interactions of arbitrary bit patterns and tile seams.
+  std::fill_n(codes.begin(), 160 * 20, 0);
+  for (uint32_t i = 0; i < 160; ++i) codes[20 * i + i / 8] = uint8_t(1u << (i % 8));
+  splash::test::writeSyntheticShard(root / "model.safetensors", {
+      {"m.weight", "U32", {total, K * 5 / 32}, codes},
+      {"m.scales", "BF16", {total, groups}, scales},
+      {"m.biases", "BF16", {total, groups}, biases}});
+  const model::SafetensorsCheckpoint checkpoint(root);
+  const auto &weight = checkpoint.require("m.weight");
+  const auto stride = rowBytes(f, K);
+  model::gguf::ImageBuilder builder("mlx-refills.bin", 0, 0);
+  for (uint32_t first = 0; first < 3; ++first) {
+    auto step = builder.planes(f, rows, K, "m");
+    model::gguf::TensorRows source{
+        "m", kQuantFormats[f].ggml_type, 0, rows, stride, {}, weight.file,
+        {&weight, &checkpoint.require("m.scales"), &checkpoint.require("m.biases")}};
+    source.first = first;
+    source.order.reversed = first == 1;
+    step.sources.push_back(source);
+    builder.repack(std::move(step));
+  }
+  const auto plan = builder.finish();
+  const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "mlx-refills");
+  model::writeGgufImage(backend, image, plan);
+  const auto written = model::contentsOf(image);
+  const auto all = mlxNative(f, total, K, codes, scales, biases);
+  for (uint32_t first = 0; first < 3; ++first) {
+    const auto &step = plan.repacks.at(first);
+    std::vector<uint8_t> native(rows * stride);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t from = first == 1 ? rows - r : first + r;
+      std::memcpy(native.data() + r * stride, all.data() + from * stride, stride);
+    }
+    const Packed expected = repack(f, native, rows, K, nullptr);
+    check(std::equal(expected.w0.begin(), expected.w0.end(), written.begin() + step.plane0) &&
+              std::equal(expected.w1.begin(), expected.w1.end(), written.begin() + step.plane1) &&
+              std::equal(expected.meta.begin(), expected.meta.end(), written.begin() + step.meta),
+          "MLX affine K=" + std::to_string(K) + " slice " + std::to_string(first) + " across staging refills");
+  }
+}
+
 // Each MLX fixture tensor through the production writer, read from a
 // safetensors checkpoint as the planner binds it (model/SafetensorsImage.hpp):
 // its planes in whole plane tiles, the native rows the token gather and the
@@ -1177,8 +1337,28 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
     std::vector<splash::test::SyntheticTensor> shard{
         {"m.weight", "U32", {rows, K * tensor.bits / 32}, tensor.weight},
         {"m.scales", tensor.affine() ? "BF16" : "U8", {rows, groups}, tensor.scales}};
-    if (tensor.affine()) shard.push_back({"m.biases", "BF16", {rows, groups}, tensor.biases});
-    splash::test::writeSyntheticShard(root / "model.safetensors", shard);
+    // Append two complete tiles after each affine tensor's fixture rows.
+    // The padded and windowed reads below keep using its original prefix.
+    constexpr uint32_t full = 2 * QUANT_TILE_ROWS;
+    if (tensor.affine()) {
+      shard.push_back({"m.biases", "BF16", {rows, groups}, tensor.biases});
+      // Different bytes for scales and biases expose swapped or repeated planes.
+      std::mt19937 rng(1701 + f);
+      for (auto &plane : shard) {
+        const size_t bytes = plane.data.size();
+        plane.shape[0] += full;
+        plane.data.resize(plane.shape[0] * (bytes / rows));
+        for (size_t i = bytes; i < plane.data.size(); ++i) plane.data[i] = uint8_t(rng());
+      }
+    }
+    if (tensor.affine() && tensor.group == 64) {
+      // A checkpoint can place the three tensors in different files.
+      splash::test::writeSyntheticShard(root / "a.safetensors", {shard[2]});
+      splash::test::writeSyntheticShard(root / "b.safetensors", {shard[1]});
+      splash::test::writeSyntheticShard(root / "c.safetensors", {shard[0]});
+    } else {
+      splash::test::writeSyntheticShard(root / "model.safetensors", shard);
+    }
     const model::SafetensorsCheckpoint checkpoint(root);
     const model::SourceTensor &codes = checkpoint.require("m.weight");
     const model::gguf::TensorRows source{
@@ -1210,6 +1390,47 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
               holds(step.meta, expected.meta),
           name + ": planes from its codes and scales");
     check(holds(nativeAt, native), name + ": the token gather's native rows");
+    if (tensor.affine()) {
+      // The full rows, beginning at a nonzero tensor offset, are read
+      // directly into the three staging planes. Compare every output byte.
+      model::gguf::TensorRows direct = source;
+      direct.first = rows;
+      direct.rows = full;
+      model::gguf::ImageBuilder directBuilder("mlx-direct.bin", 0, 0);
+      auto directStep = directBuilder.planes(f, full, K, "m");
+      directStep.sources.push_back(direct);
+      directBuilder.repack(directStep);
+      auto directPlan = directBuilder.finish();
+      const auto directImage = backend.allocateBuffer(directPlan.bytes, splash::metal::BufferStorage::Shared,
+                                                       "mlx-direct-image");
+      model::writeGgufImage(backend, directImage, directPlan);
+      const auto written = model::contentsOf(directImage);
+      const auto all = mlxNative(f, rows + full, K, shard[0].data, shard[1].data, shard[2].data);
+      const auto appended = slice(all, native.size(), all.size() - native.size());
+      const Packed reference = repack(f, appended, full, K, nullptr);
+      const auto same = [&](uint64_t at, const std::vector<uint8_t> &bytes) {
+        return at + bytes.size() <= written.size() && std::equal(bytes.begin(), bytes.end(), written.begin() + at);
+      };
+      check(same(directStep.plane0, reference.w0) && (!layout.plane1_bytes || same(directStep.plane1, reference.w1)) &&
+                same(directStep.meta, reference.meta),
+            name + ": two whole tiles from the three stored planes");
+      const auto rejected = [&] {
+        try {
+          model::writeGgufImage(backend, directImage, directPlan);
+        } catch (const model::GgufError &) {
+          return true;
+        }
+        return false;
+      };
+      auto &sliceSource = directPlan.repacks.front().sources.front();
+      ++sliceSource.first;
+      check(rejected(), name + ": an out-of-range row slice is refused");
+      --sliceSource.first;
+      auto shortBiases = *sliceSource.safetensors.biases;
+      --shortBiases.bytes;
+      sliceSource.safetensors.biases = &shortBiases;
+      check(rejected(), name + ": a short bias plane is refused even when scales and codes fit");
+    }
     // The tensor as two column windows (a shared expert's down projection in
     // its slices): window 1's rows after window 0's, from whole rows read.
     if ((K / 2) % model::ggufColumnUnit(layout) == 0) {
@@ -2142,6 +2363,13 @@ int main(int argc, char **argv) {
     guarded("a load that fails mid-image", [&] { checkFailedLoad(backend, directory.path()); });
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
+    guarded("paged affine planes", [&] {
+      checkPagedAffine(backend, directory.path(), Fmt(GGUF_FMT_AF5G64), 2048, 1, 2);
+      checkPagedAffine(backend, directory.path(), Fmt(GGUF_FMT_AF5G64), 512, 0, 3);
+      checkPagedAffine(backend, directory.path(), Fmt(GGUF_FMT_AF6G64), 2048, 0, 0);
+      // Sparse slice 5 GiB into the codes, one byte before a page boundary, without a second code plane.
+      checkPagedAffine(backend, directory.path(), Fmt(GGUF_FMT_AF8G128), 640, 1U << 23, 1);
+    });
     guarded("preparation of BF16 and F16 alpha/beta", [&] { checkFloatAlphaBeta(backend, directory.path()); });
     guarded("preparation of llama.cpp's fused tensors", [&] { checkFusedTensors(backend, directory.path()); });
     guarded("preparation of 16-bit float routers, gates and norms",
@@ -2155,6 +2383,9 @@ int main(int argc, char **argv) {
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
+    guarded("MLX affine staging", [&] {
+      for (uint32_t groups : {8u, 32u, 137u}) checkAffineRefills(backend, directory.path(), groups);
+    });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",

@@ -7,6 +7,7 @@
 // skipping rows an earlier prefetch still reads and dropping a row it fails
 // to read; a store that goes while a prefetch reads waits for it; and a
 // committed store's cache holds its host memory before rows fill it.
+#include "AllocationFailure.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "model/SparseRowStore.hpp"
@@ -177,8 +178,13 @@ void commitTakesTheCacheMemory() {
   std::vector<uint32_t> ids(1000);
   for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i * 7;
   require(f.stage(ids).readRows == ids.size(), "a store's first stage did not read its rows");
+  auto pending = std::make_shared<std::atomic<uint64_t>>(0);
+  f.store->commit(pending);
+  require(pending->load() == (cacheRows - ids.size()) * (rowBytes + 12),
+          "the deferred cache did not reserve its unfilled slots");
   const uint64_t built = footprint();
   f.store->commit();
+  require(!pending->load(), "a committed row cache still reserves its slots twice");
   const uint64_t committed = footprint();
   const auto grown = [&](uint64_t now) { return now > before ? now - before : 0; };
   require(grown(built) < cacheBytes / 2, "a store's cache took its memory before it was committed");
@@ -203,16 +209,36 @@ void stagesExactRowsOnce() {
 
 void evictsLeastRecentlyUsed() {
   Fixture f(1000, 100, 2);
+  auto pending = std::make_shared<std::atomic<uint64_t>>(0);
+  f.store->commit(pending);
+  require(pending->load() == 100 * (rowBytes + 12), "a deferred cache lost part of its reservation");
   std::vector<uint32_t> first(100), second(50), third(50);
   for (uint32_t i = 0; i < 100; ++i) first[i] = i;
   for (uint32_t i = 0; i < 50; ++i) second[i] = 100 + i, third[i] = 50 + i;
   require(f.stage(first).readRows == 100, "a cold stage hit");
+  require(!pending->load(), "a full row cache still reserves empty slots");
   require(f.stage(first).hitRows == 100, "a warm stage missed");
   require(f.stage(second).readRows == 50, "new rows hit");
   // 0..49 were the least recently used, 50..99 stay.
   require(f.stage(third).hitRows == 50, "recently used rows were evicted");
   require(f.stage({0, 1, 2}).readRows == 3, "least recently used rows were kept");
   require(f.store->stats().evictions == 53, "evictions are miscounted");
+  require(!pending->load(), "evictions grew the row cache");
+}
+
+void deferredPrefetchReservation() {
+  auto pending = std::make_shared<std::atomic<uint64_t>>(0);
+  Fixture f(1000, 100, 2);
+  f.store->commit(pending);
+  const std::vector<uint32_t> first{3, 1, 3, 2};
+  f.store->prefetch(first);
+  f.store->drainPrefetch();
+  require(pending->load() == 97 * (rowBytes + 12), "a prefetch failed to release each filled slot once");
+  require(f.stage(first).hitRows == 3, "a deferred cache lost its prefetched rows");
+  f.stage({1, 3, 7, 4, 7});
+  require(pending->load() == 95 * (rowBytes + 12), "a stage released the wrong number of slots");
+  f.store.reset();
+  require(!pending->load(), "a closed store left a pending reservation");
 }
 
 void retriesOnceThenPoisons() {
@@ -251,9 +277,14 @@ void aWrittenSourcePoisons() {
 
 void aWriteDuringReadsCachesNothing() {
   Fixture f(1000, 500, 2);
-  f.reader->hook = [&](uint64_t) { f.reader->changed = true; };
+  std::atomic<bool> retried{false};
+  f.reader->hook = [&](uint64_t row) {
+    if (row == 10 && !retried.exchange(true)) throw SparseRowError("transient read failure");
+    f.reader->changed = true;
+  };
   rejects([&] { f.stage({10, 11}); }, "written while", "rows read while the source changed were accepted");
   require(f.store->stats().cachedRows == 0, "rows read while the source changed were cached");
+  require(f.store->stats().readRetries == 1, "source validation counted a successful retry twice");
 }
 
 void rejectsBadCallsWithoutPoison() {
@@ -331,6 +362,34 @@ void adoptsPrefetchedRows() {
   require(f.reader->reads.load() == result.uniqueRows, "rows were read twice");
 }
 
+// No reader can claim the pending batch. Fail each allocation while
+// enqueueing a second batch that takes exactly the rest of the budget.
+void retriesPrefetchAfterAllocationFailure() {
+  const std::vector<uint32_t> first{1, 2}, second{3, 4, 5, 6, 7, 8};
+  for (int fail = 0; fail < 64; ++fail) {
+    Fixture f(32, 16, 0, 8);
+    f.store->prefetch(first);
+    bool failed = false;
+    allocationFailureAfter = fail;
+    try {
+      f.store->prefetch(second);
+    } catch (const std::bad_alloc &) {
+      failed = true;
+    }
+    allocationFailureAfter = -1;
+    if (failed) f.store->prefetch(second);
+    f.store->drainPrefetch();
+    require(f.reader->reads.load() == 8 && !f.store->stats().prefetchDroppedRows &&
+                f.stage(first).hitRows == first.size() && f.stage(second).hitRows == second.size(),
+            "a failed prefetch stranded queued ids or reserved rows");
+    if (!failed) {
+      require(fail > 0, "allocation injection missed every prefetch allocation");
+      return;
+    }
+  }
+  require(false, "no prefetch completed within the allocation injection range");
+}
+
 void boundsQueuedPrefetch() {
   Fixture f(1000, 500, 1, 10);
   Gate gate;
@@ -385,6 +444,8 @@ void tearsDownWithAPrefetchInFlight() {
 // usable, and the stage that needs the row reads it.
 void dropsAFailedPrefetch() {
   Fixture f(1000, 500, 2);
+  auto pending = std::make_shared<std::atomic<uint64_t>>(0);
+  f.store->commit(pending);
   std::atomic<int> failures{2};
   f.reader->hook = [&](uint64_t row) {
     if (row == 21 && failures.fetch_sub(1) > 0) throw SparseRowError("injected EIO");
@@ -395,12 +456,16 @@ void dropsAFailedPrefetch() {
   require(!stats.poisoned && stats.prefetchReadRows == 2 && stats.prefetchDroppedRows == 1 &&
               stats.readRetries == 1 && stats.readErrors == 1,
           "a failed prefetch poisoned the store, or its rows are miscounted");
+  require(pending->load() == 498 * (rowBytes + 12), "a dropped hint released a slot");
   require(f.stage({20, 21, 22}).readRows == 1, "a stage did not read the row its prefetch failed to");
+  require(pending->load() == 497 * (rowBytes + 12), "a successful retry did not release one slot");
 }
 
 // Stages, prefetches and statistics from several threads (also under TSan).
 void concurrentUse() {
   Fixture f(200'000, 30'000, 6, 20'000);
+  auto pending = std::make_shared<std::atomic<uint64_t>>(0);
+  f.store->commit(pending);
   std::atomic<bool> stop{false};
   std::atomic<int> failures{0};
   std::thread prefetcher([&] {
@@ -414,7 +479,12 @@ void concurrentUse() {
   });
   std::thread observer([&] {
     while (!stop) {
-      static_cast<void>(f.store->stats());
+      // The value can only fall across a sample taken under the cache lock.
+      const uint64_t before = pending->load(std::memory_order_acquire);
+      const auto stats = f.store->stats();
+      const uint64_t atSample = (stats.cacheCapacityRows - stats.cachedRows) * (rowBytes + 12);
+      const uint64_t after = pending->load(std::memory_order_acquire);
+      if (before < atSample || after > atSample) failures.fetch_add(1);
       std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
   });
@@ -531,6 +601,7 @@ int main() {
       cacheBytesHoldTheirRows();
       stagesExactRowsOnce();
       evictsLeastRecentlyUsed();
+      deferredPrefetchReservation();
       retriesOnceThenPoisons();
       aWrittenSourcePoisons();
       aWriteDuringReadsCachesNothing();
@@ -538,6 +609,7 @@ int main() {
       stagesWithoutReaders();
       stagesWhileReadersAreBlocked();
       adoptsPrefetchedRows();
+      retriesPrefetchAfterAllocationFailure();
       boundsQueuedPrefetch();
       skipsRowsInFlight();
       tearsDownWithAPrefetchInFlight();

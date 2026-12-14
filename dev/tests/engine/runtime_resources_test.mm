@@ -1,6 +1,7 @@
 #include "ClaimScope.hpp"
 #include "ProtocolPeer.hpp"
 #include "SyntheticModels.hpp"
+#include "TestAdmission.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "TestCheckpoint.hpp"
@@ -981,6 +982,9 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-start-reserve");
   RuntimeBootstrapConfig config;
   config.resources = loadableConfig(metallibPath, root.path(), "start-reserve-test");
+  // This dense fixture has no streamed experts. Startup must distinguish
+  // the requested policy from the paths available to the loaded model.
+  config.resources.int8Activations = ops::Int8Activations::OnStreamed;
   // The process's Metal memory at the last check of the host. Once the start
   // has given back a lane's state, the host refuses its next two checks, as
   // macOS would before it counts what Metal freed.
@@ -1014,7 +1018,8 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
               started.find(" cores: weights original, as their files store them (--weights), KV cache int8 "
                            "(--kv-format), cached states ",
                            at) != std::string::npos &&
-              started.find(" (--activations)", at) != std::string::npos,
+              started.find("activations auto-streamed,", at) != std::string::npos &&
+              started.find("streamed INT8 expert prefill inactive (--activations)", at) != std::string::npos,
           "a start did not name the precision it runs at after its warmup:\n" + started);
   require(refused == 2, "the start checked the host before it gave back its warmups' idle state");
   // The warmups leave three lanes' state idle beside the lane the engine
@@ -1031,6 +1036,7 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
     if (const auto *answer = std::get_if<protocol::StatusJsonEvent>(&event); answer && answer->correlationId == 1)
       status = answer->json;
   require(status.find("\"memory_limited_steps\":[]") != std::string::npos &&
+              status.find("\"activations\":\"auto-streamed\"") != std::string::npos &&
               status.find("\"memory_audit\":{\"scope\":\"startup_warmup\",\"valid\":true,") != std::string::npos,
           "the start did not warm every decode width, or its loop did not answer with its status: " + status);
 }
@@ -1535,6 +1541,7 @@ void testActivationsKeepCachesApart(const char *metallibPath) {
     std::unique_ptr<RuntimeResources> resources;
     static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
     RuntimeCacheIdentity automatic = resources->cacheIdentity();
+    require(automatic.activations == activations, "runtime lost the requested cache activation mode");
     automatic.activations = ops::Int8Activations::On;
     std::set<std::string> names;
     for (const auto &entry : std::filesystem::directory_iterator(config.cacheRoot))
@@ -1547,6 +1554,10 @@ void testActivationsKeepCachesApart(const char *metallibPath) {
   require(first == std::set<std::string>{automatic} && second.size() == 2 && second.contains(automatic) &&
               third == second,
           "an auto start did not open 1.7.3's namespace, or a bf16 start shared it or did not keep its own");
+  const auto streamed = start(ops::Int8Activations::OnStreamed).first;
+  require(streamed.size() == 3 && streamed.contains(automatic) &&
+              start(ops::Int8Activations::OnStreamed).first == streamed,
+          "an auto-streamed start did not create and reopen a third namespace");
 }
 
 // A cache root the engine makes for a persistent cache stays out of Time
@@ -1953,13 +1964,58 @@ void testTheTableIgnoresTheHostsSpareMemory(const char *metallibPath) {
   RuntimeResourcesConfig bounded = config;
   const uint64_t spareReserve =
       EngineMemoryPolicy::hostSpareReserveBytes(metal::probeDeviceCapabilities().physicalMemoryBytes);
-  bounded.hostMemory = [spareReserve] {
-    return std::optional<HostMemory>(HostMemory{64 * kGiB, spareReserve + kHostMarginBytes});
+  HostMemory raw{64 * kGiB, spareReserve + kHostMarginBytes};
+  std::function<void()> duringProbe;
+  bounded.hostMemory = [&raw, &duringProbe] {
+    if (duringProbe) duringProbe();
+    return std::optional<HostMemory>(raw);
   };
-  const StreamedStart held = startStreamed(bounded);
-  require(held.table == roomy.table && !held.heldBack &&
-              held.context == roomy.context && held.dynamicBudget == roomy.dynamicBudget,
+  std::unique_ptr<RuntimeResources> held;
+  static_cast<void>(test::capturedStderr([&] { held = RuntimeResources::create(bounded, 0); }));
+  const auto &budget = held->memoryPlan().breakdown();
+  require(budget.streamedTableBytes == roomy.table && !budget.hostHeldBackBytes &&
+              held->memoryPlan().maximumContextTokens() == roomy.context &&
+              budget.dynamicBudgetBytes == roomy.dynamicBudget,
           "a host with no spare room started the table below the row cache the limit gives it");
+
+  // The engine still charges the whole store. The host holds back only
+  // unwritten slots, beside the index whose pages were touched at startup.
+  const auto table = held->streamedTableStats();
+  require(table && table->cachedRows < table->cacheCapacityRows, "the fixture left no slots to defer");
+  const uint64_t pending = (table->cacheCapacityRows - table->cachedRows) * (weights.tableRowBytes + 12);
+  const auto host = held->memoryGovernor().snapshot();
+  require(host.hostMeasurementValid && host.hostAvailableBytes + pending == raw.available &&
+              host.hostSpareBytes + pending == raw.spare && !host.hostGrowthAllowed,
+          "the governor did not hold back the unfilled row slots in both host estimates");
+  raw = {pending, pending - 1};
+  const auto tight = held->memoryGovernor().snapshot();
+  require(tight.hostMeasurementValid && !tight.hostAvailableBytes && !tight.hostSpareBytes &&
+              !tight.hostHeadroomBytes && !tight.hostGrowthAllowed,
+          "the row cache reservation wrapped around a small host estimate");
+
+  // A prefetch finishes during the host probe. The simulated host now
+  // charges the row, but the governor must keep the old reservation for
+  // this sample. The next sample must release the slot exactly once.
+  auto *store = held->modelContext().model.streamedTable();
+  require(store && !table->cachedRows, "the cold streamed table already contained a row");
+  const uint64_t slot = weights.tableRowBytes + 3 * sizeof(uint32_t);
+  raw = {64 * kGiB, spareReserve + kHostMarginBytes};
+  duringProbe = [&] {
+    const std::array<uint32_t, 2> ids{7, 7};
+    store->prefetch(ids);
+    store->drainPrefetch();
+    raw.available -= slot;
+    raw.spare -= slot;
+  };
+  const auto during = held->memoryGovernor().snapshot();
+  duringProbe = {};
+  const auto after = held->memoryGovernor().snapshot();
+  require(store->stats().cachedRows == 1 && during.hostMeasurementValid &&
+              during.hostAvailableBytes + slot == host.hostAvailableBytes &&
+              during.hostSpareBytes + slot == host.hostSpareBytes &&
+              after.hostAvailableBytes == host.hostAvailableBytes && after.hostSpareBytes == host.hostSpareBytes &&
+              after.chargedBytes == host.chargedBytes,
+          "an overlapping row fill released its host reservation early, twice, or against the engine limit");
 }
 
 // Two launches of one model on hosts that spare different memory get one
@@ -2006,6 +2062,98 @@ std::unique_ptr<ServingRuntime> bootstrapOf(const RuntimeResourcesConfig &resour
   return bootstrap;
 }
 
+// The arenas, including a target's private scratch, go with the weights.
+// A release, a failed restore and a retry preserve both the plan and
+// what the same requests compute on a runnable fixture.
+void testReleaseReturnsRuntimeArenas(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-released-arenas");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "release-arenas");
+  config.verifyRows = model::VerifyRows::All;
+  config.lanes = 1;
+  std::string log;
+  const auto bootstrap = bootstrapOf(config, log);
+  auto &runtime = bootstrap->modelRuntime();
+  auto &resources = bootstrap->resources();
+  auto &backend = resources.backend();
+  const test::ClaimScope claim(resources.memoryGovernor(), ClaimClass::Floor);
+  const auto admit = resources.memoryGovernor().allocationAdmission();
+  const KvPool::RunwayHold runway(resources.kvPool(), resources.kvPool().runwayPages());
+  const auto exercise = [&] {
+    return std::pair{runtime.warmupPrefill(1).lanes, runtime.warmupDecodeBatch(1).lanes};
+  };
+  const auto expected = exercise();
+  const bool captures = runtime.capturesInDecode();
+  const auto &budget = resources.memoryPlan().breakdown();
+  const uint64_t arenas = budget.sharedPrefillBytes + budget.sharedDecodeBytes;
+  auto *scratch = runtime.releasableArenas();
+  require(scratch && !scratch->released() && arenas, "missing runtime arenas after warmup");
+  const std::array<uint32_t, 2> prompt{1, 2};
+  ModelRequest active;
+  active.id = 19;
+  active.prompt = prompt;
+  active.maxNewTokens = 2;
+  active.sampling.repetitionPenalty = 1.1F;
+  require(runtime.begin(active).granted(), "the active lane did not start");
+  rejects([&] { scratch->release(); }, "while in use", "a resident request lost its arenas");
+  runtime.suspend(active.id);
+  rejects([&] { scratch->release(); }, "while in use", "a suspended request lost its arenas");
+  runtime.end(active.id);
+  require(!scratch->released(), "the request's failed releases changed residency");
+  const auto allocated = [&] { return backend.refreshMemoryStats().allocatedBytes; };
+  const uint64_t before = allocated();
+  scratch->release();
+  const uint64_t after = allocated();
+  const auto empty = runtime.actualRuntimeMemory();
+  require(before == after + arenas && scratch->released() && !empty.sharedDecodeActualAllocatedBytes &&
+              !empty.sharedPrefillActualAllocatedBytes && runtime.capturesInDecode() == captures,
+          "a release left runtime scratch allocated or changed its capture policy");
+  rejects([&] { static_cast<void>(runtime.warmupPrefill(1)); }, "arenas are released",
+          "a request ran before the arenas were back");
+  rejects([&] { runtime.withPrefillFfn({}); }, "arenas are released", "released FFN buffers were exposed");
+  rejects([&] { static_cast<void>(runtime.submit({}, {}, {})); }, "arenas are released",
+          "a command reached the released runtime");
+  scratch->release();
+  resources.memoryGovernor().setPressure(MemoryPressure::Critical);
+  rejects([&] { static_cast<void>(scratch->restore(admit)); }, "host memory reserve protected",
+          "the governor admitted an arena restore under critical pressure");
+  resources.memoryGovernor().setPressure(MemoryPressure::Normal);
+  require(scratch->released() && allocated() == after, "a second release or critical restore took memory");
+
+  const auto refuse = [&](uint64_t bytes, const std::function<void()> &) -> metal::AllocationResult {
+    require(bytes == arenas, "the restore did not ask for the planned arenas");
+    return metal::AllocationFailure::HostPressure;
+  };
+  rejects([&] { static_cast<void>(scratch->restore(refuse)); }, "host memory reserve protected",
+          "the restore ignored a refusal");
+  require(scratch->released() && allocated() == after, "a refused restore took memory");
+  // Refuse the decode arena after both the private scratch and shared
+  // prefill arena came back. The partial allocations must stay private.
+  backend.setOperationGuard([&] {
+    require(scratch->released(), "a partial restore published the target early");
+    const auto pending = runtime.actualRuntimeMemory();
+    require(!pending.sharedDecodeActualAllocatedBytes && !pending.sharedPrefillActualAllocatedBytes,
+            "a partial restore published incomplete arena memory");
+    if (backend.memoryStats().allocatedBytes >= after + budget.sharedPrefillBytes)
+      throw metal::MetalAllocationError("injected refusal");
+  });
+  rejects([&] { static_cast<void>(scratch->restore(admit)); }, "Metal driver rejected allocation",
+          "a partial restore did not report a driver refusal");
+  backend.setOperationGuard({});
+  require(scratch->released() && allocated() == after, "a partial restore retained an arena");
+  require(scratch->restore(admit) && allocated() == before && exercise() == expected,
+          "a retry changed the arena bytes or the computed rows");
+  require(runtime.begin(active).granted(), "a penalized lane could not restart");
+  runtime.end(active.id);
+
+  // Use the loop's actual release path and the composite restore.
+  require(bootstrap->nativeLoop().receive(protocol::peer::serialize(protocol::ReleaseRequestFrame{1})) &&
+              scratch->released() && resources.releasableMemory().released(),
+          "an explicit release kept the arenas");
+  test::restoreWeights(resources.releasableMemory(), admit);
+  require(!scratch->released() && allocated() == before && exercise() == expected,
+          "an explicit release changed the arena bytes or the computed rows");
+}
+
 // The ledger's account named `name` in `memory`, or nullptr.
 const MemoryAccountSnapshot *accountOf(const MemoryGovernorSnapshot &memory, std::string_view name) {
   const auto found = std::ranges::find(memory.accounts, name, &MemoryAccountSnapshot::name);
@@ -2044,9 +2192,41 @@ void testDecodeArenaHoldsAStepsPackedRows(const char *metallibPath) {
   const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model);
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
   const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
-  const model::DecodeArena arena(backend, geometry, operators);
+  const uint64_t before = backend.refreshMemoryStats().allocatedBytes;
+  const model::PrefillArena prefill(backend, geometry, operators);
+  const model::DecodeArena arena(backend, geometry, operators, &prefill);
+  require(backend.refreshMemoryStats().allocatedBytes == before + prefill.bytes() + arena.bytes() &&
+              prefill.bytes() + geometry.targetScratch.prefill == model::plannedPrefillBytes(geometry, operators) &&
+              arena.bytes() + geometry.targetScratch.decode == model::plannedDecodeBytes(geometry, operators),
+          "the paired arenas charged different bytes than Metal allocated");
   constexpr uint32_t kStepRows = 64;
   const auto at = [](const metal::MetalBuffer &buffer) { return static_cast<const std::byte *>(buffer.contents()); };
+  // Only layer transients and logits borrow the prefill context's storage.
+  // Carried tensors stay on the decode base, followed by every other step
+  // tensor with the shared region removed.
+  using T = model::TargetTensor;
+  using D = model::DecodeTensor;
+  const auto target = model::targetArenaLayout(geometry.target, arena.target().shape());
+  const auto layout = model::decodeArenaLayout(geometry, operators);
+  const auto *base = at(arena.target().get(T::Hidden0));
+  const auto *scratch = at(prefill.get(model::PrefillTensor::ContextProjected));
+  require(base != scratch && at(prefill.target().get(T::FullPacked)) == scratch &&
+              prefill.transient().sizeBytes() >= layout.transientBytes,
+          "the paired arenas lack a common transient region");
+  for (uint32_t i = 0; i < target.sizes.size(); ++i) {
+    if (!target.sizes[i]) continue;
+    const auto tensor = static_cast<T>(i);
+    const auto *expected = model::targetGroupTensor(tensor) ? base + target.offsets[i]
+                                                            : scratch + (target.offsets[i] - target.transientBegin);
+    require(at(arena.target().get(tensor)) == expected, "a target tensor used the wrong arena or offset");
+  }
+  for (uint32_t i = 0; i < layout.sizes.size(); ++i) {
+    if (!layout.sizes[i]) continue;
+    const auto tensor = static_cast<D>(i);
+    const auto *expected = tensor == D::Logits ? scratch : base + (layout.offsets[i] - layout.transientBytes);
+    require(at(arena.all(tensor)) == expected && at(arena.get(3, tensor)) == expected + 3 * layout.sizes[i],
+            "a decode slice used the wrong arena or lane stride");
+  }
   // A lane's rows after lanes of 16 and 5.
   constexpr ops::LaneRows lane{21, 11};
   const uint64_t hiddenRow = uint64_t{geometry.target.hiddenSize} * sizeof(uint16_t);
@@ -2156,6 +2336,28 @@ std::unique_ptr<model::Runtime> runtimeOf(RuntimeResources &resources) {
               [&] { runtime = std::make_unique<model::Runtime>(resources.modelContext()); })),
           "a runtime's arenas were refused");
   return runtime;
+}
+
+// Flash-Next's small fixture has a 256-wide hidden state, for which
+// there is no hyper norm kernel. Exercise the private scratch lifecycle
+// without submitting model work, as in testSpilledRuntimeBoundary.
+void testReleaseReturnsFamilyScratch(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-released-family");
+  const auto resources = RuntimeResources::create(flashNextConfig(metallibPath, root.path()), 0);
+  const test::ClaimScope claim(resources->memoryGovernor(), ClaimClass::Floor);
+  const auto runtime = runtimeOf(*resources);
+  const auto &budget = resources->memoryPlan().breakdown();
+  const auto allocated = [&] { return resources->backend().refreshMemoryStats().allocatedBytes; };
+  const uint64_t before = allocated();
+  auto *arenas = runtime->releasableArenas();
+  require(arenas && !arenas->released(), "missing Flash-Next arenas");
+  arenas->release();
+  const auto empty = runtime->actualRuntimeMemory();
+  require(arenas->released() && !empty.sharedPrefillActualAllocatedBytes && !empty.sharedDecodeActualAllocatedBytes &&
+              before == allocated() + budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+          "a release kept Flash-Next scratch");
+  require(arenas->restore(resources->memoryGovernor().allocationAdmission()) && allocated() == before,
+          "a restore changed the Flash-Next scratch budget");
 }
 
 // The plan counts every buffer of a start whose KV spills too
@@ -2540,6 +2742,8 @@ int main(int argc, char **argv) {
       testTheTableIgnoresTheHostsSpareMemory(argv[1]);
       testEngineFollowsTheGovernor(argv[1]);
       testThePlanCountsEveryBuffer(argv[1]);
+      testReleaseReturnsRuntimeArenas(argv[1]);
+      testReleaseReturnsFamilyScratch(argv[1]);
       testDecodeArenaHoldsAStepsPackedRows(argv[1]);
       testDenseRuntimeBoundary(argv[1]);
       testRuntimesOfOtherLanesWarm(argv[1]);

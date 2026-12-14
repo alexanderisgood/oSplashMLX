@@ -127,11 +127,12 @@ struct BlockIndexer final {
   // (`layout`, a SplashLaneRows a sequence, of `rows`), normalized and
   // rotated by each row's RoPE table (bf16 rows of BLOCK_INDEXER_HEADS
   // heads), and the rows' raw keys (bf16), each in its packed row: one
-  // dispatch, whose grid spans the sequences' bound.
+  // dispatch, whose grid spans the sequences' bound. With projectQueries
+  // off, skip all query heads and leave the query output untouched.
   static void addProject(metal::CommandGraph &graph, metal::MetalBuffer query, metal::MetalBuffer key,
                          const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                          metal::MetalBuffer queries, metal::MetalBuffer keys, metal::MetalBuffer layout,
-                         const LayoutRows &rows);
+                         const LayoutRows &rows, bool projectQueries = true);
   // The pooled keys of the blocks a prompt sequence's rows complete, into its
   // index, rotated by the target's RoPE of `inverseFrequencies` scaled by
   // ropeScale, as the queries' tables are: YaRN's attention factor, 1

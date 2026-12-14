@@ -98,6 +98,12 @@ struct GdnPrefillBuffers final {
   NormWeights mixerNorm;
   metal::MetalBuffer hidden;
   std::optional<GdnPrefillInt8Output> int8Output{};
+  // A runtime supplies a dedicated view disjoint from the live inputs,
+  // states and outputs. A short or empty view selects sequential. Leaving
+  // the optional unset lets standalone operators request graph scratch.
+  std::optional<metal::MetalBuffer> wyScratch{};
+  // A replay boundary starts a fresh run even between full WY chunks.
+  bool selectScanPerRun = false;
 };
 
 // A state a prefill caches after its first `tokens` rows: the codes of its
@@ -176,6 +182,10 @@ enum class GdnScan { Sequential, ChunkedWY, ChunkedWYCompact, ChunkedWYCompactR6
 
 class GDN final {
 public:
+  static GdnScan configuredPrefillScan() noexcept;
+  [[nodiscard]] static constexpr GdnScan supportedPrefillScan(GpuClass gpu, GdnScan scan) noexcept {
+    return gpu == GpuClass::Apple9 ? GdnScan::Sequential : scan;
+  }
   static uint64_t prefillScratchBytes(GdnShape shape, uint32_t tokens, GdnScan scan) noexcept;
 
   // Each capture inside the rows, ascending, ends one run of the prepare and
@@ -183,8 +193,10 @@ public:
   // next continues from in place, and the convolution carry of a capture in
   // its buffer; the gate then runs once over every row. A capture's codes
   // follow the run that ends at it, and a capture at the rows' end, after
-  // every capture inside them, follows the last run. Runs of at least 64 tokens
-  // default to compact WY on Apple10+, and other runs default to sequential.
+  // every capture inside them, follows the last run. Apple10+ defaults to
+  // compact WY at 64 tokens. Serving applies the cutoff to each run.
+  // With selectScanPerRun clear, FP32 captures on 32-token boundaries
+  // preserve the scan chosen for the entire sequence.
   // OSPLASH_GDN_WY accepts 0 or serial, compact, compact64, and 1 or fp32.
   // The sequential scan with fp32 state gives the same result across splits.
   // A bf16 state is rounded at each capture.

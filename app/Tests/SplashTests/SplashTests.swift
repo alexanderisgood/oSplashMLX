@@ -264,22 +264,44 @@ struct ServeSettingsTests {
         #expect(ContextLength.message(.unknown).contains("YaRN"))
     }
 
-    /// The Activations menu names the family's own default as its default item and offers the
-    /// other value; a start passes neither that default nor a value kept that equals it.
+    /// The Activations menu offers streamed prefill as an explicit choice with either default.
     @Test func theActivationsMenuNamesTheFamilysDefault() throws {
         let activations = try #require(LaunchOption.all.first { $0.flag == "--activations" })
         var inkling = Self.moe
         inkling.activations = "bf16"
         var qwen = Self.moe
         qwen.activations = "auto"
-        #expect(activations.standard(for: inkling) == "16-bit" && activations.choices(for: inkling).map(\.value) == ["auto"])
-        #expect(activations.standard(for: qwen) == "Auto" && activations.choices(for: qwen).map(\.value) == ["bf16"])
-        #expect(activations.standard(for: .unknown) == "Auto" && activations.choices(for: .unknown).map(\.value) == ["bf16"])
+        #expect(activations.standard(for: inkling) == "16-bit")
+        #expect(activations.choices(for: inkling).map(\.value) == ["auto", "auto-streamed"])
+        #expect(activations.standard(for: qwen) == "Auto" && activations.standard(for: .unknown) == "Auto")
+        #expect(activations.choices(for: qwen).map(\.value) == ["bf16", "auto-streamed"])
+        #expect(activations.choices(for: .unknown).map(\.value) == ["bf16", "auto-streamed"])
+        let streamed = ServeSettings(values: ["--activations": "auto-streamed"])
+        for model in [inkling, qwen, ModelFamily.unknown] {
+            let standard = ServeSettings().usable(by: model).serveArguments(model: "a/b")
+            #expect(!standard.contains("--activations"))
+            #expect(streamed.usable(by: model).serveArguments(model: "a/b") == standard + ["--activations", "auto-streamed"])
+        }
         let kept = ServeSettings(values: ["--activations": "bf16"], apiKey: nil)
         #expect(!kept.usable(by: inkling).serveArguments(model: "a/b").contains("--activations"))
         #expect(kept.usable(by: qwen).serveArguments(model: "a/b").contains("bf16"))
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "context_tokens": 1, "max_context_tokens": 1, "activations": "bf16"}"#.utf8))
         #expect(family.activations == "bf16" && family.standard("--weights") == nil)
+    }
+
+    @Test func theActivationsMenuKeepsOverridesWhenTheCheckpointSetsTheDefault() throws {
+        let option = try #require(LaunchOption.all.first { $0.flag == "--activations" })
+        let report = #"{"unusable":[],"activations":"bf16","mlx_affine_activations":"auto"}"#
+        let family = try JSONDecoder().decode(ModelFamily.self, from: Data(report.utf8))
+        let choices = ["auto", "bf16", "auto-streamed"]
+        #expect(option.standard(for: family) == "Model Default")
+        #expect(option.choices(for: family).map(\.value) == choices)
+        let standard = ServeSettings().usable(by: family).serveArguments(model: "a/b", localName: nil)
+        #expect(!standard.contains(option.flag))
+        for value in choices {
+            let explicit = ServeSettings(values: [option.flag: value])
+            #expect(explicit.usable(by: family).serveArguments(model: "a/b", localName: nil) == standard + [option.flag, value])
+        }
     }
 
     /// Thinking offers what the model picked's own chat template renders, as its record says: its
@@ -474,11 +496,12 @@ struct ServeSettingsTests {
         let defaults = UserDefaults.kept(in: folder)
         #expect(ServeSettings.current(defaults).values.isEmpty)
         let settings = ServeSettings(values: ["--port": "9000", "--max-context": "100000", "--max-memory": "20G",
+                                              "--activations": "auto-streamed",
                                               "--allowed-host": "mymac.local", "--allow-idle-sleep": "true"])
         settings.save(defaults)
         #expect(ServeSettings.current(defaults) == settings)
         defaults.set(["--port": "70000", "--max-context": "-1", "--max-memory": "lots", "--nope": "1",
-                      "--kv-format": "bf16"], forKey: Preference.launchOptions)
+                      "--kv-format": "bf16", "--activations": "auto-stream"], forKey: Preference.launchOptions)
         #expect(ServeSettings.current(defaults).values == ["--kv-format": "bf16"])
     }
 

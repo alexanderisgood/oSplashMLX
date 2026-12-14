@@ -2007,7 +2007,9 @@ class ServedFamilyTests(unittest.TestCase):
             mock.patch.object(
                 transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer
             ),
-            mock.patch.object(api, "validate_tokenizer") as validate,
+            mock.patch.object(
+                api, "validate_tokenizer", return_value=248320
+            ) as validate,
             mock.patch.object(api, "check_capabilities") as check,
             mock.patch.object(api, "thinking_end_tokens", return_value=None),
             mock.patch.object(api, "ChatTemplates"),
@@ -2045,7 +2047,10 @@ class ServedFamilyTests(unittest.TestCase):
                     started.tokenizer, family.chat_format
                 )
                 started.check.assert_called_once_with(
-                    started.tokenizer, family.chat_format, fixtures.engine_ready(131072)
+                    started.tokenizer,
+                    family.chat_format,
+                    fixtures.engine_ready(131072),
+                    required_vocabulary=started.validate.return_value,
                 )
                 # The table, built while the engine loads, covers the
                 # installation's vocabulary and stops as the format does.

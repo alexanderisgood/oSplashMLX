@@ -121,7 +121,9 @@ def parse_reply_checkpoint_tokens(value):
         tokens = int(value)
         if tokens <= 0xFFFFFFFF and tokens % 32 == 0:
             return tokens
-    raise argparse.ArgumentTypeError("must be zero or a multiple of 32 within uint32 range")
+    raise argparse.ArgumentTypeError(
+        "must be zero or a multiple of 32 within uint32 range"
+    )
 
 
 def parse_cache_history_spacing(value):
@@ -1041,14 +1043,15 @@ SERVE_OPTIONS = (
         "--activations",
         "requests",
         dict(
-            choices=("auto", "bf16"),
-            help="auto rounds activations to 8 bits where the GPU multiplies "
-            "them twice as fast (M5 and later) and leaves the others bf16: "
-            "long prompts through MLX 4- and 5-bit weights (about a quarter "
-            "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
-            "and attention over the INT8 KV cache; bf16 keeps every activation "
-            "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2 and non-affine Qwen4-35B-A3B checkpoints, auto otherwise)",
+            choices=("auto", "bf16", "auto-streamed"),
+            help="On M5 and later, auto uses 8-bit GPU activations for eligible "
+            "MLX affine and Q8_0 projections during prompt processing, resident "
+            "experts, rotated PQ2_0 decode and attention over the INT8 KV cache. "
+            "auto-streamed extends auto to eligible streamed experts during "
+            "prompt processing. It can change answers and uses a separate "
+            "persistent cache. --expert-memory controls whether experts stream. "
+            "bf16 keeps GPU activations in BF16. The default is bf16 for "
+            "Inkling-2 and non-affine Qwen4-35B-A3B checkpoints, auto otherwise.",
         ),
         engine=EngineArgument("--activations"),
     ),
@@ -1073,14 +1076,12 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "all"),
             default="auto",
-            help="rows each decode cycle verifies: all verifies every row of "
-            "a draft's block a lane, so greedy and seeded outputs repeat "
-            "(default: auto, where each cycle takes the step of the most "
-            "expected accepted tokens per cost, by the costs the Mac measured "
-            "at a start and the cost of a long history and the acceptance "
-            "learned from earlier cycles, or, on a model whose experts "
-            "stream, the rows worth their time by its cycles' cost line, "
-            "which is faster but lets those outputs differ from run to run)",
+            help="choose how many draft tokens to verify. The default, auto, "
+            "uses measured costs and acceptance history to maximize throughput "
+            "and can change answers between runs. With all, the engine verifies "
+            "up to one draft block per lane and keeps only tokens that fit the "
+            "output limit. For repeatable comparisons, use all with one "
+            "request at a time and the same seed and cache history",
         ),
         engine=EngineArgument("--verify-rows"),
     ),

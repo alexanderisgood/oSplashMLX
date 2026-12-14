@@ -210,34 +210,22 @@ struct MoeGgufExpertParams {
 static_assert(sizeof(MoeGgufExpertParams) == 36,
               "MoE GGUF expert parameters are 36 bytes on both sides");
 
-// An int8 expert pass of a prefill chunk (kernels/shared/moe_int8.metal,
-// ops/MoE.cpp): the grouped rows' int8 codes and scales (the dense prefill's
-// rule, per row and 64 inputs, kernels/common/int8_activations.h), a row per
-// route, the scales' row stride. Pipeline constants specialize each projection's routed and shared formats.
+// Gate/up reads the chunk's rows through grouped_routes, with routes_per_row
+// routes per token. Down reads one row per route. The scale stride of each
+// input is its row count, with one float2 per group of 64 codes.
 struct MoeInt8ExpertParams {
   uint32_t input_size, output_size, experts;
   uint32_t floor_slots, chunk_slots, routes;
+  uint32_t rows, routes_per_row;
 };
 
-static_assert(sizeof(MoeInt8ExpertParams) == 24, "MoE int8 expert parameters are 24 bytes on both sides");
+static_assert(sizeof(MoeInt8ExpertParams) == 32, "MoE int8 expert parameters are 32 bytes on both sides");
 
 // The gate/up output stores codes followed by float2 scales. Each route has
 // whole 64-column groups, so the end of the codes is already 16-byte aligned.
 inline constexpr uint64_t moe_int8_scales_offset(uint32_t width, uint32_t routes) {
   return gguf_prefill_int8_table_bytes(width, routes);
 }
-
-// moe_gather_int8: the grouped rows' codes and scales from the chunk's
-// (rows of input_size codes, scales [input_size / 64][rows]).
-struct MoeGatherInt8Params {
-  uint32_t input_size;
-  uint32_t routes_per_row;
-  uint32_t rows;          // the chunk's, its scales' row stride
-  uint32_t routes;        // the grouped rows, their scales' row stride
-};
-
-static_assert(sizeof(MoeGatherInt8Params) == 16,
-              "MoE int8 gather parameters are 16 bytes on both sides");
 
 // The gate and up passes in one (moe_expert_gguf_m<rows>_gate_up[_mixed]):
 // their sizes, expert count, floor and chunk slots, as MoeGgufExpertParams

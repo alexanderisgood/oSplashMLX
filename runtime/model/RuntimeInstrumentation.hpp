@@ -16,7 +16,9 @@ namespace splash::model {
 
 // What tests impose on a Runtime beyond its serving API. Only the
 // instrumented build of Runtime.cpp (SPLASH_RUNTIME_INSTRUMENTATION) defines
-// these; production binaries never link it.
+// these; production binaries never link it. Releasing a runtime's arenas
+// invalidates every span into the last command's buffers. Read the last
+// command's rows only after the next command if the arenas were released.
 class RuntimeInstrumentation final {
 public:
   // The PLE rows the last decode step gathered for batch lane `lane`'s rows
@@ -28,6 +30,12 @@ public:
   // a decode step's rows as its selector laid them out, or the row of the
   // final position of the prefill chunk that ended a prompt.
   [[nodiscard]] static std::span<const float> lastLogits(const Runtime &runtime, uint32_t lane);
+  // Opt in to sparse masked logits for the constrained head oracle alone.
+  // lastLogits then returns zero for every omitted tile. Raw capture stays dense.
+  static void useMaskedHead(Runtime &runtime, bool enabled);
+  // Columns the latest decode projected with the masked kernel, including
+  // one followed by diagnostic replay. Zero after a dense step or prefill.
+  [[nodiscard]] static uint32_t maskedHeadColumns(const Runtime &runtime);
   // The target rows the last prefill command captured for the draft in its
   // chunk `chunk`'s buffer, until the next prefill: bf16 rows of each target
   // layer id the draft reads (its target_layer_ids, hiddenSize values each,
@@ -131,10 +139,16 @@ public:
     // (CostLine::observe; none where no line did).
     double floor = 0.0;
     double sampleMilliseconds = 0.0;
+    // The time offered to StepCosts::observeStep before its filters.
+    // Zero for a cycle that supplied no sample to the resident table.
+    double stepSampleMilliseconds = 0.0;
   };
   // The choices of the decode cycles the step costs sized since the last
   // take, which it clears.
   [[nodiscard]] static std::vector<StepChoice> takeStepChoices(Runtime &runtime);
+  // Between submission and wait(), replace this resident cycle's learning
+  // time by a multiple of its chosen price. Leave command timing untouched.
+  static void replacePendingStepTime(Runtime &runtime, double multiple);
   // The classes of `lanes` lanes' steps and their measured costs
   // (StepCosts::points); none without --verify-rows auto.
   [[nodiscard]] static std::vector<StepCosts::Point> stepPoints(const Runtime &runtime, uint32_t lanes);
@@ -153,6 +167,8 @@ public:
   // The anchor request `requestId`'s last selection left pending, which its
   // next decode step emits first; none until its first token is selected.
   [[nodiscard]] static std::optional<uint32_t> pendingToken(const Runtime &runtime, uint64_t requestId);
+  // Whether the request still owns speculative prefill routes.
+  [[nodiscard]] static bool hasPromptRoutes(const Runtime &runtime, uint64_t requestId);
   // The tokens request `requestId`'s lookup index holds (model::LookupIndex),
   // until its next command or suspension.
   [[nodiscard]] static std::span<const uint32_t> lookupTokens(const Runtime &runtime, uint64_t requestId);

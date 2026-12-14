@@ -986,6 +986,47 @@ void checkStagedPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout
             << " rows=" << rows << (masks ? " lists" : "") << " PASS\n";
 }
 
+// A 16-row lane at the final logical position uses every speculative
+// scratch token. Keep only the selected pages in the pool. Moving a
+// compact history by a whole number of pages keeps its split boundaries,
+// row masks and arithmetic identical. Its 16 splits take 72 entries each
+// except the final 66 and 68, so even the tails reuse metadata slots 0-7.
+void checkSparseG8Window(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
+  constexpr uint32_t rows = SPLASH_TARGET_VERIFY_ROWS, history = 4'575;
+  constexpr uint32_t anchor = kv::kMaximumLogicalTokens - 1, skip = anchor - history;
+  constexpr uint32_t blockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+  static_assert(skip % kv::kPageTokens == 0 && anchor + rows == kv::kMaximumPhysicalTokens);
+  auto data = makeCase(backend, heads, layout, std::array{Lane{rows, history, 11}});
+  // The unused token at the end of the last four-token block must stay masked.
+  const uint32_t spare = history + rows, page = data.page(0, spare);
+  for (uint32_t head = 0; head < layout.kvHeads; ++head)
+    for (uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
+      data.pool.slab<float>(kLayer, tensor, page)[splash_kv_scale_element(head, spare % kv::kPageTokens)] =
+          std::numeric_limits<float>::quiet_NaN();
+  const auto compact = run(backend, data);
+  checkReference(data, compact);
+
+  data.stores[0] = sequenceOf(anchor, rows);
+  data.pages[0].insert(data.pages[0].begin(), skip / kv::kPageTokens, 0u);
+  data.tables[0] = allocate(backend, data.pages[0].size() * sizeof(SplashKvPage));
+  data.pool.writeTable(data.pages[0], data.tables[0]);
+  data.maskWords = (anchor + rows - 1) / blockTokens / 32 + 1;
+  data.mask.assign(rows * data.maskWords, 0u);
+  for (uint32_t row = 0; row < rows; ++row)
+    for (uint32_t block = skip / blockTokens; block <= (anchor + row) / blockTokens; ++block)
+      data.mask[row * data.maskWords + block / 32] |= 1u << (block % 32);
+  require(run(backend, data) == compact, "G8 attention changed at the final context position");
+
+  // Force the unbuffered located kernel over exactly the same page table.
+  const auto located = run(backend, data, {.locate = [&](ops::AttentionBlocks &blocks) {
+    blocks.locations = allocate(backend, blocks.lists.sizeBytes());
+    std::fill_n(static_cast<uint32_t *>(blocks.locations.contents()), blocks.locations.sizeBytes() / sizeof(uint32_t),
+                SPLASH_ATTENTION_PAGED);
+    blocks.locationPages = data.tables[0];
+  }});
+  require(located == compact, "G8 metadata wrap differs from the located split");
+}
+
 // Lanes through block locations (ops::AttentionBlocks::locations, as the hot
 // block cache of a request whose K/V spilled gives them): each lane's listed
 // blocks of its committed history moved to places of a cache of at least two
@@ -2362,6 +2403,7 @@ int main(int argc, char **argv) {
           checkReference(lanesCase, run(backend, lanesCase));
           std::cout << "paged sparse attention: format=" << kv::formatName(format) << " PASS\n";
           checkLocations(backend, heads, layout);
+          if (format == kv::Format::Int8 && heads == 16) checkSparseG8Window(backend, heads, layout);
         }
         for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 2>{{{6145, 77}, {4096, 130}}}) {
           checkStagedPrefill(backend, heads, layout, history, rows, false);

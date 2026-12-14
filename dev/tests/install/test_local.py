@@ -3,6 +3,7 @@ import dataclasses
 import fcntl
 import io
 import json
+import os
 import re
 import tempfile
 import unicodedata
@@ -613,6 +614,94 @@ class LocalModelTest(unittest.TestCase):
         # Nothing was published.
         self.assertFalse((self.models / ".resolved").exists())
 
+    def test_edited_source_digest_is_not_republished_as_valid(self):
+        target = mlx_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        prepared = self.prepare(target, draft, language_only=True)
+        original = assembly.verify(prepared, full=True)
+        damaged = assembly.verify(prepared)
+        damaged["files"]["draft/model.safetensors"]["digest"] = "0" * 64
+        (prepared / "model.json").write_bytes(models.json_bytes(damaged))
+        repaired = self.prepare(target, draft, language_only=True)
+        self.assertEqual(assembly.verify(repaired, full=True), original)
+        self.assertEqual(repaired, prepared)
+
+    def test_corrupt_template_report_is_replaced_by_the_repeated_probe(self):
+        target = mlx_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        expected = {"thinks": True, "efforts": ["high"], "default": "high"}
+        with mock.patch.object(upstream, "_reasoning", return_value=expected) as probe:
+            prepared = self.prepare(target, draft, language_only=True)
+            damaged = assembly.verify(prepared)
+            damaged["reasoning"] = {"thinks": False, "efforts": [], "default": None}
+            (prepared / "model.json").write_bytes(models.json_bytes(damaged))
+            self.assertEqual(self.prepare(target, draft, language_only=True), prepared)
+            self.assertEqual(assembly.verify(prepared)["reasoning"], expected)
+            self.assertEqual(self.prepare(target, draft, language_only=True), prepared)
+            self.assertEqual(probe.call_count, 2)
+
+    def test_unencodable_record_and_unreadable_probe_hint_are_repaired(self):
+        target = mlx_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        link = models.local_selection_link(self.models, target, draft, None, True)
+        expected = {"thinks": True, "efforts": ["high"], "default": "high"}
+
+        def prepare():
+            return self.prepare(target, draft, language_only=True)
+
+        with mock.patch.object(upstream, "_reasoning", return_value=expected) as probe:
+            prepared = prepare()
+            hint = link.with_suffix(".probes")
+            # A damaged hint may cost one probe. It cannot block a start.
+            hint.write_text('{"x":' + "[" * 2048 + "]" * 2048 + "}")
+            self.assertEqual(prepare(), prepared)
+            self.assertEqual(prepare(), prepared)
+            self.assertEqual(probe.call_count, 2)
+            damaged = assembly.verify(prepared)
+            damaged["reasoning"]["default"] = "\udfff"
+            (prepared / "model.json").write_text(json.dumps(damaged))
+            self.assertEqual(prepare(), prepared)
+            self.assertEqual(assembly.verify(prepared)["reasoning"], expected)
+            self.assertEqual(prepare(), prepared)
+            self.assertEqual(probe.call_count, 3)
+
+    def test_unchanged_local_files_reuse_a_successful_template_probe(self):
+        target = mlx_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        link = models.local_selection_link(self.models, target, draft, None, True)
+        first = {"thinks": True, "efforts": ["high"], "default": "high"}
+        second = {"thinks": False, "efforts": [], "default": None}
+
+        def prepare():
+            return self.prepare(target, draft, language_only=True)
+
+        with mock.patch.object(
+            upstream, "_reasoning", side_effect=[None, first, first, second]
+        ) as probe:
+            # An unavailable probe is retried on identical inputs.
+            self.assertIsNone(assembly.verify(prepare())["reasoning"])
+            prepared = prepare()
+            self.assertEqual(assembly.verify(prepared)["reasoning"], first)
+            self.assertEqual(prepare(), prepared)
+            self.assertEqual(probe.call_count, 2)
+
+            # A selection predating its record asks again, once.
+            os.utime(link, ns=(0, 0), follow_symlinks=False)
+            self.assertEqual(prepare(), prepared)
+            self.assertEqual(prepare(), prepared)
+            self.assertEqual(probe.call_count, 3)
+
+            # A new tokenizer file changes the record. The next preparation
+            # still checks every source, even with a successful probe.
+            (target / "chat_template.jinja").write_text("new template")
+            changed = prepare()
+            self.assertNotEqual(changed, prepared)
+            self.assertEqual(assembly.verify(changed, full=True)["reasoning"], second)
+            (target / "tokenizer_config.json").unlink()
+            with self.assertRaisesRegex(models.ModelError, "tokenizer_config.json"):
+                prepare()
+            self.assertEqual(probe.call_count, 4)
+
     def test_preparing_again_reads_no_content_until_a_file_changes(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)
@@ -626,7 +715,9 @@ class LocalModelTest(unittest.TestCase):
 
         sources = {target, draft / "config.json", draft / "model.safetensors"}
         with mock.patch.object(models, "hash_file", counted):
-            self.assertEqual(self.prepare(target, draft), prepared)
+            with mock.patch.object(hub, "release") as release:
+                self.assertEqual(self.prepare(target, draft), prepared)
+                release.assert_not_called()
             self.assertFalse(sources & set(hashed))
             # A new draft is prepared anew, and only its files are read; the
             # directory it replaces stays while a server holds it.
@@ -647,6 +738,404 @@ class LocalModelTest(unittest.TestCase):
             models.ModelError, f"{prepared} names no model Splash prepared"
         ):
             assembly.hold(prepared)
+
+    def test_repair_waits_for_a_server_to_release_the_damaged_assembly(self):
+        target = mlx_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        report = {"thinks": True, "efforts": ["high"], "default": "high"}
+        with mock.patch.object(upstream, "_reasoning", return_value=report):
+            prepared = self.prepare(target, draft, language_only=True)
+            _, server = assembly.hold(prepared)
+            with server:
+                damaged = assembly.verify(prepared)
+                damaged["reasoning"] = {"thinks": False, "efforts": [], "default": None}
+                (prepared / "model.json").write_bytes(models.json_bytes(damaged))
+                with self.assertRaisesRegex(models.ModelError, "while in use"):
+                    self.prepare(target, draft, language_only=True)
+                self.assertTrue(assembly.is_held(prepared))
+            self.assertEqual(self.prepare(target, draft, language_only=True), prepared)
+            self.assertEqual(assembly.verify(prepared)["reasoning"], report)
+
+    def test_local_option_probes_track_their_own_dependencies(self):
+        target = mlx_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        engine = self.root / "engine"
+        engine.write_bytes(b"one")
+        # Both checkouts exist before any preparation. A publication time
+        # alone would let the two different probes share the first result.
+        other = self.root / "other"
+        for name in upstream._PROBE_FILES:
+            path = other / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((upstream.ROOT / name).read_bytes())
+        (other / "server/chat_templates.py").write_text("# different rules")
+        first = {"thinks": True, "efforts": ["high"], "default": "high"}
+        second = {"thinks": False, "efforts": [], "default": None}
+
+        def prepare():
+            return assembly.verify(self.prepare(target, draft, language_only=True))
+
+        with (
+            mock.patch.object(upstream, "BINARY", engine),
+            mock.patch.object(
+                upstream, "_weights_auto_changes", side_effect=[None, False, True]
+            ) as weights,
+            mock.patch.object(
+                upstream, "_reasoning", side_effect=[first, second, first]
+            ) as probe,
+        ):
+            # Retry an unavailable answer, then reuse a successful False.
+            self.assertIsNone(prepare()["quantizable_weights"])
+            self.assertIs(prepare()["quantizable_weights"], False)
+            self.assertEqual(prepare()["reasoning"], first)
+            self.assertEqual((weights.call_count, probe.call_count), (2, 1))
+            engine.write_bytes(b"updated engine")
+            self.assertIs(prepare()["quantizable_weights"], True)
+            self.assertEqual((weights.call_count, probe.call_count), (3, 1))
+            with mock.patch.object(upstream, "ROOT", other):
+                self.assertEqual(prepare()["reasoning"], second)
+                self.assertEqual(prepare()["reasoning"], second)
+                with mock.patch("importlib.metadata.version", return_value="changed"):
+                    self.assertEqual(prepare()["reasoning"], first)
+                    self.assertEqual(prepare()["reasoning"], first)
+            self.assertEqual((weights.call_count, probe.call_count), (3, 3))
+
+    def test_missing_package_version_only_disables_template_reuse(self):
+        engine = self.root / "engine"
+        engine.write_bytes(b"engine")
+        with (
+            mock.patch.object(upstream, "BINARY", engine),
+            mock.patch("importlib.metadata.version", return_value=None) as version,
+        ):
+            self.assertEqual(set(upstream._local_probe_keys()), {"quantizable_weights"})
+            version.side_effect = KeyError("Version")
+            self.assertEqual(set(upstream._local_probe_keys()), {"quantizable_weights"})
+
+    def test_probe_keys_require_regular_files(self):
+        # The requirements file is only read to identify the probes.
+        # As with a broken hint, a pipe or device cannot block publication.
+        for name in upstream._PROBE_FILES:
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            if name == "install/requirements.txt":
+                path.symlink_to(os.devnull)
+            else:
+                path.touch()
+        with (
+            mock.patch.object(upstream, "ROOT", self.root),
+            mock.patch("importlib.metadata.version", return_value="1"),
+        ):
+            self.assertEqual(upstream._local_probe_keys(), {})
+
+    def test_records_probes_and_digests_reject_special_files_on_open(self):
+        # A device exercises the same check as a pipe without risking a
+        # blocked test if the nonblocking open is accidentally removed.
+        prepared = self.models / ".resolved" / "replacement"
+        prepared.mkdir(parents=True)
+        source = prepared / "model.json"
+        source.symlink_to(os.devnull)
+        with mock.patch.object(os, "open", wraps=os.open) as opened:
+            with self.assertRaisesRegex(models.ModelError, "regular file"):
+                models.read_json(source)
+            with self.assertRaisesRegex(OSError, "regular file"):
+                models.sha256(source)
+            self.assertFalse(assembly.is_held(prepared))
+            with self.assertRaisesRegex(models.ModelError, "regular file"):
+                assembly.hold(prepared)
+            self.assertEqual(opened.call_count, 4)
+            for call in opened.call_args_list:
+                self.assertTrue(call.args[1] & os.O_NONBLOCK)
+
+    @contextlib.contextmanager
+    def shard_cache_hint(self):
+        with (
+            mock.patch("sys.platform", "darwin"),
+            mock.patch.object(fcntl, "F_NOCACHE", 1, create=True),
+            mock.patch.object(fcntl, "fcntl") as hint,
+        ):
+            yield hint
+
+    def test_read_ahead_only_for_large_local_safetensors_without_a_digest(self):
+        shard = self.root / "large.safetensors"
+        small = self.root / "small.safetensors"
+        gguf = self.root / "large.gguf"
+        cached = self.root / "cached.safetensors"
+        blob = self.root / "blobs" / ("a" * 64)
+        blob.parent.mkdir()
+        blob.write_bytes(b"already identified")
+        cached.symlink_to(blob)
+        shard.write_bytes(b"a" * (4 << 20) + b"b" * (4 << 20) + b"tail")
+        small.write_bytes(b"small")
+        gguf.write_bytes(b"gguf")
+        # Give the scheduler large sizes while keeping the fixtures small.
+        size = 512 << 20
+        sizes = {shard: size, small: size - 1, gguf: size, cached: size}
+        expected = {path: assembly.file_record(path) for path in sizes}
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch("server.chat_templates.reasoning_dependencies"),
+            self.shard_cache_hint() as hint,
+        ):
+            self.assertEqual(upstream._parallel_file_records(sizes, None), expected)
+            hint.assert_not_called()
+            actual = upstream._parallel_file_records(sizes, DENSE.name)
+            self.assertEqual(actual, expected)
+            previous = {"files": {p.name: entry for p, entry in actual.items()}}
+            self.assertEqual(
+                upstream._file_records(previous, sizes, preload_family=DENSE.name),
+                expected,
+            )
+            hint.assert_called_once()
+
+    def test_unavailable_read_ahead_hashes_the_whole_shard(self):
+        from threading import Event
+
+        shard = self.root / "target.safetensors"
+        shard.write_bytes(b"all bytes")
+        expected = assembly.file_record(shard)
+
+        def record():
+            return assembly.file_record(shard, cancelled=Event(), read_ahead=True)
+
+        with self.shard_cache_hint() as hint:
+            with mock.patch.object(assembly, "fcntl", object()):
+                self.assertEqual(record(), expected)
+            with mock.patch("mmap.mmap", side_effect=MemoryError):
+                self.assertEqual(record(), expected)
+            with mock.patch("threading.Thread.start", side_effect=RuntimeError):
+                self.assertEqual(record(), expected)
+            hint.assert_not_called()
+            hint.side_effect = OSError("cache hint unsupported")
+            self.assertEqual(record(), expected)
+            hint.assert_called_once()
+            shard.unlink()
+            shard.symlink_to(os.devnull)
+            with self.assertRaisesRegex(OSError, "regular file"):
+                record()
+
+    def test_read_ahead_short_reads_eof_and_errors(self):
+        from threading import Event
+
+        shard = self.root / "target.safetensors"
+        shard.write_bytes(b"abcdefgh")
+        expected = assembly.file_record(shard)
+        chunks = iter((b"abc", b"defg", b"h", b""))
+
+        def read(buffer):
+            chunk = next(chunks)
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+
+        cancelled = Event()
+
+        def record():
+            return assembly.file_record(shard, cancelled=cancelled, read_ahead=True)
+
+        def cancel(buffer):
+            cancelled.set()
+            return 1
+
+        with (
+            self.shard_cache_hint(),
+            mock.patch.object(models, "open_regular_file") as opened,
+        ):
+            stream = opened.return_value.__enter__.return_value
+            stream.readinto.side_effect = read
+            self.assertEqual(record(), expected)
+            for error in (OSError("read failed"), RuntimeError("read failed")):
+                stream.readinto.side_effect = [1, error]
+                with self.assertRaises(type(error)) as raised:
+                    record()
+                self.assertIs(raised.exception, error)
+            stream.readinto.side_effect = [1, None]
+            with self.assertRaises(BlockingIOError):
+                record()
+            stream.readinto.side_effect = cancel
+            stream.readinto.reset_mock()
+            with self.assertRaisesRegex(InterruptedError, "cancelled"):
+                record()
+            stream.readinto.assert_called_once()
+
+    def test_only_new_local_shards_overlap_imports_with_digests(self):
+        from threading import Event, current_thread
+
+        target = mlx_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        for directory in (target, draft):
+            with (directory / "model.safetensors").open("ab") as stream:
+                stream.truncate(8 * 1024 * 1024)
+        expected = {"thinks": True, "efforts": ["high"], "default": "high"}
+        hashing, imported = Event(), Event()
+        overlap = []
+        read = assembly.file_record
+
+        def digest(path, *args, **kwargs):
+            if kwargs.get("cancelled") is not None:
+                hashing.set()
+                self.assertTrue(imported.wait(5))
+            return read(path, *args, **kwargs)
+
+        def preload():
+            overlap.append((current_thread(), hashing.wait(5)))
+            imported.set()
+            # A speculative failure cannot decide the real probe's result.
+            raise ImportError("retry during publication")
+
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(assembly, "file_record", digest),
+            mock.patch("server.chat_templates.reasoning_dependencies", preload),
+            mock.patch.object(upstream, "_reasoning", return_value=expected) as probe,
+        ):
+            prepared = self.prepare(target, draft, language_only=True)
+            self.assertEqual(self.prepare(target, draft, language_only=True), prepared)
+            record = assembly.verify(prepared, full=True)
+            self.assertEqual(record["reasoning"], expected)
+        self.assertEqual(overlap, [(current_thread(), True)])
+        self.assertEqual(probe.call_count, 1)
+
+    def test_interrupted_preload_cancels_the_shard_readers(self):
+        from threading import Event
+
+        paths = [self.root / "first", self.root / "other"]
+        for path in paths:
+            with path.open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024)
+        started, aborted = Event(), Event()
+
+        def digest(path, *, cancelled):
+            started.set()
+            if cancelled.wait(5):
+                aborted.set()
+
+        def stop():
+            started.wait(5)
+            raise models.Stopped(2)
+
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(assembly, "file_record", digest),
+            mock.patch("server.chat_templates.reasoning_dependencies", stop),
+            self.assertRaises(models.Stopped),
+        ):
+            upstream._file_records(None, paths, preload_family=DENSE.name)
+        self.assertTrue(aborted.is_set())
+
+    def test_independent_shards_are_recorded_by_path_and_rechecked(self):
+        paths = []
+        for index in range(3):
+            path = self.root / f"large-{index}"
+            with path.open("wb") as stream:
+                stream.write(bytes([index]))
+                stream.truncate((9 + index) * 1024 * 1024)
+            paths.append(path)
+        expected = {p: assembly.file_record(p) for p in paths}
+        records = upstream._file_records(None, iter(paths))
+        self.assertEqual(records, expected)
+        previous = {"files": {p.name: entry for p, entry in records.items()}}
+        changed = paths[1]
+        changed.write_bytes(b"updated")
+        expected[changed] = assembly.file_record(changed)
+        with mock.patch.object(models, "sha256", wraps=models.sha256) as digest:
+            self.assertEqual(upstream._file_records(previous, paths), expected)
+            digest.assert_called_once_with(changed)
+
+    def test_replacing_two_large_shards_only_queues_the_changed_files(self):
+        from threading import Barrier
+
+        paths = [self.root / f"shard-{i}" for i in range(3)]
+        for path in paths:
+            with path.open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024)
+        old = {"files": {p.name: assembly.file_record(p) for p in paths}}
+        for path in paths[1:]:
+            with path.open("ab") as stream:
+                stream.write(b"changed")
+        expected = {path: assembly.file_record(path) for path in paths}
+        pair = Barrier(2)
+        read = assembly.file_record
+
+        def together(path, *args, **kwargs):
+            self.assertIn(path, paths[1:])
+            pair.wait(timeout=5)
+            return read(path, *args, **kwargs)
+
+        with mock.patch.object(assembly, "file_record", together):
+            self.assertEqual(upstream._file_records(old, iter(paths)), expected)
+            current = {"files": {p.name: entry for p, entry in expected.items()}}
+            self.assertEqual(upstream._file_records(current, paths), expected)
+
+    def test_digest_worker_shortage_retries_after_joining_active_readers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        paths = [self.root / "first", self.root / "second"]
+        for path in paths:
+            with path.open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024)
+        expected = {path: assembly.file_record(path) for path in paths}
+        submit = ThreadPoolExecutor.submit
+        record = assembly.file_record
+        started, stopped = Event(), Event()
+
+        def limited(pool, function, path, **kwargs):
+            if path == paths[1]:
+                self.assertTrue(started.wait(5))
+                raise RuntimeError("can't start new thread")
+            return submit(pool, function, path, **kwargs)
+
+        def read(path, *, cancelled=None):
+            if cancelled is not None:
+                started.set()
+                self.assertTrue(cancelled.wait(5))
+                stopped.set()
+                raise InterruptedError("cancelled")
+            self.assertTrue(stopped.is_set())
+            return record(path)
+
+        with (
+            mock.patch.object(ThreadPoolExecutor, "submit", limited),
+            mock.patch.object(assembly, "file_record", read),
+        ):
+            self.assertEqual(upstream._file_records(None, paths), expected)
+
+    def test_digest_read_failure_is_not_retried_as_a_worker_shortage(self):
+        self.check_reader_cancellation(1, models.ModelError("read failed"))
+
+    def test_parallel_digest_interrupt_stops_active_readers(self):
+        self.check_reader_cancellation(0, models.Stopped(2))
+
+    def test_later_shard_failure_cancels_the_longest_digest(self):
+        self.check_reader_cancellation(1, OSError("smaller shard failed"))
+
+    def check_reader_cancellation(self, failed, error):
+        from threading import Event
+
+        paths = [self.root / "first", self.root / "other"]
+        for index, path in enumerate(paths):
+            with path.open("wb") as stream:
+                stream.truncate((10 - index) * 1024 * 1024)
+        started, aborted = Event(), Event()
+        file_record = assembly.file_record
+
+        def read(path, *args, **kwargs):
+            if path == paths[failed]:
+                self.assertTrue(started.wait(5))
+                raise error
+            started.set()
+            # The main thread must signal the other reader before joining it.
+            self.assertTrue(kwargs["cancelled"].wait(5))
+            with self.assertRaises(InterruptedError):
+                file_record(path, *args, **kwargs)
+            aborted.set()
+
+        with (
+            mock.patch.object(assembly, "file_record", read),
+            self.assertRaises(type(error)) as raised,
+        ):
+            upstream._file_records(None, paths)
+        self.assertIs(raised.exception, error)
+        self.assertTrue(aborted.is_set())
 
     def test_a_files_digest_is_read_before_the_installation_lock(self):
         # A file's first digest is read before the installation lock, which

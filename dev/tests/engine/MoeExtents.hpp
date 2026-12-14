@@ -21,7 +21,7 @@ namespace splash::test {
 inline void requireMoeExtents(metal::MetalBackend &backend, const ops::MoeBuffers &buffers,
                               const ops::BlockMoeWeights &weights, const ops::MoePlan &plan) {
   constexpr std::array<uint64_t, ops::kMoeScratchFields.size()> elements{4, 4, sizeof(MoeTileDescriptor), 4, 4,
-                                                                          4, 4, 2, 2, 2, 1, 8, 1, 8};
+                                                                          4, 4, 2, 2, 2, 1, 8};
   const auto encode = [&](metal::CommandGraph &graph, const ops::MoeBuffers &changed) {
     addMoeStep(graph, changed, weights, plan);
   };

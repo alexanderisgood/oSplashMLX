@@ -83,10 +83,9 @@ struct MoeShape final {
   MoeRouter router = MoeRouter::Softmax;
   uint32_t sharedSlices = 1;
   bool sharedGate = true;
-  // Whether every block's experts are resident and in a routing and formats
-  // the int8 expert passes take (moeInt8Experts and RuntimeGeometry::from):
-  // its prefill plans then run the int8 passes and size their scratch
-  // (MoeConfig::int8Passes).
+  // Whether the model enables INT8 expert passes for every block's routing
+  // and formats (moeInt8Experts and RuntimeGeometry::from). Eligible
+  // prefill plans then run those passes and size their scratch.
   bool int8Experts = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
   // bias (BlockMoeWeights::selectionBias) and scales its weights by
@@ -320,8 +319,6 @@ struct MoeWorkspace final {
   uint64_t expertOutputBytes = 0;
   uint64_t inputCodesBytes = 0;
   uint64_t inputScalesBytes = 0;
-  uint64_t groupedCodesBytes = 0;
-  uint64_t groupedScalesBytes = 0;
   bool operator==(const MoeWorkspace &) const = default;
 };
 
@@ -334,11 +331,10 @@ struct MoeScratch final {
   // the expert passes' grids (MoeTileCount). Then the grouped rows, one per
   // route, each tile's following the tile before it's (MoeTileDescriptor):
   // the route at each grouped row, each route's grouped row, and the grouped
-  // rows' inputs, intermediates and outputs, whatever the tile; the inputs
-  // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
-  // may read past its live rows (moe_expert_slab.h). The router parks its
-  // fp32 scores in groupedInput until the gather claims it; a narrow step's
-  // holds the scores alone, its gate/up pass reading its rows in place.
+  // rows' inputs, intermediates and outputs. Staged matmuls may read past
+  // live rows of the last input and intermediate tile (moe_expert_slab.h).
+  // Only a wide staged gather reuses groupedInput after the router's fp32
+  // scores. Narrow and INT8 passes need space for the scores alone.
   metal::MetalBuffer tileDescriptors;
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
@@ -351,12 +347,9 @@ struct MoeScratch final {
   metal::MetalBuffer expertIntermediate;
   metal::MetalBuffer expertOutput;
   // The int8 passes' (MoeConfig::int8Passes): the chunk's input rows as int8
-  // codes and their scales per 64 inputs, and the gathered inputs,
-  // a row per route. Empty for plans without them.
+  // codes and scales per 64 inputs. Gate and up read through groupedRoutes.
   metal::MetalBuffer inputCodes;
   metal::MetalBuffer inputScales;
-  metal::MetalBuffer groupedCodes;
-  metal::MetalBuffer groupedScales;
 };
 
 // Each scratch buffer with the workspace field that sizes it, in field order.
@@ -365,7 +358,7 @@ struct MoeScratchField final {
   uint64_t MoeWorkspace::*bytes;
   const char *name;
 };
-inline constexpr std::array<MoeScratchField, 14> kMoeScratchFields{{
+inline constexpr std::array<MoeScratchField, 12> kMoeScratchFields{{
     {&MoeScratch::selectedExperts, &MoeWorkspace::selectedExpertsBytes, "MoE selected experts"},
     {&MoeScratch::routingWeights, &MoeWorkspace::routingWeightsBytes, "MoE routing weights"},
     {&MoeScratch::tileDescriptors, &MoeWorkspace::tileDescriptorsBytes, "MoE tile descriptors"},
@@ -378,8 +371,6 @@ inline constexpr std::array<MoeScratchField, 14> kMoeScratchFields{{
     {&MoeScratch::expertOutput, &MoeWorkspace::expertOutputBytes, "MoE expert output"},
     {&MoeScratch::inputCodes, &MoeWorkspace::inputCodesBytes, "MoE input codes"},
     {&MoeScratch::inputScales, &MoeWorkspace::inputScalesBytes, "MoE input scales"},
-    {&MoeScratch::groupedCodes, &MoeWorkspace::groupedCodesBytes, "MoE grouped codes"},
-    {&MoeScratch::groupedScales, &MoeWorkspace::groupedScalesBytes, "MoE grouped scales"},
 }};
 static_assert(sizeof(MoeWorkspace) == kMoeScratchFields.size() * sizeof(uint64_t) &&
               sizeof(MoeScratch) == kMoeScratchFields.size() * sizeof(metal::MetalBuffer),
@@ -394,9 +385,9 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // The tile applies to grouping, gather and the expert passes together;
 // changing it never changes the physical rows in a command. Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
-// per expert, and on M64 tiles where a prefill chunk's average the device's
-// MoeCalibration::wideTileRoutes (selectMoe). INT8 covers each 64-row group
-// with two M32 tiles. The staged M64 passes support up to one shared slice.
+// per expert, and on M64 tiles where a staged prefill chunk reaches the
+// device's MoeCalibration::wideTileRoutes (selectMoe). INT8 groups in M32
+// tiles. The staged M64 passes support up to one shared slice.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // The device's policy for a MoE plan, which the execution plans derive.
@@ -406,7 +397,7 @@ struct MoeConfig final {
   // The router's float tile; the execution plans derive it from the device,
   // the plan's rows and the router's format (selectFloatTile).
   FloatTile ggufRouterTile = FloatTile::Simdgroup;
-  // A resident block's prefill passes on int8 activations where its expert
+  // A block's prefill passes on int8 activations where its expert
   // routed projections are af4g64, af5g64 or af6g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
   // The K partitions of the 8-row gate/up and down passes
@@ -420,8 +411,16 @@ struct MoeConfig final {
   uint32_t narrowRows = MOE_NARROW_ROWS;
   // Two K partitions per 16 x 32 register-decoded matrix fragment.
   bool matrixPasses = false;
+  // A device with a short matrix kernel for resident AF5G64 experts.
+  bool pairedMatrix = false;
   bool operator==(const MoeConfig &) const = default;
 };
+
+// A compact tail can retain a longer chunk's accelerator router. Its
+// first tile requires 16 input and score rows. Only live rows route.
+[[nodiscard]] constexpr uint32_t moeRouterRows(uint32_t rows, FloatTile tile) noexcept {
+  return rows && tile == FloatTile::NeuralAccelerator ? std::max(16u, rows) : rows;
+}
 
 // Constructed by the operator so workspace sizing and encoding use the same plan.
 class MoePlan final {
@@ -436,11 +435,27 @@ public:
   // Both narrow gate/up passes read the step's rows in place.
   [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
   [[nodiscard]] bool inPlaceInput() const noexcept { return narrow(); }
-  // The rows of the input the plan reads: its rows, or the rows of a narrow
-  // step's in-place matmul (moe_matmul_rows), past its rows those of no
-  // route, whose sums it discards.
+  // The paired entry points take precisely the validated 2048 x 512
+  // geometry and format family. Any other block uses the M16 entries.
+  [[nodiscard]] bool usesPairedMatrix(const BlockMoeWeights &weights) const noexcept {
+    constexpr MoeShape resident{.hiddenSize = 2048, .experts = 256, .expertsPerToken = 8,
+                                .expertIntermediateSize = 512, .int8Experts = true};
+    const auto matches = [](const BlockExpertProjection &p) {
+      return p.routed.formatId == GGUF_FMT_AF5G64 && p.shared.formatId == GGUF_FMT_AF8G128;
+    };
+    return config_.pairedMatrix && config_.matrixPasses && inPlaceInput() &&
+           rows_ > GGUF_COLUMN_ROWS && rows_ <= 8 && shape_ == resident &&
+           // A unique layout in a streamed model has a load table even
+           // when its block stays resident. Keep its decode path fixed.
+           !weights.stream && !weights.loadSlotTable && weights.slots == resident.experts &&
+           weights.router.formatId == GGUF_FMT_BF16 &&
+           matches(weights.gate) && matches(weights.up) && matches(weights.down);
+  }
+  // The input contains both the router tile and the live rows, including
+  // any padding read by the narrow in-place matmul (moe_matmul_rows).
   [[nodiscard]] uint32_t inputRows() const noexcept {
-    return narrow() && !config_.matrixPasses ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
+    const uint32_t matmul = narrow() && !config_.matrixPasses ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
+    return std::max(matmul, moeRouterRows(rows_, config_.ggufRouterTile));
   }
   [[nodiscard]] const MoeWorkspace &workspace() const noexcept {
     return workspace_;
@@ -471,6 +486,9 @@ struct MoeBuffers final {
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
   // inputCodes and inputScales already describe input, with scale stride rows.
+  // These tables must survive from their producer through addRouted, one
+  // per live chunk. Otherwise addResident (addRouted for a resident block)
+  // produces them once before either INT8 grid runs.
   bool inputQuantized = false;
 };
 
@@ -509,8 +527,9 @@ struct MoE final {
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step's routing (addRouting: the router, the selection and the
   // grouping into tiles), the load of its streamed experts, and its routed
-  // work (the gather but a narrow step's, MoePlan::narrow, the expert passes
-  // and the combine). A streamed block's runs the gather and the passes over
+  // work (input preparation, the expert passes and the combine). Input
+  // preparation gathers wide staged rows or quantizes unprepared INT8
+  // input. A streamed block runs that preparation and the passes over
   // the tiles of experts resident before the load beside it (addResident, as
   // MoeExpertStream::addLoad's `beside`), the rest after it (addRouted); a
   // resident block's runs all of it after the routing (addRouted). Steps
@@ -542,7 +561,8 @@ struct MoE final {
   // The routing of `rows` rows of `input` by a block's `router`,
   // `sharedScalarGate` (unread without shape.sharedGate) and `selectionBias`
   // (unread without shape.selectionBias): the router's fp32
-  // scores in `scores` (rows of shape.routerWidth()), then each row's top-k
+  // scores in `scores` (moeRouterRows rows of shape.routerWidth(), the
+  // input padded to the same row count), then each live row's top-k
   // experts and the shared slices with their routing weights in `selected`
   // and `routingWeights` (shape.routesPerToken() per row).
   static void addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,

@@ -17,6 +17,7 @@
 #import <Foundation/Foundation.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -627,8 +628,11 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
-  // So is auto's activations line: bf16 activations, asked for or a model's default, compute other pages and states.
-  if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  // Keep auto's omitted line and bf16's literal line stable. A start that
+  // permits streamed INT8 expert prefill uses a separate cache even when
+  // the first request doesn't exercise that path.
+  if (identity.activations != ops::Int8Activations::On)
+    canonical << "activations " << ops::activationsName(identity.activations) << '\n';
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -746,8 +750,22 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto currentPressure = [pressure = config.memoryPressure] {
     return pressure ? pressure() : MemoryPressure::Normal;
   };
-  const auto admitMetalOperation = [throwIfCancelled, currentPressure,
-                                    hostMemory = config.hostMemory, hostReserveBytes] {
+  // The engine budget still charges the entire row cache. Hold back its
+  // unwritten slots in the host checks too. Read the counter first so a
+  // fill during the probe stays reserved through that sample. As with
+  // other allocations, this relies on the host estimate reflecting pages
+  // written before the probe.
+  auto deferredRows = std::make_shared<std::atomic<uint64_t>>(0);
+  const MemoryGovernor::HostMemoryProvider hostMemory = [probe = config.hostMemory, deferredRows] {
+    const uint64_t pending = deferredRows->load(std::memory_order_acquire);
+    auto host = probe();
+    if (host && pending) {
+      host->available = saturatingSubtract(host->available, pending);
+      host->spare = saturatingSubtract(host->spare, pending);
+    }
+    return host;
+  };
+  const auto admitMetalOperation = [throwIfCancelled, currentPressure, hostMemory, hostReserveBytes] {
     throwIfCancelled();
     requireStartupHeadroom(hostMemory, hostReserveBytes, currentPressure());
   };
@@ -1122,17 +1140,16 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   AneFfnModel splitModel;
   // Readies the model as it loaded: the expert store's bytes above the floor
   // it starts at are held back, as the engine's plan charges the store at its
-  // cap and the weights' allocations count its floor alone; the PLE row cache
-  // takes all of its host memory now, before the checks of the host that the
-  // start and the expert store's growth make, which see it whole from here
-  // on rather than as rows fill it; and the split's side is that model's.
+  // cap and the weights' allocations count its floor alone. An automatic
+  // PLE cache reserves its remaining slots in the host probe above.
+  // A cache given an explicit size commits all of its pages now.
   const auto ready = [&] {
     if (const model::ExpertStore *store = loaded.expertStore()) {
       const model::ExpertStoreStats stats = store->stats();
       hostHeldBackBytes = stats.capBytes - stats.liveBytes;
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
-      table->commit();
+      table->commit(config.pleMemory.mode == StreamedSetting::Mode::Auto ? deferredRows : nullptr);
     splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
   };
 
@@ -1256,7 +1273,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // only beyond them, and elastic state and KV never grow into them. The
     // split only moves bytes from KV to fixed runtime memory, so the governor
     // is the same with it or without.
-    auto memoryGovernor = std::make_unique<MemoryGovernor>(*backend, memoryPlan.breakdown(), config.hostMemory);
+    auto memoryGovernor = std::make_unique<MemoryGovernor>(*backend, memoryPlan.breakdown(), hostMemory);
     if (config.memoryPressure)
       memoryGovernor->setPressure(config.memoryPressure());
     // What the start allocates, the KV runway, the arenas and the warmup, is
@@ -1496,6 +1513,7 @@ void RuntimeResources::adoptPersistentCache() {
 }
 
 void RuntimeResources::beginServing() {
+  if (model::ExpertStore *store = model_.expertStore()) store->finishWarmup();
   startScope_.reset();
   memoryGovernor_->ledger().close(startClaim_);
   CacheDirectory *directory = persistentCache_.directory.get();

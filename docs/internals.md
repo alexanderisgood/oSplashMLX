@@ -307,9 +307,31 @@ model, on a thread per core (`parallelFor`); a thread stages at most 4 MiB of a
 source at a time (1 MiB of a repack's rows, `kChunkReadBytes`, so that a chunk
 keeps enough reads in flight for the disk's rate), and a GGUF image the rows of
 one chunk of a repack, at most 32 MiB (`kGgufRepackStagingBytes`), for the
-`gguf_repack` kernel, which writes
-the planes into the image. An image's writer holds two such stagings and
-stages the next chunk while the GPU writes the last (`pipelineChunks`), so its
+`gguf_repack` kernel, which writes the planes into the image.
+
+For draft projections the reader targets 1 MiB of BF16 input per batch.
+Adjacent whole-row reads can share a boundary page within the tensor.
+On arm64 the reader checks eight BF16 values per vector. A non-finite
+weight or an overflow in the FP32 range calculation fails the load.
+The quantizer computes codes in FP32, rounds ties away from zero and
+packs two codes per byte. Each group of 64 weights takes 36 bytes,
+including the scale and bias rounded separately to BF16.
+
+For an unpermuted MLX affine projection with one source and whole rows, the
+reader stages the codes, scales and biases in separate spans.
+`gguf_repack_affine_planes` reads each span from its own byte offset and
+writes the same image, saving the CPU a pass interleaving the blocks.
+For aligned output planes and AF5G64 projections with 512 or 2048 input
+columns, `gguf_repack_af5g64` uses the streamed expert kernel's conversion
+loop. Each thread reads two 64-column blocks from the same row and
+writes four groups of codes and two scale and bias pairs.
+For a projection spanning multiple chunks, the reader aligns each span
+to its source file's 16 KiB pages when the padding fits without increasing
+the staging size or command count. This lets full pages bypass the buffer
+cache. Neighboring chunks may read one shared page per span. Reads stop
+at the tensor boundaries.
+An image's writer uses up to two staging buffers. It stages the next
+chunk while the GPU writes the last (`pipelineChunks`), so its
 reads do not wait for the GPU. Once an image is written, its writer checks that no
 source file it read was written since it was opened
 (`WeightSource::checkUnchanged`), so a source changed in place fails the load
@@ -373,11 +395,31 @@ refuses a model whose images, with the pipeline and runtime reserves, one
 lane's state, the KV runway and any disk tier state staging, exceed the hard
 budget, so a model that can never fit is not loaded.
 
+The runtime shares temporary storage between prompt processing and
+decoding. `shared_prefill_bytes` includes one region sized for the larger
+of the two needs. `shared_decode_bytes` includes only the decode allocations
+outside that region. Qwen4 uses the same rule for its own scratch. Hidden
+rows carried between passes, captured states, page tables, counters and
+the QSA records needed by a commit have separate storage. The standalone
+decode benchmark owns its whole region.
+
+The scheduler waits for a batch ticket to finish before submitting another
+command. A decode between prompt passes can reuse the transient region.
+Within the final pass the initial output head runs after every draft context
+has consumed its inputs. While the host prepares masks, a constrained
+decode retains its logits or, for a deferred vocabulary projection, its
+final hidden rows. Even with the GPU idle, the runtime refuses a
+second submission until the constrained ticket releases those buffers.
+
 When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
 `WeightResidency`, `WeightImages::release`): their buffers are freed, the
 weights' views stay the same handles, and a command that binds released memory
-fails (`MetalBackend::releaseMemory`). While it then holds no request, the
+fails (`MetalBackend::releaseMemory`). The shared prefill and decode arenas
+and the target's own step scratch go too. On the next request they come back
+in one admission after the images and before the expert store. Their rotary
+tables, counters and page views are built again. The pipelines and measured
+step costs remain available. While it then holds no request, the
 engine gives back its prefix cache as well, written to the SSD cache first
 where that cache takes the writes ([memory rules](#memory-rules)). The next
 request waits while the same
@@ -572,22 +614,85 @@ us at one to four lanes on the register tile, its native rows 5.2, 6.3, 7.4 and
 weights DRAM-cold). The GDN convolution and time-step bias become bf16 under
 the exact rule.
 
-A prefill command's last layer outputs only the rows something reads: one row
-per sequence, its last (the head's input and the finiteness check), unless the
-draft reads that layer. Every row still writes its KV. The tile that holds each
+On the chunked WY path, GDN preparation reads complete 32-token chunks
+directly from the strided query, key and value buffers. A short final chunk
+uses each head's unwritten W and U space to pad its own queries and keys.
+The padded values reuse the Gram matrix's storage after the solve. Each
+SIMD group solves two sets of four columns, pairing early columns with
+late ones and preserving the order of the operations within each column.
+
+The engine applies the 64-token cutoff for compact WY to each run between
+saved states. A 97-token prompt with a replay point at 96 therefore runs
+96 rows with WY and one sequentially. Restoring that point for the same
+prompt also runs the final row sequentially. A skipped checkpoint leaves
+the scan intact.
+
+Standalone FP32 prefills can take snapshots between complete 32-token
+chunks while keeping the scan chosen for the entire sequence. With BF16
+state or any capture inside a chunk, each run chooses its own scan.
+
+The prefill arena reserves one WY workspace for the largest run between
+state captures. On Qwen3.8-27B the default compact scan needs 55 MiB for
+2,047 rows. A full 2,048 rows uses the same 64 chunks and saves the 256 KiB
+of padded queries and keys. Sequences and chunks reuse the workspace in
+order. After the last scan of each sequence, its gate can write the BF16
+output over its own value rows. The INT8 gate writes directly to the
+projection's codes and scales.
+
+The dense FFN gate and intermediate rows occupy separate parts of the
+same space that the mixer used. This saves 68 MiB on Qwen3.8-27B. With
+the Neural Engine split, the GPU finishes using both before the next
+mixer starts. The pending join needs only the output and the split's
+own buffers.
+
+On a 16-row matrix expert, a tile with at most eight live rows fits both
+K partitions in one fragment. Each partition writes its own half. After
+one barrier the gate, up and down passes add the partition sums in the
+same order as a larger tile. The column path keeps the sums in registers
+until it has finished selecting the weight format.
+
+On a 20-core Apple10 GPU, a resident 2048 by 512 block with a BF16 router,
+eight of 256 AF5G64 experts and a gated AF8G128 shared slice has a shorter
+matrix path for decode steps of three through eight rows. The gate/up
+grid starts with the shared slice and gives matrix tiles priority within
+each group of 32 descriptors. The descriptors themselves retain their
+original order, so each route still runs the same kind of tile.
+
+Each SIMD group of the down pass owns sixteen columns. For a matrix tile,
+it places the even and odd groups of 32 inputs in opposite halves of the
+left and right operands. The two diagonal blocks of the product then hold
+both K partitions for the same eight rows and sixteen columns. For a
+one- or two-row tile, each half of the SIMD group walks one contiguous
+half of K. Both paths add the two sums in the original FP32 order and
+apply the expert scale before rounding to BF16.
+
+Where the last layer supports a compact readout, prefill computes only the
+last output row per sequence for the head and the finiteness check. This
+requires a draft that does not read the other outputs of that layer. Every row still writes its KV. The tile that holds each
 read row attends on its sequence's split count and kernels
 (`PagedAttention::lastTiles`), its reduce writes the read rows compacted
 (`AttentionOutput::Last`), and its o-projection, norm and FFN run on them,
 on the chunk's projection configurations
 (`Linear::plan` of a chunk's rows), so a dense target's read rows keep
-their bits where the GPU runs the layer. A MoE block runs the plan of the read
-rows, whose routes then see
+their bits where the GPU runs the layer. The usual MoE path replans for the read rows. Their routes then see
 fewer rows of their experts and sum in another order (abi/MoE.h), so a MoE
 target's read rows are not bitwise the whole chunk's: their next-token KL is
 about 1e-8, against about 1e-3 between the same prompts at other batch widths.
 The Neural Engine split, which takes whole chunks, leaves the read rows to the
 GPU, so in a chunk it takes their last FFN rounds as the GPU's alone. On a
 16-core M5 Pro this takes about 2% off the 35B's prefill of 8K tokens.
+
+Qwen4-35B can keep the original chunk's arithmetic for its last row
+(`Qwen4ExpTarget::canCompactLastRow`). This requires one sequence filling
+one chunk of at least 192 rows, a paired attention mix, INT8 projections
+and resident INT8 experts. Looped adapters, spilled KV and a draft capture
+of the final layer keep the full path. After the preceding draft capture,
+the indexer, QKV projection and KV writes still cover the chunk. Only the
+last attention result is needed for the output projection, the following
+mixes and the FFN. They keep the chunk's projection and router tiles.
+The accelerator router has room for 16 rows, but only the first row
+selects experts. The final result returns to the sequence's original
+last row.
 
 A decode step's rows are laid out on the GPU by its draft's selector
 (`ops::DraftSelector::addVerifyRows`): each lane's first row among the step's
@@ -618,9 +723,21 @@ of a step of T rows, from each lane's chances (its draft's rows' estimates in
 its last cycle and its host chain's) and the cost the start measured for the
 class of steps T falls in (`ops::ExecutionPlans::decodeRowClasses`) plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
-cost k its cycles fit (`model::StepCosts::observeContext`); a lane
-holds at most eight of them unless the lanes' chances give one lane more, and
-sixteen then, which the selector packs in lane order.
+cost k its cycles fit (`model::StepCosts::observeContext`). The host compares
+lane caps of eight and sixteen rows. A ninth row in a lane with a long
+history may earn less per millisecond than filling another lane's first
+eight rows. The selector packs the chosen rows in lane order.
+
+For a resident model, a fully verified automatic step can update its
+base price and the cost of reading history. The table absorbs 5% of
+the residual after the history charge. At least a thousand token-passes
+are required to teach the history cost. A cycle above 2.5 times its
+predicted duration cannot change either estimate. After a jump to a
+longer prompt, the predicted history charge alone can exceed the whole
+observed duration. In this case, or below 40% of the prediction, a
+positive excess over the base price can correct the history estimate
+alone. A high charge would otherwise exclude every subsequent sample
+at the new length.
 
 A decode step's target forward is the prompt forward (`QwenTarget::addPrefill`
 over a chunk whose `decode` names the step's own buffers,
@@ -634,12 +751,13 @@ decode scan from each lane's state along its tree into its tape, where a
 prompt sequence scans its rows from its states into theirs; its attention
 over spilled K/V reads the lists those reads locate, where a prompt
 sequence's reads staging; its MoE routes its lanes' rows alone; every
-row is read, so the forward's end runs the head over every row and the draft
-captures every row of the layers it reads; and the Neural Engine split takes
-prompt chunks alone. Norms and producers write each projection's input as its
-plan takes it, the register tile's table on the decode tiles, a prompt
-chunk's as a decode step's. A
-lane's verify block is a tree (`metal/abi/VerifyTree.h`, a row's parent,
+row feeds the vocabulary head, which a constrained step can defer until
+commit. The draft captures every row of the layers it reads. The Neural
+Engine split takes prompt chunks alone. In both prefill and decode,
+norms and producers write each projection's input in the layout its
+plan expects, including the register tile's table.
+
+A lane's verify block is a tree (`metal/abi/VerifyTree.h`, a row's parent,
 depth and ancestors' mask), which the draft's selector writes with
 each row's token, its verify input: a row's penalties count the draft tokens
 of its path, a thinking cutoff applies by depth, acceptance follows from the
@@ -654,6 +772,12 @@ packed row's at its lane's anchor position plus the row's depth
 makes a row at that position, bit for bit (`rope-tables`), so a tree row off
 its lane's first chain rotates at its own position; the cycle's start builds
 the draft's rows alone.
+
+For Qwen4 with a streamed PLE table, the host already knows the token at
+each lane's anchor. It hashes that token with the request history and
+hints those table rows to the SSD readers before the draft runs. A cache
+hit needs no read batch. Verification still computes all the row IDs on
+the GPU and fetches any missing rows, even when a hint was dropped.
 
 A lane's verify block holds up to 16 rows (`SPLASH_TARGET_VERIFY_ROWS`): its
 anchor and the rows proposed after it, a tree, each row's place in it (its
@@ -717,12 +841,13 @@ engine or the models branches on the GPU:
   blocks. `Linear` and `ExecutionPlans` hold the device's calibration and plan
   through them.
 
-One setting sits beside the measured row: `Int8Activations`
-(`runtime/ops/Linear.hpp`; `splash serve --activations`, on at `auto`, off at `bf16`; where a start gives neither,
-its model's family's default, `QwenTargetDimensions::activations`: `auto` for every family but Inkling-2, whose
-prefill gains little from it and whose default is `bf16`),
-whether a plan may round activations to int8 where an int8-activation path of
-rules 1, 2 and 5 takes them. The engine decides it once for `ExecutionPlans`,
+`Int8Activations` (`runtime/ops/Linear.hpp`) specifies whether the
+plans in rules 1, 2, 4 and 5 may round activations to int8.
+`splash serve --activations` accepts `auto`, `auto-streamed` and `bf16`.
+The first two enable INT8 where eligible. Only `auto-streamed` permits
+INT8 expert prefill with a streamed store. With no explicit setting,
+`ModelDescriptor::activations` selects `auto` or `bf16` for the checkpoint.
+The engine decides it once for `ExecutionPlans`,
 whose `Linear` holds it beside the calibration for `selectProjection` and
 whose attention plans read it too. Off, every plan is its plan with it on in
 bf16 activations and nothing else of it changes: no chunk runs the int8
@@ -841,13 +966,14 @@ The rules:
    format of most blocks' routers
    (`ops::moeRouterFormat`). Every tile's grouped rows are the step's
    routes', packed (`ops::MoeScratch`). With int8 activations
-   on, a prefill chunk whose dense projections run the
-   [int8-activation tile](#int8-activation-prefill) runs its experts on int8
-   passes too where every block's experts are resident, its routing is one
-   the passes compile (one or two shared slices, SiLU) and each projection's
-   routed and shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`;
-   not Q8_0, which the tile takes for dense projections alone), once its
-   routes average six or more an expert
+   on, a prefill chunk of more than 64 rows on Apple10 or Apple11 can run
+   its experts on the [INT8 tile](#int8-activation-prefill). This requires
+   resident experts or `auto-streamed`, SiLU routing and eligible affine
+   formats for every expert projection
+   (`ops::moeInt8Experts`). Each routed plane can use af4g64, af5g64 or
+   af6g64 independently. Shared slices can also use af8g64 or af8g128.
+   These passes take 32-row tiles once the chunk's routes average six
+   or more per expert
    (`ops::selectMoe`, `MoeConfig::int8Passes`): from 192 rows on
    Qwen3.6-35B-A3B and Qwen3.5-122B-A10B, 256 on Flint's shape and 308 on
    Qwen3.8-Flash-Next's. Smaller chunks and every decode step (rule 1) keep
@@ -1431,31 +1557,85 @@ kernel (or split and reduce), a decode step's single pass of 8 or 16 rows a lane
 
 ### Int8-activation prefill
 
+During Qwen4 prefill, an INT8 hyper-connection up projection with a single
+af6g64 or af8g64 segment can also mix the four streams and quantize the next
+input. The kernel rounds each gate to BF16 before mixing. It uses the gate
+buffer for the low-rank input's codes and scales, leaving the projection
+scratch free for the result. Other layouts keep the separate mix.
+
+When both projections feeding a layer's mixer and FFN use INT8 inputs and
+the preceding branch is still available, the two hyper norms can share a
+single FP32 stream write. The first norm computes the updated values but
+keeps the original streams, branch and injection weights. The second replays
+that update before applying the mixer's contribution. The order of the two
+FP32 updates matters for the next normalization.
+
+The PLE gate reads the value projection from the target's normalized
+rows before the first mix writes them. In prefill the paired FFN norm
+reads the pending branch from `hidden[0]`, the mixer output from
+`hidden[1]` and its weights from the routing weights. Only then does
+a grouped prefill or a prefill sharing the layer workspace reuse
+`hidden[1]` for its compact INT8 table.
+Verify uses `hidden[1]` for its branch and separate final hidden rows.
+
+On Qwen4-35B without a loop or KV spilling, each prefill chunk reuses its
+hidden rows. If the plan reserves INT8 expert workspace, normalized
+rows share `hidden[1]`. For an INT8 pass the FFN mix writes its BF16
+rows to `hidden[0]` and its INT8 table to `hidden[1]` after replay.
+Routing and both expert passes finish before the combine overwrites
+`hidden[0]`.
+
+If the plan uses only staged experts, both hidden views and normalized rows
+share one buffer. The down projection also reuses the padded gather
+buffer once gate and up have read that range of rows. Resident and
+shared rows precede loaded rows, so the ranges stay separate.
+
+The PLE gate reuses the gathered rows once both projections finish.
+The convolution inputs survive through all prefill captures and, in
+verify, through commit and fold. The loop adapter's down projection
+reads its input before the up projection reuses that space for the delta.
+
+The QSA indexer reuses the hyper mix workspace. It consumes the float
+projections before writing scores and finishes every sequence's
+selection before building the block lists. Verify keeps every layer's
+raw keys and pooled block keys for commit and fold. Chunks keep their
+own streams, injection weights, PLE indices, staged embedding rows
+and, on a looped model, anchors and exits.
+
+On Qwen4-35B without a loop, prefill and decode use the runtime's layer
+workspace for the mixer and indexer scratch. This also covers groups of
+up to four chunks when experts stream or KV spills. Each chunk finishes
+routing before the next chunk uses that workspace. Its routing results
+and FFN input stay separate until its expert passes finish.
+The arena reserves the largest of the overlapping regions once.
+The block lists and counts stay separate because attention still needs
+them when it reuses the workspace for QKV. Releasing idle memory drops
+the views and their storage. Restore builds the arena before the views.
+
 On Apple10 and Apple11, which multiply int8 at twice their bf16 rate, a prefill chunk past one
 staged tile (more than 64 rows) of a projection whose quantized segments are all in formats the
 int8 tile decodes runs `LinearTile::GgufPrefillInt8` (`kernels/prefill/gguf_prefill_int8.metal`)
 instead of the bf16 tile (`ProjectionCalibration::prefillInt8`; Apple9, whose int8 matmul runs at
 0.9x its bf16 rate, never), with int8 activations on. Those formats are one list,
 `QUANT_PREFILL_INT8_FORMATS`, which compiles the tile's kernels and is the planner's rule
-(`quant_prefill_int8_format`): MLX affine 4-, 5- and 8-bit in groups of 64 (`af4g64`, `af5g64`,
-`af8g64`) and Q8_0. With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
+(`quant_prefill_int8_format`). The list includes MLX affine 4-, 5-, 6- and 8-bit in groups
+of 64 (`af4g64`, `af5g64`, `af6g64`, `af8g64`), `af8g128` and Q8_0.
+With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
 bit for bit, and the prefill arena holds no codes. `gguf_prefill_int8_quantize` writes each 64-input
 group of each row as int8 codes with its own scale, by the int8-activation rule
 (`kernels/common/int8_activations.h`), which a SwiGLU's up takes from its gate's plan
-(`LinearInput::PrefillInt8`) rather than quantizing the same rows again; the GEMM
-(`gguf_prefill_int8_<format>_<e>`, one dispatch per segment) feeds the weights' 4- or 5-bit codes
+(`LinearInput::PrefillInt8`). The GEMM
+(`gguf_prefill_int8_<format>_<e>`, one dispatch per segment) feeds the weights' 4-, 5- or 6-bit codes
 straight from the planes into int8 `matmul2d` fragments and folds each
 group's affine correction, `(sa s) sum(qa q) + z (sa sum(qa))`, once in fp32. Q8_0's codes are int8
-already: its tile runs a 64-input group as two pairs of fragment steps, each pair one 32-input group
-of the weights, and folds `(sa d) sum(qa q)` per 32-group with that group's `d`. `af8g64` keeps its
-codes in Q8_0's planes and runs Q8_0's steps, its unsigned codes entering the matmul as `q - 128`
-(the top bit flipped) and the group's four steps summed before one affine fold with `z + 128 s` in
-`z`'s place. It reads the codes
-the affine tiles read, in another schedule (a lane's two steps of a 32-group take one uint2 of each
-weight column's plane record), so a fused projection of affine and Q8_0 segments (a checkpoint's
-BF16 projections, loaded as Q8_0 under `--weights auto`, beside its MLX ones) and a SwiGLU of the two still quantize their
-rows once. The weights stay
-exact; only the activations round, per row and group, so an outlier channel costs only its own 64
+already. Its tile processes each 32-input weight group in two steps and folds
+`(sa d) sum(qa q)` with that group's `d`. AF8 uses Q8_0's byte planes with
+the affine four-step schedule. A lane reads 16 consecutive codes and flips the top bit
+so the matmul sees `q - 128`. Each 64-input activation group uses one affine
+fold with `z + 128 s` in place of `z`. The two halves of an `af8g128` weight group
+share the same weight scale and bias. All these formats use the same activation
+layout, so fused segments and paired SwiGLU projections quantize their rows once.
+The weights stay exact. Only the activations round, per row and group, so an outlier channel costs only its own 64
 inputs. A group holding an infinity or a NaN, which its codes alone would round to finite values,
 takes NaN scales, so that its row's outputs are not finite, as the bf16 tile's are: a lane whose
 state went bad still fails alone. A row's prefill results therefore depend on whether its chunk,
@@ -1506,25 +1686,32 @@ and bounds the RMS error it adds over the bf16 tile on dense inputs at 1%, that 
 quantizes once and runs a GEMM per segment, and an up on its gate's codes bitwise its own run;
 `gguf-projection-benchmark` times it as `prefill int8`.
 
-A MoE target's experts run on the same tile in such a chunk where every block's experts are
-resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:
-not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and
-shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`, `quant_moe_int8_format`;
-Qwen3.6-35B-A3B MLX 4-bit, not Flint's af3g64 nor a set with Q8_0 shared experts beside routed
-experts of another format, as the unsloth GGUFs hold them). Q8_0 experts keep the staged passes,
-though the tile takes Q8_0 dense projections: no real model has run them on these passes, whose
-rule of six routes an expert below was measured on af4g64. `gguf_prefill_int8_quantize` rounds
-the chunk's MoE input rows once,
-`moe_gather_int8` copies each route's codes and scales into the grouping's tiles, and
-`moe_expert_int8_<format>_<gate|up|down>` (`kernels/shared/moe_int8.metal`) run the tile over them,
-each tile's expert reached as the staged passes reach it, with the SwiGLU intermediate rounded by the
-same rule before down. A chunk takes these passes once its routes average six or more an expert
+A MoE target uses the same tile when all experts are resident or
+`--activations auto-streamed` is set, the routing
+supports SiLU, and each routed projection uses af4g64, af5g64 or af6g64
+(`ops::moeInt8Experts`, `quant_moe_int8_format`). Gate, up and down may have
+different formats. Shared slices also support af8g64 and af8g128.
+Q8_0 experts keep the staged passes. Under `auto`, streamed experts
+also keep those passes. Under `auto-streamed`, an eligible chunk
+uses one input table for the resident and newly loaded tiles. The first
+pair of passes reads the grouping's slot snapshot. The second pair reads
+the load's slot table after repacking, starting at the first descriptor
+after the resident tiles. Both use the original grouped row offsets.
+`gguf_prefill_int8_quantize` rounds
+the chunk's MoE input rows once if the preceding norm has not already rounded them.
+`moe_expert_int8_gate_up` uses the grouped routes to read each token's codes and scales
+directly. Each SIMD lane maps one of the tile's 32 rows and shares that index across
+the fragment before the dot products begin. The pass rounds its SwiGLU intermediate
+by the same rule and writes it in grouped order for `moe_expert_int8_down`
+(`kernels/shared/moe_int8.metal`). For a tile with at most 16 live rows the
+projection only computes the first 16-row fragment. A chunk takes these
+passes once its routes average six or more an expert
 (`ops::selectMoe`, `kInt8PassRoutesPerExpert`): from 192 rows on Qwen3.6-35B-A3B and
 Qwen3.5-122B-A10B (8 of 256 experts), 256 on Flint's shape (6 of 256) and 308 on
-Qwen3.8-Flash-Next's (10 of 512). Below that the int8 passes are not shorter in every run, since
-the int8 tile runs both 16-row fragments of an expert's tile whatever its live rows; from six on
-they are (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5 Pro, measured on Apple10
-alone). Decode steps, smaller chunks, streamed experts, GGUF experts and other formats keep the
+Qwen3.8-Flash-Next's (10 of 512). The threshold comes from `gguf-moe-benchmark int8`
+on a 32-core M5 Max and a 20-core M5 Pro before the tile could skip the second
+fragment. At six routes or more the INT8 passes were faster in every run.
+Decode steps, smaller chunks, GGUF experts and other unsupported formats keep the
 staged passes, and Apple9 runs none of the int8 tiles. On the 35B MLX the passes take a 2,048-row
 chunk 9% less time on a 32-core M5 Max and 11% on a 20-core M5 Pro, 32K tokens of context 5% and
 8%. With `--activations bf16` every chunk's experts run the staged passes, bit for bit. Against 1.7.0, whose dense
@@ -1532,7 +1719,11 @@ projections already round, the next-token KL over 96 prefixes of six greedy tran
 (the same prefixes scored four at a time: 6.9e-4), the most likely token unchanged at every prefix;
 at 2K and 32K tokens of real text it is about that of a cache hit against a cold prefill (1.7e-2
 against 1.3e-2 at 2K, 6.7e-2 against 6.2e-2 at 32K), and a second turn does not add to it. The
-prefill arena holds the codes, 47 MB at 2,048 rows on the 35B.
+prefill arena holds one quantized input per token. At 2,048 rows on the 35B this takes
+4.5 MiB for the input codes and scales and saves a 40.5 MiB copy across nine routes.
+For this chunk the grouped input holds only 2 MiB of router scores and the
+intermediate holds 10.125 MiB of codes and scales. The arena reserves the
+maximum for each field across all chunk sizes, including smaller staged chunks.
 
 ## Sparse attention
 
@@ -1545,10 +1736,12 @@ from its K/V (`PageStorage::indexOffset`), which its kernels reach through each
 lane's index table (`ops::BlockIndex`, `DecodeTensor::IndexTable`), written as
 its page table is: a page whose K/V went to the SSD keeps its index
 ([KV on the SSD](server.md#kv-on-the-ssd)). A step projects its rows' indexer queries and
-keys, pools the blocks they complete from its rows' keys and, for the tokens
-of a block before its first row, the sequence's pending keys, scores every
-complete block for each row in one MPP product per tile of 8 rows by 32
-blocks, and selects each row's blocks into a bitmap by a radix select of its
+keys and pools the blocks they complete from its rows' keys and, for the tokens
+of a block before its first row, the sequence's pending keys. Each MPP product
+scores up to 16 rows against 64 blocks. Each of eight SIMD groups gathers
+one page's pooled keys. The product reads query heads directly and reuses
+the keys' 16 KiB of threadgroup memory for its fp32 results after every
+group finishes reading the keys. A radix select builds each row's bitmap from its
 scores, 11 bits a pass, the first over the row and the later ones over the
 threshold bin's scores in threadgroup memory, the bitmap written a word per
 simdgroup from ballots (`kernels/shared/block_indexer.metal`). The pending keys,
@@ -1559,10 +1752,11 @@ rows and at each state it captures, and a verify's commit after the path the
 lane accepted. No page holds a raw key. Queries and
 pooled keys rotate by the same target RoPE row (`target_rope_pair`, the
 queries' from the step's tables, a pooled key's at its block's first token),
-with YaRN's frequencies and attention factor when YaRN is on. A row's
-scores and bitmap cover every block of the window the model serves; a prefill
-chunk scores its rows in batches that keep the native window's score scratch,
-256 rows at 256K, 64 at 1,010,000.
+with YaRN's frequencies and attention factor when YaRN is on. The bitmaps
+cover every block of the served window. Prefill reserves about 64 MiB
+for scores and packs each sequence's complete blocks into that space.
+Qwen4-35B scores 256 rows at a time through 262,144 tokens, 128 at
+524,288 and 64 at 1,048,576. Verify scores all its rows at once.
 
 A prompt's rows are committed as they run, so the blocks they complete go
 into the index. A verify lane is a block of rows from its anchor, a chain or a
@@ -1574,11 +1768,11 @@ rows completes holds that row's path's tokens. The row pools it from its path
 (its parents' raw keys back to the anchor, then the pending keys) into its own
 block key, and nothing enters the index during the verify. A row scores the
 blocks complete before the anchor from the index, and the blocks its path
-completes from its path's rows' block keys, in a tile of the same MPP product
-whose keys are the lane's rows' block keys; MPP gives a product's element the
-same bits wherever it sits in the tile (qwen4-kernels checks it on Apple9 to
-11), so a chain's rows score and select bit for bit what its tokens decoded
-one a step would. A row's bitmap names the
+completes from its path's rows' block keys. A verify lane of up to eight
+rows uses an eight-row MPP product for both kinds of tile. The
+`qwen4-kernels` test compares accepted sparse rows' scores bit for bit with
+the same queries run as a prompt and with decoding one token at a time.
+A row's bitmap names the
 blocks of K/V slots it reads: below the anchor's block the blocks it selects,
 from there on the blocks of the slots of its path's rows in blocks it attends,
 which its row mask names (`ops::AttentionBlocks::rowMasks`, a bit per row of
@@ -1608,12 +1802,22 @@ or 8 of a prefill chunk's) attend through one list, the union of
 their blocks in block order, each entry a block and the rows of the tile that
 attend it (`attention_block_lists`, `ops::PagedAttention::addBlockLists`).
 The split kernels (`kernels/shared/sparse_attention.metal`) share a list out
-among their splits in units of 8 blocks, at least 48 a split
-(`SPLASH_SPARSE_SPLIT_BLOCKS`), so that a lane's split count follows its own
-list; each step gathers 8 blocks of keys (4 in BF16), and then their values,
-into threadgroup memory for the MPP QK and PV of the page loop, and the
-softmax masks each row's tokens in blocks the row does not attend and past its
+in units of eight blocks. A tile requests one split per 48 entries
+(`SPLASH_SPARSE_SPLIT_BLOCKS`), or more for short lists to keep up to 32
+splits busy. It caps this count at the plan's limit and rounds each share up
+to a whole unit. The reduce reads only the splits that received entries.
+Each step gathers eight blocks of keys and values (four in BF16) for MPP
+QK and PV. Softmax masks each row's tokens outside its selection or past its
 causal end. A tile without a list attends every block of its history.
+
+The INT8 split for eight query heads per KV head (`_kv2_g8_vt`) uses
+separate 8 KiB stages for keys and values when reading through the page
+table alone. It resolves 32 block addresses and their scales at a time,
+alternating between two sets of slots. After QK it stages the current
+values and the next keys. The barrier after softmax makes both visible, so
+PV and the next QK can run consecutively. The located split, BF16 and
+groups of twelve reuse a single stage, replacing keys with values after QK.
+All paths preserve list order.
 Token-major values make a block's values one contiguous run as its keys are;
 the dense page loop keeps them dimension-major, on which its PV runs faster. A
 layout may also keep an index of its keys (`kv::Layout::indexDimension`), per
@@ -2098,6 +2302,23 @@ passes' outputs). A step's work may run after submitCommandAsync or wait()
 threw (its encoding failed after its first buffers were committed, or the
 watchdog or a shutdown gave the command up), so the work owns what it touches.
 
+The host thread normally polls for up to 5 ms before blocking on the
+event. On a 20-core Apple10 GPU, if macOS reports CPU support for timed
+waits (`FEAT_WFxT`), the runner sets a one-microsecond deadline for
+`WFET` between polls. A wake can be early. The runner always checks the
+Metal event again before doing the host work. With independent GPU work
+beside a step, `EventStep::waitForSignal`
+lets it block immediately. On a 20-core Apple10 GPU with a compact
+2048 × 512 AF5G64 store, this applies to the first load round during
+prefill above 32 rows and [on-demand decode](server.md#streamed-experts)
+at 4–32 rows. The GPU's own wake policy stays the same.
+
+For compact decode loads of 17–32 rows, `CommandGraph::omitNextHostIf`
+checks whether the first round staged every miss. If so, the backend
+skips the first repack and the second host step, including its spin.
+The final repack uses the first round's grid. Only the executed step
+contributes timing. Snapshots and profiling can run both rounds.
+
 Metal fails a command buffer whose event wait is still unmet 5 s after its
 queue reached the wait ("Caused GPU Timeout Error"), and with it the command
 and the engine. The queue reaches a wait as the buffer that holds it is
@@ -2361,6 +2582,14 @@ until serving begins (`/status`: `memory_governor.host_available_bytes` and
 `host_reserve_bytes`; the spare memory and its reserve are
 `host_spare_bytes` and `host_spare_reserve_bytes`, and `host_headroom_bytes`
 is the room above them).
+
+For an automatic streamed PLE cache, both estimates subtract the bytes
+reserved for each unfilled slot's row, ID and two recency links. A stage or prefetch
+publishes the reduced reservation after writing its batch. Each probe reads
+the reservation first, so a concurrent fill stays reserved for that sample.
+Empty slots receive no compression credit. The governor can therefore see
+less available and spare memory than it would after touching every page at
+startup. The process footprint reported under `host_telemetry` stays raw.
 
 ### Memory rules
 
@@ -3048,6 +3277,21 @@ write ([disk tier](#disk-tier)): one a reclaim evicts takes only the points
 used before its own, one published straight to the SSD, the newest, any
 point.
 
+With `OSPLASHMLX_KEEP_EDIT_CHECKPOINT=1`, a long prompt can leave one
+additional rolling checkpoint near its middle for an edit that no longer
+matches the last checkpoint. The extra state can be reclaimed. The pair
+must fit within both 192 MiB and one sixteenth of the dynamic memory
+budget. The feature defaults off. It requires exact FP32 cached state,
+streamed weights, four 2,048-row chunks per command, disk caching disabled
+and a 20-core Apple10 GPU.
+
+Reuse requires a single uncontended text request without a separate prompt
+head or spill. The reader must process at least 2,048 more rows before
+replay, enough to replace the entire draft window. Its first command ends
+where the corresponding cold prefill group would have ended. That keeps
+later groups aligned. A competing request, a memory wait or a closer
+ordinary checkpoint can prevent reuse.
+
 A prompt's head, its system prompt and tools up to where the template opens
 another message (`head_tokens` in the request frame), gets an ordinary state at
 its end on first prefill whenever it lies past where the request resumes,
@@ -3271,6 +3515,21 @@ lane retained ends at that row and its anchor begins them
 ([Drafts](models.md#drafts)). A mask request the server leaves
 unanswered for 5 s fails that request with the retryable `mask_timeout` (HTTP
 503), so a stalled grammar cannot hold the batch's command.
+
+A batch of one constrained lane on a 20-core Apple10 GPU can defer
+the vocabulary projection to commit. This requires the 40-layer MLX affine
+Qwen4-35B with a plain, unsplit AF8G64 head. Steps with active sampling
+penalties or reads of spilled KV keep the full projection in the forward
+pass. With streamed experts, automatic verification estimates the cost of
+constrained steps from the time they actually take, including any full
+projection needed for a broad mask.
+
+Mask zero validates the anchor. For row `i`, mask `i + 1` selects tokens.
+The head computes each 32-token tile needed by any row on any branch
+and writes zero to the other tiles. If the union covers more than 7/8
+of the tiles or the lane abandons the mask, the head runs in full.
+If a retained token ID falls outside the vocabulary, the runtime reruns
+only the full head for diagnostics.
 
 Prefill takes the ready lanes of the most urgent priority. Within it a
 request that its runtime's lanes less one prefill commands in a row served

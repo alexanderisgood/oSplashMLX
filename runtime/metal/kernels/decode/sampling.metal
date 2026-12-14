@@ -308,6 +308,10 @@ struct DrawScratch {
   uint excluded[SPLASH_DRAFT_CANDIDATES];
 };
 
+inline uint key_pivot(uint lo, uint hi, uint pivot) {
+  return lo + uint(ulong(hi - lo) * (pivot + 1) / (kKeyPivots + 1));
+}
+
 // Pivots inside [lo, hi) that split the bracket. The tie order splits its
 // keys evenly. In logit order the last kKeyPivots do, so a pass keeps at
 // most a fifth of the bracket's keys, rounded up, and a search ends within
@@ -318,8 +322,8 @@ struct DrawScratch {
 template <class Order>
 inline void place_pivots(Order order, Bracket bracket, float temperature,
                          thread uint (&pivots)[kPivots]) {
-  const ulong width = bracket.hi - bracket.lo;
   if (!order.by_logit) {
+    const ulong width = bracket.hi - bracket.lo;
     for (uint pivot = 0; pivot < kPivots; ++pivot)
       pivots[pivot] = bracket.lo + uint(width * (pivot + 1) / (kPivots + 1));
     return;
@@ -335,8 +339,7 @@ inline void place_pivots(Order order, Bracket bracket, float temperature,
     pivots[pivot] = clamp(logit_key(value), bracket.lo, bracket.hi - 1);
   }
   for (uint pivot = 0; pivot < kKeyPivots; ++pivot)
-    pivots[kScaled + pivot] =
-        bracket.lo + uint(width * (pivot + 1) / (kKeyPivots + 1));
+    pivots[kScaled + pivot] = key_pivot(bracket.lo, bracket.hi, pivot);
 }
 
 // The count and, with Masses, the mass of the admitted tokens at or before
@@ -423,17 +426,164 @@ inline Measure measure_at_or_above(TargetRow row, OrderBoundary floor,
   return measure;
 }
 
+// Try the first count pass on an unrestricted row. Its actual pivots
+// bracket the minimum shard maximum. Count both ends and the two integer
+// pivots around that same key in the next bracket. A pivot with k through
+// W tokens certifies a ranked result, since narrow can only raise lo.
+// Only use a second-pass witness if the exact first bracket needs another
+// pass. No floating-point pivot is predicted or calculated twice.
+inline bool narrow_small(TargetRow row, thread Bracket &bracket,
+                         thread const uint (&pivots)[kPivots], uint threshold,
+                         uint k, thread bool &gathered,
+                         threadgroup VocabularyScratch &scratch,
+                         uint thread_index, uint lane, uint simd_group) {
+  uint low = bracket.lo, high = bracket.hi;
+  for (uint i = 0; i < kPivots; ++i) {
+    if (pivots[i] <= threshold)
+      low = max(low, pivots[i]);
+    else
+      high = min(high, pivots[i]);
+  }
+  // If the minimum shard maximum was too high, the previous first-pass
+  // pivot can still give the exact bracket without measuring all 15.
+  uint previous = bracket.lo;
+  for (uint i = 0; i < kPivots; ++i)
+    if (pivots[i] < low)
+      previous = max(previous, pivots[i]);
+  uint inner_low = low, inner_high = high;
+  for (uint i = 0; i < kKeyPivots; ++i) {
+    const uint key = key_pivot(low, high, i);
+    if (key <= threshold)
+      inner_low = max(inner_low, key);
+    else
+      inner_high = min(inner_high, key);
+  }
+  if (thread_index == 0)
+    atomic_store_explicit(&scratch.gathered, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr uint N = 5;
+  const uint bounds[N] = {low, high, inner_low, inner_high, previous};
+  uint counts[N] = {};
+  uint bad = 0;
+  // Buffer views need only be float aligned.
+  device const packed_float4 *vectors =
+      reinterpret_cast<device const packed_float4 *>(row.logits);
+  for (uint quad = thread_index; quad < row.vocabulary / 4; quad += kVocabularyThreads) {
+    const float4 values = float4(vectors[quad]);
+    uint4 keys;
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      keys[j] = logit_key(values[j]);
+      const uint bits = as_type<uint>(values[j]);
+      const uint magnitude = bits & 0x7fffffffu;
+      // Negative infinity has exactly kLowestKey and zero weight.
+      bad |= uint((magnitude >= 0x7f800000u && bits != 0xff800000u) ||
+                  (magnitude && magnitude < 0x00800000u));
+      counts[0] += uint(keys[j] >= low);
+      counts[2] += uint(keys[j] >= inner_low);
+      counts[4] += uint(keys[j] >= previous);
+    }
+    if (!any(keys >= uint4(threshold)))
+      continue;
+    // Keep counting after an overflow but avoid further contention.
+    const bool full =
+        atomic_load_explicit(&scratch.gathered, memory_order_relaxed) > kVocabularyThreads;
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      if (keys[j] < threshold)
+        continue;
+      // Both upper pivots are strictly above the gather threshold.
+      counts[1] += uint(keys[j] >= high);
+      counts[3] += uint(keys[j] >= inner_high);
+      if (full)
+        continue;
+      const uint slot = atomic_fetch_add_explicit(&scratch.gathered, 1u, memory_order_relaxed);
+      if (slot < kVocabularyThreads) {
+        scratch.keys[slot] = keys[j];
+        scratch.ids[slot] = 4 * quad + j;
+      }
+    }
+  }
+  for (uint p = 0; p < N; ++p) {
+    const uint count = simd_sum(counts[p]);
+    if (!lane)
+      scratch.counts[simd_group][p] = count;
+  }
+  bad = simd_max(bad);
+  if (!lane)
+    scratch.counts[simd_group][N] = bad;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  static_assert(kVocabularySimdgroups == 32 && N + 1 < kPivots);
+  if (!simd_group) {
+    for (uint p = 0; p < N; ++p)
+      counts[p] = simd_sum(scratch.counts[lane][p]);
+    bad = simd_max(scratch.counts[lane][N]);
+    if (!lane) {
+      for (uint p = 0; p < N; ++p)
+        scratch.total_counts[p] = counts[p];
+      scratch.total_counts[N] = bad;
+      scratch.total_counts[N + 1] = atomic_load_explicit(&scratch.gathered, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint p = 0; p < N; ++p)
+    counts[p] = scratch.total_counts[p];
+  bad = scratch.total_counts[N];
+  const uint n = scratch.total_counts[N + 1];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (bad || counts[4] < k || counts[1] > kVocabularyThreads)
+    return false;
+  if (counts[0] < k) {
+    bracket.lo = previous;
+    bracket.hi = low;
+    bracket.lo_count = counts[4];
+    bracket.hi_count = counts[0];
+    return true;
+  }
+  gathered = n >= k && n <= kVocabularyThreads;
+  if (counts[1] >= k) {
+    bracket.lo = high;
+    bracket.lo_count = counts[1];
+    return true;
+  }
+  // The kth key lies in [low, high). This is the exact first bracket,
+  // including hi_count for any unranked resolution.
+  bracket.lo = low;
+  bracket.hi = high;
+  bracket.lo_count = counts[0];
+  bracket.hi_count = counts[1];
+  if (bracket.tokens() > kVocabularyThreads && high - low > 1) {
+    for (uint p = 2; p < 4; ++p) {
+      if (counts[p] >= k && counts[p] <= kVocabularyThreads) {
+        bracket.lo = bounds[p];
+        bracket.lo_count = counts[p];
+      }
+    }
+  }
+  return true;
+}
+
 // Narrows the bracket until it holds at most one token per thread or a
 // single key.
-template <class Order, class Target>
+template <bool SmallTopK, class Order, class Target>
 inline Bracket narrow(TargetRow row, Order order, OrderBoundary floor,
                       Bracket bracket, Target target,
                       threadgroup VocabularyScratch &scratch,
-                      uint thread_index, uint lane, uint simd_group) {
+                      uint thread_index, uint lane, uint simd_group,
+                      uint threshold = kNoKey, thread bool *gathered = nullptr) {
   while (bracket.tokens() > kVocabularyThreads &&
          bracket.hi - bracket.lo > 1) {
     uint pivots[kPivots];
     place_pivots(order, bracket, row.temperature, pivots);
+    if constexpr (SmallTopK && Order::by_logit && !Target::by_mass) {
+      if (threshold != kNoKey) {
+        const uint key = threshold;
+        threshold = kNoKey;
+        if (narrow_small(row, bracket, pivots, key, target.count + 1,
+                         *gathered, scratch, thread_index, lane, simd_group))
+          continue;
+      }
+    }
     measure_pivots<Target::by_mass>(row, order, floor, pivots, scratch,
                                     thread_index, lane, simd_group);
     // The highest pivot whose measure exceeds the target and the lowest one
@@ -470,19 +620,23 @@ inline Bracket narrow(TargetRow row, Order order, OrderBoundary floor,
 // at hi as measure_pivots would have, or, when every token from lo up fits
 // the group, gathers them all and adds them from the first, which leaves the
 // tokens it keeps ranked in the scratch (Selection::ranked).
-template <class Order, class Target>
+template <bool SmallTopK, class Order, class Target>
 inline Selection resolve(TargetRow row, Order order, OrderBoundary floor,
                          Bracket bracket, Target target,
                          threadgroup VocabularyScratch &scratch,
-                         uint thread_index, uint lane, uint simd_group) {
+                         uint thread_index, uint lane, uint simd_group,
+                         bool gathered_top = false) {
   constexpr bool unmeasured = Order::by_logit && !Target::by_mass;
   const bool ranked = unmeasured && bracket.lo_count <= kVocabularyThreads;
   const bool measures = unmeasured && !ranked;
-  if (thread_index == 0)
+  // A complete threshold gather has the same first k, even if narrow
+  // subsequently chose a different lo. Only ranked sums may use it.
+  const bool ready = SmallTopK && ranked && gathered_top;
+  if (!ready && thread_index == 0)
     atomic_store_explicit(&scratch.gathered, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float above = 0.0f;
-  for (uint token = thread_index; token < row.vocabulary;
+  for (uint token = ready ? row.vocabulary : thread_index; token < row.vocabulary;
        token += kVocabularyThreads) {
     const float value = row.logits[token];
     const uint key = order.key(value, token);
@@ -558,16 +712,18 @@ inline Selection resolve(TargetRow row, Order order, OrderBoundary floor,
 
 // The last token the target keeps among the admitted tokens at or before
 // the floor, starting from a bracket in logit order.
-template <class Target>
+template <bool SmallTopK, class Target>
 inline Selection select_last(TargetRow row, OrderBoundary floor,
                              Bracket bracket, Target target,
                              threadgroup VocabularyScratch &scratch,
-                             uint thread_index, uint lane, uint simd_group) {
-  bracket = narrow(row, LogitOrder{}, floor, bracket, target, scratch,
-                   thread_index, lane, simd_group);
+                             uint thread_index, uint lane, uint simd_group,
+                             uint threshold = kNoKey) {
+  bool gathered = false;
+  bracket = narrow<SmallTopK>(row, LogitOrder{}, floor, bracket, target, scratch,
+                              thread_index, lane, simd_group, threshold, &gathered);
   if (bracket.tokens() <= kVocabularyThreads)
-    return resolve(row, LogitOrder{}, floor, bracket, target, scratch,
-                   thread_index, lane, simd_group);
+    return resolve<SmallTopK>(row, LogitOrder{}, floor, bracket, target, scratch,
+                              thread_index, lane, simd_group, gathered);
   // More tokens tie at one logit than a group gathers: the target keeps its
   // first ones by id, each of the same weight, after the mass above them,
   // which a count search measures in one more pass.
@@ -590,10 +746,10 @@ inline Selection select_last(TargetRow row, OrderBoundary floor,
     const TieOrder order{bracket.lo, row.vocabulary};
     const CountTarget first{keep - 1};
     Bracket tied{1, row.vocabulary + 1, ties, 0, 0.0f, 0.0f};
-    tied = narrow(row, order, floor, tied, first, scratch, thread_index, lane,
-                  simd_group);
-    last = resolve(row, order, floor, tied, first, scratch, thread_index, lane,
-                   simd_group)
+    tied = narrow<false>(row, order, floor, tied, first, scratch, thread_index,
+                         lane, simd_group);
+    last = resolve<false>(row, order, floor, tied, first, scratch, thread_index,
+                          lane, simd_group)
                .last.last;
   }
   return {{bracket.lo, last}, bracket.hi_count + keep,
@@ -607,8 +763,10 @@ inline Selection select_last(TargetRow row, OrderBoundary floor,
 // the nucleus in that order, with the sums it was selected with; otherwise
 // the nucleus is searched for. A row that keeps every admitted token ends at
 // {kNoKey, 0}.
+template <bool SmallTopK>
 inline OrderBoundary distribution_end(TargetRow row, float min_p, uint top_k,
                                       float top_p, float mass, uint admitted,
+                                      uint threshold,
                                       threadgroup VocabularyScratch &scratch,
                                       uint thread_index, uint lane,
                                       uint simd_group) {
@@ -633,9 +791,9 @@ inline OrderBoundary distribution_end(TargetRow row, float min_p, uint top_k,
   if (top_k < bracket.lo_count) {
     // A min_p cut ends on a whole key, which the bracket bounds from below,
     // so this search needs no floor.
-    const Selection top = select_last(row, {kNoKey, 0}, bracket,
-                                      CountTarget{top_k - 1}, scratch,
-                                      thread_index, lane, simd_group);
+    const Selection top = select_last<SmallTopK>(
+        row, {kNoKey, 0}, bracket, CountTarget{top_k - 1}, scratch,
+        thread_index, lane, simd_group, threshold);
     end = top.last;
     if (top.ranked && top_p < 1.0f) {
       // Every thread reads the selection before the walk rewrites it.
@@ -661,8 +819,8 @@ inline OrderBoundary distribution_end(TargetRow row, float min_p, uint top_k,
     bracket.lo_mass = top.mass;
   }
   if (top_p < 1.0f)
-    end = select_last(row, end, bracket, MassTarget{top_p * bracket.lo_mass},
-                      scratch, thread_index, lane, simd_group)
+    end = select_last<false>(row, end, bracket, MassTarget{top_p * bracket.lo_mass},
+                             scratch, thread_index, lane, simd_group)
               .last;
   return end;
 }
@@ -888,6 +1046,7 @@ inline bool vocabulary_draw(
 // shard order into the row's largest admitted logit, softmax denominator and
 // admitted count, then the search. The record keeps the maximum and the
 // end, which the draw reads.
+template <bool SmallTopK>
 inline void search_row(TargetRow row, device const TargetShardMass *masses,
                        float min_p, uint top_k, float top_p,
                        device TargetVocabularyRow &record,
@@ -896,16 +1055,28 @@ inline void search_row(TargetRow row, device const TargetShardMass *masses,
   const TargetShardMass merged =
       merge_masses(masses, SPLASH_TARGET_SAMPLING_SHARDS, row.temperature);
   row.maximum = merged.maximum;
-  const OrderBoundary end =
-      distribution_end(row, min_p, top_k, top_p, merged.sum, merged.admitted,
-                       scratch, thread_index, lane, simd_group);
+  uint threshold = kNoKey;
+  if (SmallTopK && top_k >= 2 && top_k <= 20 &&
+      (as_type<uint>(min_p) << 1) == 0u && !row.constrained &&
+      !row.exclude_stop && row.vocabulary % 4 == 0) {
+    threshold = logit_key(row.maximum);
+    for (uint shard = 0; shard < SPLASH_TARGET_SAMPLING_SHARDS; ++shard)
+      threshold = min(threshold, logit_key(masses[shard].maximum));
+    if (threshold >= logit_key(row.maximum))
+      threshold = kNoKey;
+  }
+  const OrderBoundary end = distribution_end<SmallTopK>(
+      row, min_p, top_k, top_p, merged.sum, merged.admitted, threshold,
+      scratch, thread_index, lane, simd_group);
   if (thread_index == 0)
     record = {merged.maximum, end.key, end.last};
 }
 
 // Where the distribution of each selected row of the sampled lanes ends, one
-// group per row.
-kernel void decode_sample_vocabulary_search(
+// group per row. The ordinary entry instantiates neither the short count
+// pass nor its gather reuse, keeping its register requirements independent.
+template <bool SmallTopK>
+kernel void sample_vocabulary_search(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
     device const TargetShardMass *partial_masses [[buffer(2)]],
@@ -921,11 +1092,21 @@ kernel void decode_sample_vocabulary_search(
   if (!selects(params, lane_rows, batch, index, true))
     return;
   const uint s = selected_logits_row(lane_rows, batch, index);
-  search_row(selected_row(logits, token_mask, params, lane_rows, batch, index),
-             partial_masses + ulong(s) * SPLASH_TARGET_SAMPLING_SHARDS,
-             params.min_p[batch], params.top_k[batch], params.top_p[batch],
-             vocabulary_rows[s], scratch, thread_index, lane, simd_group);
+  search_row<SmallTopK>(
+      selected_row(logits, token_mask, params, lane_rows, batch, index),
+      partial_masses + ulong(s) * SPLASH_TARGET_SAMPLING_SHARDS,
+      params.min_p[batch], params.top_k[batch], params.top_p[batch],
+      vocabulary_rows[s], scratch, thread_index, lane, simd_group);
 }
+
+using VocabularySearchKernel = void(
+    device const float *, device const uint *, device const TargetShardMass *,
+    device TargetVocabularyRow *, device const SplashLaneRows *,
+    constant TargetSamplingParams &, uint2, uint, uint, uint);
+template [[host_name("decode_sample_vocabulary_search")]] kernel VocabularySearchKernel
+    sample_vocabulary_search<false>;
+template [[host_name("decode_sample_vocabulary_search_small_k")]] kernel VocabularySearchKernel
+    sample_vocabulary_search<true>;
 
 // The selection of each selected row of the sampled lanes, kVocabularyGroups
 // groups per row: row i of a lane draws with the lane's uniform i, and a

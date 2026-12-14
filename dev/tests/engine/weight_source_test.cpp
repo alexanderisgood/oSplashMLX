@@ -6,9 +6,11 @@
 #include "model/WeightSource.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -32,6 +34,46 @@ void readsTensorDataAfterItsOffset(const std::filesystem::path &path) {
   const SourceTensor tensor{&source, "U8", {4}, 2, 4};
   rejects([&] { tensor.read(2, bytes); }, "out of bounds", "a read past a tensor was accepted");
   rejects([&] { source.setDataOffset(kBytes.size() + 1); }, "starts past its end", "data past the file was accepted");
+}
+
+void cachedReadsKeepTheOpenedFile(const std::filesystem::path &root) {
+  const auto path = root / "cached", link = root / "link", moved = root / "moved";
+  splash::test::writeFile(path, kBytes);
+  std::filesystem::create_symlink(path.filename(), link);
+  WeightSource source(link);
+  source.setDataOffset(2);
+  auto cached = source.openCachedForRandomReads();
+  require(cached && cached->identity() == source.identity(), "no cached reader for an unchanged shard");
+  const int fd = cached->descriptor(), flags = fcntl(fd, F_GETFD);
+  require(flags >= 0 && (flags & FD_CLOEXEC), "cached reader would survive exec");
+  require(lseek(fd, 4, SEEK_SET) == 4 && lseek(source.descriptor(), 0, SEEK_CUR) == 0,
+          "cached reads share the source's open file description");
+  std::filesystem::rename(path, moved);
+  splash::test::writeFile(path, std::vector<uint8_t>(kBytes.size(), 0));
+  std::array<uint8_t, 3> bytes{};
+  cached->readData(1, bytes);
+  require(bytes == std::array<uint8_t, 3>{4, 5, 6}, "cached read lost the data offset or followed a replacement");
+  const auto reopened = source.openCachedForRandomReads();
+  require(!reopened || reopened->identity() == source.identity(), "a renamed source opened its replacement");
+  std::filesystem::resize_file(moved, 1);
+  require(!source.openCachedForRandomReads(), "a cached reader accepted a changed source");
+  rejects([&] { cached->checkUnchanged(); }, "written while", "cached reader missed a source change");
+  cached.reset();
+  require(fcntl(fd, F_GETFD) < 0 && errno == EBADF, "cached descriptor leaked on close");
+}
+
+void vanishedSourceKeepsItsOriginalReader(const std::filesystem::path &root) {
+  const auto path = root / "vanished";
+  splash::test::writeFile(path, kBytes);
+  const WeightSource source(path);
+  std::filesystem::remove(path);
+  require(mkfifo(path.c_str(), 0600) == 0, "cannot replace the unlinked file with a FIFO");
+  const auto cached = source.openCachedForRandomReads();
+  require(!cached || cached->identity() == source.identity(), "a FIFO was used for a weight file");
+  source.checkUnchanged();
+  std::array<uint8_t, 1> byte{};
+  source.readFile(1, byte);
+  require(byte[0] == kBytes[1], "a failed reopen lost the original source");
 }
 
 void aWriteToTheOpenFileIsRejected(const std::filesystem::path &path) {
@@ -76,6 +118,8 @@ int main() {
     const auto path = directory.path() / "source.bin";
     splash::test::writeFile(path, kBytes);
     readsTensorDataAfterItsOffset(path);
+    cachedReadsKeepTheOpenedFile(directory.path());
+    vanishedSourceKeepsItsOriginalReader(directory.path());
     aWriteToTheOpenFileIsRejected(path);
     splash::test::writeFile(path, kBytes);
     aNewFileAtThePathChangesNothing(path);

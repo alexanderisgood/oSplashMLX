@@ -63,18 +63,18 @@ void SlotRecycler::Links::unlink(Order &order, uint32_t at) noexcept {
 }
 
 void SlotRecycler::Links::append(Order &order, uint32_t at) noexcept {
-  previous[at] = order.tail;
-  next[at] = kNone;
-  (order.tail == kNone ? order.head : next[order.tail]) = at;
-  order.tail = at;
-  ++order.count;
+  insertBefore(order, at, kNone);
 }
 
 void SlotRecycler::Links::prepend(Order &order, uint32_t at) noexcept {
-  next[at] = order.head;
-  previous[at] = kNone;
-  (order.head == kNone ? order.tail : previous[order.head]) = at;
-  order.head = at;
+  insertBefore(order, at, order.head);
+}
+
+void SlotRecycler::Links::insertBefore(Order &order, uint32_t at, uint32_t before) noexcept {
+  previous[at] = before == kNone ? order.tail : previous[before];
+  next[at] = before;
+  (previous[at] == kNone ? order.head : next[previous[at]]) = at;
+  (before == kNone ? order.tail : previous[before]) = at;
   ++order.count;
 }
 
@@ -182,11 +182,61 @@ std::optional<uint32_t> SlotRecycler::find(uint64_t key) const noexcept {
 
 void SlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
   lastLoad_[slot] = load;
-  // A scan moves nothing; another use makes a key of T1 frequent.
+  // A scan pins only. A decode hit turns even a scan key into T2.
   if (chunk) return;
   unlink(slot);
   scan_[slot] = 0;
   append(slot, Frequent);
+}
+
+void SlotRecycler::finishWarmup() noexcept {
+  // A warmup with no ARC history can put every key in T1 without
+  // removing any ghosts to maintain the bounds.
+  if (ghosts() || ghostHits_) return;
+  target_ = 0;
+  for (uint32_t slot = recent_.head; slot != kNone; slot = links_.next[slot]) scan_[slot] = 1;
+  // Keep T2's order after T1's so the warmup's recently repeated
+  // keys are still last until the prompt ranks each block.
+  while (frequent_.head != kNone) {
+    const uint32_t slot = frequent_.head;
+    unlink(slot);
+    scan_[slot] = 1;
+    append(slot, Recent);
+  }
+}
+
+void SlotRecycler::rankScans(std::span<const uint32_t> layer, std::span<const uint32_t> ranked,
+                             uint32_t blocks) noexcept {
+  // T1 starts with the scans. Count their slots plus the free ones by
+  // discounting T2 and the ordinary keys at the other end of T1.
+  size_t room = size() - frequent_.count;
+  uint32_t before = kNone;
+  for (uint32_t slot = recent_.tail; slot != kNone && !scan_[slot]; slot = links_.previous[slot]) {
+    --room;
+    before = slot;
+  }
+  // Forget this block's old ranking, including any no longer routed.
+  for (uint32_t slot : layer)
+    if (slot != kNone && scan_[slot]) {
+      links_.unlink(recent_, slot);
+      links_.prepend(recent_, slot);
+    }
+  // Leave a full block for the next scan to stage in. Prefer three
+  // quarters of each other block's share, leaving slack for changes
+  // in the decode working set. Even the hottest scan goes before an
+  // ordinary key. Nothing here changes pins, ghosts or ARC's target.
+  if (blocks < 2 || room <= layer.size()) return;
+  const size_t share = (room - layer.size()) / (blocks - 1);
+  size_t keep = share * 3 / 4;
+  for (uint32_t expert : ranked) {
+    if (!keep) break;
+    const uint32_t slot = layer[expert];
+    if (slot == kNone || !scan_[slot]) continue;
+    links_.unlink(recent_, slot);
+    links_.insertBefore(recent_, slot, before);
+    before = slot;
+    --keep;
+  }
 }
 
 uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {

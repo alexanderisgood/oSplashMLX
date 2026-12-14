@@ -73,6 +73,7 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
         loadedBytes(plan({.streamTable = result.tableBytes != 0, .weights = streams.weights})) - result.loadedBytes +
         residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
+    blocks.applications = layout.layers;
     blocks.blocks = gguf::streamedExperts(
         std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));
     result.expertMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape());

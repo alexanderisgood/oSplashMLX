@@ -63,7 +63,7 @@ struct Shape {
             .valuesTokenMajor = splash::kv::valuesTokenMajorFor(reads), .reads = reads};
   }
   // The split and reduce entries, as the plans name them.
-  std::string split() const { return plan().splitPipeline(); }
+  std::string split(bool located = false) const { return plan().splitPipeline(located); }
   std::string reduce() const { return plan().reducePipeline(); }
 
 private:
@@ -589,7 +589,7 @@ struct DispatchLane {
 Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
                   id<MTLComputePipelineState> split,
                   id<MTLComputePipelineState> reduce, const Case &data,
-                  std::span<const DispatchLane> lanes) {
+                  std::span<const DispatchLane> lanes, bool located = false) {
   const Shape shape = data.shape;
   const auto width = uint32_t(lanes.size());
   const uint32_t splits = data.params.split_count, bound = data.params.row_bound;
@@ -673,6 +673,14 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     [encoder setBuffer:blocks.lists offset:0 atIndex:paramsIndex++];
     [encoder setBuffer:blocks.counts offset:0 atIndex:paramsIndex++];
     [encoder setBuffer:rowMasks offset:0 atIndex:paramsIndex++];
+    if (located) {
+      require(blocks.stride != 0, "located split requires a block list");
+      id<MTLBuffer> locations = makeBuffer(device, blocks.lists.length);
+      std::fill_n(static_cast<uint32_t *>(locations.contents), locations.length / sizeof(uint32_t),
+                  SPLASH_ATTENTION_PAGED);
+      [encoder setBuffer:locations offset:0 atIndex:paramsIndex++];
+      [encoder setBuffer:data.pageTableBuffer offset:0 atIndex:paramsIndex++];
+    }
   }
   [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
   // The kernel reaches the extents only through the page entries.
@@ -1025,6 +1033,33 @@ void growingMaxima(Case &data) {
     data.tokens.push_back(slot * 1237 % 4099);
 }
 
+// The G8 located kernel uses the original single stage. Point every
+// location back at its own page and compare the FP32 partials and statistics
+// too, before BF16 output rounding can hide a discrepancy. Each list skips
+// alternate blocks, ends in a three-token block and has a row that sees only
+// that block. Its first finite maximum may come after several window refills.
+void checkG8Refill(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library,
+                   const Pipelines &pipelines, Shape shape) {
+  const auto located = makePipeline(device, library, shape.split(true));
+  constexpr uint32_t rows = 3;
+  const std::array lanes{DispatchLane{rows, {}}};
+  for (uint32_t count : {31U, 32U, 33U, 63U, 64U, 65U, 129U}) @autoreleasepool {
+    const uint32_t last = 2 * (count - 1);
+    Case data = makeCase(device, shape, last * SPLASH_ATTENTION_BLOCK_TOKENS, rows, 1);
+    growingMaxima(data);
+    fill(data);
+    data.maskWords = last / 32 + 1;
+    data.mask.assign(rows * data.maskWords, 0u);
+    for (uint32_t row = 0; row < rows; ++row)
+      for (uint32_t block = 0; block <= last; block += 2)
+        if (block == last || row == 0 || (row == 1 && block % 6 == 0))
+          data.mask[row * data.maskWords + block / 32] |= 1u << (block % 32);
+    const auto reference = dispatch(device, queue, located, pipelines.reduce, data, lanes, true);
+    const auto buffered = dispatch(device, queue, pipelines.split, pipelines.reduce, data, lanes);
+    requireIdentical(pipelines.splitName, data, 1, reference, buffered, "buffered G8 refill");
+  }
+}
+
 // Keep the CPU reference gates and verify that a second independent
 // submission, and the same pages in one extent, produce identical output and
 // scratch, of a dispatch of `width` lanes of the case's rows.
@@ -1033,40 +1068,44 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
              uint32_t committed, uint32_t activeRows, uint32_t width,
              bool qualityGate = true, uint32_t splits = 32,
              bool qsa = false, bool tree = false, void (*prepare)(Case &) = nullptr) {
-  require(width >= 1 && width <= 4 && activeRows >= 1 && activeRows <= kRows &&
-              splits <= kAttentionMaximumSplits,
-          "invalid attention case");
-  Case data = makeCase(device, shape, committed, activeRows, splits);
-  if (prepare) prepare(data);
-  fill(data);
-  if (qsa) setQsaMask(data);
-  if (tree) {
-    // Siblings at every depth past the anchor's: row r follows kParents[r].
-    constexpr std::array<uint32_t, kRows> kParents{0, 0, 0, 1, 2, 3, 1, 4};
-    for (uint32_t row = 0; row < activeRows; ++row) {
-      const SplashTreeRow parent = row ? data.tree[kParents[row]] : SplashTreeRow{0, SPLASH_TREE_ROOT, 0};
-      data.tree.push_back({(row ? parent.ancestors : 0u) | 1u << row,
-                           static_cast<uint16_t>(row ? kParents[row] : SPLASH_TREE_ROOT),
-                           static_cast<uint16_t>(row ? parent.depth + 1 : 0)});
+  // Shader validation keeps the command's page extents alive until its
+  // autorelease pool drains. Release them before the next history size.
+  @autoreleasepool {
+    require(width >= 1 && width <= 4 && activeRows >= 1 && activeRows <= kRows &&
+                splits <= kAttentionMaximumSplits,
+            "invalid attention case");
+    Case data = makeCase(device, shape, committed, activeRows, splits);
+    if (prepare) prepare(data);
+    fill(data);
+    if (qsa) setQsaMask(data);
+    if (tree) {
+      // Siblings at every depth past the anchor's: row r follows kParents[r].
+      constexpr std::array<uint32_t, kRows> kParents{0, 0, 0, 1, 2, 3, 1, 4};
+      for (uint32_t row = 0; row < activeRows; ++row) {
+        const SplashTreeRow parent = row ? data.tree[kParents[row]] : SplashTreeRow{0, SPLASH_TREE_ROOT, 0};
+        data.tree.push_back({(row ? parent.ancestors : 0u) | 1u << row,
+                             static_cast<uint16_t>(row ? kParents[row] : SPLASH_TREE_ROOT),
+                             static_cast<uint16_t>(row ? parent.depth + 1 : 0)});
+      }
+      // Through QSA masks, row masks that leave out some of a path's rows: a
+      // third of the rows its parent, a third itself.
+      if (qsa)
+        for (uint32_t row = 0; row < activeRows; ++row)
+          data.rowMasks.push_back(row % 3 == 1 ? ~(1u << kParents[row]) : row % 3 == 2 ? ~(1u << row) : ~0u);
     }
-    // Through QSA masks, row masks that leave out some of a path's rows: a
-    // third of the rows its parent, a third itself.
-    if (qsa)
-      for (uint32_t row = 0; row < activeRows; ++row)
-        data.rowMasks.push_back(row % 3 == 1 ? ~(1u << kParents[row]) : row % 3 == 2 ? ~(1u << row) : ~0u);
+    const Case oneExtent = oneExtentCopy(device, data);
+    const std::vector<BFloat16Bits> expectedQ8 = cpuReference(data, true);
+    const std::vector<BFloat16Bits> expectedBf16 = cpuReference(data, false);
+    const std::string name = pipelines.splitName + (qsa ? "_qsa" : "") + (tree ? "_tree" : "");
+    const auto run = [&](const Case &c) { return dispatch(device, queue, pipelines.split, pipelines.reduce, c, width); };
+    const Dispatch first = run(data);
+    checkOutput(data, width, expectedQ8, expectedBf16, first.output, qualityGate, name);
+    const Dispatch repeat = run(data);
+    checkOutput(data, width, expectedQ8, expectedBf16, repeat.output, qualityGate,
+                name + "_repeat");
+    requireIdentical(name, data, width, first, repeat, "attention repeat");
+    requireIdentical(name, data, width, first, run(oneExtent), "attention over one extent");
   }
-  const Case oneExtent = oneExtentCopy(device, data);
-  const std::vector<BFloat16Bits> expectedQ8 = cpuReference(data, true);
-  const std::vector<BFloat16Bits> expectedBf16 = cpuReference(data, false);
-  const std::string name = pipelines.splitName + (qsa ? "_qsa" : "") + (tree ? "_tree" : "");
-  const auto run = [&](const Case &c) { return dispatch(device, queue, pipelines.split, pipelines.reduce, c, width); };
-  const Dispatch first = run(data);
-  checkOutput(data, width, expectedQ8, expectedBf16, first.output, qualityGate, name);
-  const Dispatch repeat = run(data);
-  checkOutput(data, width, expectedQ8, expectedBf16, repeat.output, qualityGate,
-              name + "_repeat");
-  requireIdentical(name, data, width, first, repeat, "attention repeat");
-  requireIdentical(name, data, width, first, run(oneExtent), "attention over one extent");
 }
 
 // Isolate the merge from QK/PV: large differences in maxima, cancellation,
@@ -1093,8 +1132,9 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
           p[index * d + dim] = float(int((split * 71 + dim * 37 + row * 13) % 257) - 128) * 0.125f;
       }
   // The merge of the partials into a poisoned output of a tile's rows, gated
-  // by gates of +inf; a sparse reduce without lists binds another buffer of
-  // the dispatch for their counts, of which it reads nothing.
+  // by gates of +inf. A zero stride ignores counts. A nonzero stride with
+  // zero entries must ignore every nonzero partial and write zeros.
+  id<MTLBuffer> counts = shape.sparse() ? makeBuffer(device, sizeof(uint32_t)) : nil;
   id<MTLBuffer> layout = makeBuffer(device, sizeof(SplashLaneRows));
   *static_cast<SplashLaneRows *>(layout.contents) = {0, activeRows};
   id<MTLBuffer> packed = identityGates(device, shape, kRows);
@@ -1112,7 +1152,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
     [encoder setBuffer:layout offset:0 atIndex:6];
     NSUInteger paramsIndex = 7;
     if (shape.sparse())
-      [encoder setBuffer:partials offset:0 atIndex:paramsIndex++];
+      [encoder setBuffer:counts offset:0 atIndex:paramsIndex++];
     [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
     [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, m, 1)
            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1123,7 +1163,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
   // The fp64 merge of each active row, and the poison kept in the inactive
   // rows: fused row `row` of KV head `head` is query head head x group +
   // row % group of output row row / group.
-  const auto check = [&](id<MTLBuffer> output) {
+  const auto check = [&](id<MTLBuffer> output, bool emptyList = false) {
     const auto *out = static_cast<const BFloat16Bits *>(output.contents);
     for (uint32_t head = 0; head < shape.kvHeads; ++head)
       for (uint32_t row = 0; row < m; ++row) {
@@ -1134,6 +1174,11 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
         if (!active) {
           for (uint32_t dim = 0; dim < d; ++dim)
             require(out[offset + dim] == 0xa5a5, "attention merge wrote an inactive row");
+          continue;
+        }
+        if (emptyList) {
+          for (uint32_t dim = 0; dim < d; ++dim)
+            require(bfloat16ToFloat(out[offset + dim]) == 0.0f, "empty sparse list read a stale partial");
           continue;
         }
         double maximum = -INFINITY;
@@ -1176,6 +1221,10 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
                         .block_stride = 0,
                         .block_list = 0};
   check(reduce(params));
+  if (shape.sparse() && activeRows == 1 && (splits == 1 || splits == 32)) {
+    params.sequence[0].block_stride = 1;
+    check(reduce(params), true);
+  }
 }
 
 void run(const char *libraryPath) {
@@ -1190,13 +1239,17 @@ void run(const char *libraryPath) {
   if (!library)
     throw std::runtime_error(error.localizedDescription.UTF8String);
   id<MTLCommandQueue> queue = [device newCommandQueue];
-  for (const Shape shape : kShapes) {
+  for (const Shape shape : kShapes) @autoreleasepool {
     // The INT8-query entries share their geometry's reduce.
     if (!shape.int8Queries)
       for (uint32_t splits : {1U, 3U, 7U, 32U, 65U, 128U}) {
         checkReduce(device, queue, library, shape, splits, kRows);
         checkReduce(device, queue, library, shape, splits, 1);
       }
+    // Both sides of the G8 reducer's one-SIMD-group limit, with a partial tile.
+    if (shape.sparse() && shape.queryHeadsPerKvHead == 8)
+      for (uint32_t splits : {2U, 31U, 33U})
+        checkReduce(device, queue, library, shape, splits, 5);
     const Pipelines pipelines = makePipelines(device, library, shape);
     for (uint32_t width = 1; width <= 4; ++width)
       runCase(device, queue, pipelines, shape, 127, 8, width);
@@ -1249,7 +1302,8 @@ void run(const char *libraryPath) {
     // read that page whole below their first rows, off their paths' rows
     // too.
     raggedTrees(device, queue, pipelines, shape, 120, 32, true);
-    if (shape.queryHeadsPerKvHead == 12) {
+    if (shape.sparse()) {
+      if (shape.queryHeadsPerKvHead == 8) checkG8Refill(device, queue, library, pipelines, shape);
       // Tree rows through QSA lists and row masks, causal and sparse, and
       // against their paths as chains.
       runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true, true);

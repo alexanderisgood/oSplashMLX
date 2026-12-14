@@ -23,7 +23,11 @@
 // resident costs GPU time, so they are few. A size of several blocks
 // streams: its slots are recycled across its blocks by adaptive replacement
 // (SlotRecycler), which keeps the experts decode steps route again and
-// again, and recycles a long prefill chunk's loads first. A size of one
+// again, and recycles a long prefill chunk's loads first. For blocks with
+// stored MLX planes, a long chunk also orders those prefill-only slots
+// by how many rows routed each expert. A fraction of each block's share
+// goes last so earlier blocks can still reuse their busiest experts when
+// decode starts. The share adjusts to the room decode leaves. A size of one
 // block (a layer whose experts take formats no other layer's do, as a
 // dynamic quantization leaves some) holds every one of its experts, in its
 // floor chunk alone: they are read when the store is built or restored, and
@@ -36,9 +40,14 @@
 // of them into places of the store's staging, then a repack
 // (moe_expert_load) of those places into their slots. A load of at most 32
 // rows (a decode step's, or a prompt chunk's of so few rows)
-// is one round over every place; any other load stages half the places a
-// round, as many rounds as its rows may need, so that the other half is free
-// for the read-ahead below while the GPU repacks. A run of consecutive
+// normally takes one round over every place. A larger load stages half
+// the places per round. A uniform direct AF5G64 store with 256 experts
+// and top eight, through 92 layer applications, uses 128 jobs per
+// round even on a cycle, plus one place
+// per background reader for unfinished reads. Its 17 to 32 row cycles
+// schedule two rounds. When the first decode step stages all the misses,
+// the final repack can consume those jobs directly. In that case the
+// first repack and second host step are omitted. A run of consecutive
 // experts' rows that a file stores as they are is read straight from it
 // (F_NOCACHE without the buffer cache): its bytes widened to whole pages, into
 // places that start on a page, and the repack starts from the rows' offset
@@ -54,13 +63,25 @@
 // of its next round, or after a cycle's load's round the next block's experts
 // that are likely routed and not resident, those the next block's router
 // picks from the rows this block's input routes (the rows change little from
-// block to block), by their summed routing weights. A long chunk (rows * topK
-// >= 3 * experts) routes nearly every expert of the next block: one more host
-// step after its last repack reads them ahead into the whole staging, while
-// the GPU runs this block's experts and the next block's mixing. The next
-// round stops the read-ahead and takes over the experts it routes where they
-// are, reading what the readers had not (or failed to: a read ahead of an
-// expert no step routes is no failure).
+// block to block), by their summed routing weights. Decode can skip that
+// prediction when all three AF5G64 projections in the next block read
+// stored MLX planes and live chunks hold at least half the experts of
+// that size. The limit is eight rows. It rises to 32 for compact stores
+// on a 20-core Apple10 GPU with 2048 hidden and 512 intermediate values.
+// Demand reads still stage every miss. Long chunks (rows * topK >= 3 *
+// experts) keep read-ahead. Eligible single-request prefill groups can
+// narrow it to the previous group's routes at the same layer, even
+// across a command boundary (selectPromptRoutes). One more host step after
+// its last repack starts reading the next block's missing experts into the
+// whole staging while the GPU runs this block's experts and the next block's
+// mixing. The next round halts the read-ahead, keeps the places of routed
+// experts whose reads began, and reads their remaining or failed pieces.
+// When all three projections use stored planes, an expert whose reads never
+// began rejoins the sorted demand list so adjacent experts can share file
+// reads and boundary pages. A predicted expert the block does not use
+// can keep its place until its reads finish if enough places remain for
+// demand. Otherwise the round waits before reusing that place. A failed
+// read of an unused expert is safe to discard.
 //
 // The live chunks and the staging are memory the engine gives back while
 // idle (model::WeightMemory): released, every slot is free. A restore takes
@@ -122,6 +143,9 @@ struct StreamedBlocks final {
   std::vector<gguf::StreamedExperts> blocks;
   std::shared_ptr<const void> sources;
   std::vector<std::function<void()>> checks;
+  // The target's layer applications, including repeated uses of a
+  // weight layer. Zero when every block runs just once.
+  uint32_t applications = 0;
 };
 
 struct ExpertStoreOptions final {
@@ -172,8 +196,8 @@ public:
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
 
-  // The most rows a decode step routes in one round of loads: a step of more
-  // rows stages its experts in a second round.
+  // The most rows of a predicting cycle. Compact staging can take a
+  // second round at this width without changing which rows verify.
   [[nodiscard]] static uint32_t cycleRows() noexcept;
 
   // Block `block`'s routed segments (the format and size of its size's
@@ -185,6 +209,15 @@ public:
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                const std::function<void()> &beside = {}) const override;
   [[nodiscard]] ExpertStoreStats stats() const;
+  // Before submitting each prefill pass, select the request's route
+  // history for speculative reads. A null owner disables it for this
+  // pass, including when the command holds more than one request.
+  struct PromptRoutes;
+  void selectPromptRoutes(std::shared_ptr<PromptRoutes> *owner, uint64_t first, uint32_t rows);
+  // Called once between the synthetic startup commands and serving.
+  // A ranked store can reuse their weights without giving their routes
+  // the same eviction priority as a request's actual decode steps.
+  void finishWarmup();
   // The bytes its loads read from the sources, of both phases, as the last
   // round published them (ExpertStoreStats::Use::readBytes): a command's
   // reads are what it moved between its submission and its completion.

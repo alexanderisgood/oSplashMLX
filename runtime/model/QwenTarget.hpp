@@ -128,7 +128,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;
   // Whether the blocks' experts take the int8 prefill passes: their routing
-  // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
+  // and formats (ops::moeInt8Experts) and the store policy (RuntimeGeometry::from).
   bool moeInt8Experts = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
@@ -250,6 +250,9 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  // The pending token just past the history, for read-ahead only. Absent
+  // during prefill and when preparing pipelines without running a cycle.
+  std::optional<uint32_t> prefetchAnchor{};
 };
 
 // A run of a prompt chunk's rows, from chunk row `begin`, whose embedding
@@ -294,6 +297,7 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  bool selectScanPerRun = false;
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -310,6 +314,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer gdnBeta;
   metal::MetalBuffer recurrent;
   metal::MetalBuffer gdnHidden;
+  metal::MetalBuffer gdnWy{};
   metal::MetalBuffer gdnOutput;
   metal::MetalBuffer denseGateScratch;
   metal::MetalBuffer denseIntermediate;
@@ -354,6 +359,8 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  // A constrained Qwen4 step may use its final mix in the commit command.
+  bool deferHead = false;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed
@@ -375,6 +382,9 @@ struct QwenTargetPrefillChunk final {
 struct QwenPrefillLayers final {
   uint32_t first = 0;
   uint32_t end = 0;
+  // A single lane can span multiple chunks. The caller will read only
+  // the last chunk's hidden output. Every chunk still writes its state.
+  bool lastChunkOutputOnly = false;
 };
 
 // A decode step's verify input as its draft's selector lays it out on the
@@ -432,6 +442,9 @@ struct QwenTargetFoldBuffers final {
 struct QwenTargetScratchBytes final {
   uint64_t prefill = 0;
   uint64_t decode = 0;
+  // Floor for the region shared with the runtime's layer workspace.
+  // The prefill arena owns those bytes and counts them once.
+  uint64_t shared = 0;
 };
 
 // A layer's FFN, of one kind: its MoE block, null for a dense FFN, and its
@@ -522,7 +535,8 @@ public:
   // prefill scratch the layers after read on, from another command, with no
   // other prefill between. With the last layer, returns each chunk's buffer
   // of its last layer's output rows, and else nothing; of those only each
-  // sequence's last row is sure to be computed (planOutputRows). A decode
+  // sequence's last row is sure to be computed (planOutputRows). With
+  // lastChunkOutputOnly, earlier chunks may return empty buffers. A decode
   // step's one chunk (QwenTargetPrefillChunk::decode) ends in its own head
   // over every row and captures every row the draft reads, in the step's
   // buffers: what this returns of it is unread.
@@ -537,6 +551,8 @@ public:
                                                                    const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                                    QwenPrefillLayers layers,
                                                                    ops::AneFfn *aneFfn = nullptr) = 0;
+  // For pipeline preparation only. Real captures must run inside the layer,
+  // before the next mix can overwrite its convolution rows.
   // Adds what only a state captured inside a prefill sequence's rows runs:
   // for a sequence of the first chunk from auxiliary state `auxiliaryIn`,
   // capturing after its first row into `captured`. That is Flash-Next's PLE
@@ -645,6 +661,8 @@ protected:
     std::vector<uint32_t> readRows{};
     // A decode step's own buffers; none for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
+    // Set only on entry to a final attention layer whose output is unused.
+    bool stateOnly = false;
     [[nodiscard]] uint32_t outputRows() const noexcept {
       return readRows.empty() ? rows : static_cast<uint32_t>(readRows.size());
     }
@@ -689,10 +707,12 @@ protected:
   // so each step's expert work runs through its combine before the next
   // step's begins: the first step's passes over the experts resident before
   // the load run beside its reads (ops::MoE::addResident), each later step's
-  // after the step before it.
+  // after the step before it. A family that supports lastChunkOutputOnly
+  // can ask for the final layer to route and finish only the last step.
   template <class Step, class Layers>
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefillLayers(std::span<Step> steps, const Layers &layers,
-                                                                 QwenPrefillLayers range) const {
+                                                                 QwenPrefillLayers range,
+                                                                 bool lastOnly = false) const {
     if (!range.first)
       for (Step &step : steps) layers.addPrefillBegin(step);
     for (uint32_t index = 0; index < range.first; ++index)
@@ -702,6 +722,11 @@ protected:
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
     for (uint32_t index = range.first; index < range.end; ++index) {
       const uint32_t attentionLayer = steps.front().attentionLayer;
+      auto routed = steps;
+      if (lastOnly && index + 1 == geometry_.layers) {
+        for (Step &step : steps.first(steps.size() - 1)) step.stateOnly = true;
+        routed = steps.last(1);
+      }
       for (Step &step : steps) layers.addPrefillLayer(step, index);
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
@@ -714,13 +739,17 @@ protected:
         steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
       const ops::BlockMoeWeights *ffn = layers.moe(index);
       const bool streams = ffn && ffn->stream;
-      if (streams)
-        ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, [&] {
-          ops::MoE::addResident(steps.front().graph, steps.front().ffn, *ffn, *steps.front().moe);
+      if (streams) {
+        Step &first = routed.front();
+        // Earlier chunks may still hold descriptors of the preceding layer.
+        ffn->stream->addLoad(first.graph, std::span(parts).last(routed.size()), ffn->streamBlock, [&] {
+          ops::MoE::addResident(first.graph, first.ffn, *ffn, *first.moe);
         });
-      for (size_t at = 0; at < steps.size(); ++at) {
-        if (streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
-        layers.addPrefillExperts(steps[at], index);
+      }
+      for (size_t at = 0; at < routed.size(); ++at) {
+        Step &step = routed[at];
+        if (streams && at) ops::MoE::addResident(step.graph, step.ffn, *ffn, *step.moe);
+        layers.addPrefillExperts(step, index);
       }
     }
     std::vector<metal::MetalBuffer> outputs;
@@ -728,7 +757,7 @@ protected:
     outputs.reserve(steps.size());
     for (Step &step : steps) {
       requireLayerPartition(step.gdnLayer, step.attentionLayer);
-      outputs.push_back(layers.addPrefillEnd(step));
+      outputs.push_back(step.stateOnly ? metal::MetalBuffer{} : layers.addPrefillEnd(step));
     }
     return outputs;
   }

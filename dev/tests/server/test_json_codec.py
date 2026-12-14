@@ -9,6 +9,14 @@ from server import json_codec
 
 
 class JsonCodecTests(unittest.TestCase):
+    def test_ascii_event_skips_the_unicode_scan_after_json_escaping(self):
+        event = {"delta": "".join(map(chr, range(128))) + "\\u2028"}
+        expected = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode()
+        with mock.patch.object(json_codec, "_ESCAPED") as escaped:
+            self.assertEqual(json_codec.encode(event), expected)
+            self.assertEqual(json_codec.encoded_size(event), len(expected))
+            escaped.sub.assert_not_called()
+
     def assert_roundtrip(self, value):
         text = json_codec.dumps(value)
         data = json_codec.encode(value)
@@ -41,16 +49,20 @@ class JsonCodecTests(unittest.TestCase):
         self.assertIn(b"\\udfff", data)
 
     def test_fragment_encoding_matches_complete_strings(self):
+        for codepoint in range(128):
+            text = "x" + chr(codepoint) + "y"
+            self.assertEqual(
+                json_codec.string_fragment(text), json_codec.dumps(text)[1:-1]
+            )
         rng = random.Random(42)
         alphabet = 'a中🌍é\x00\n\r\t"\\\x85\u2028\u2029\ud800\udfff'
         for _ in range(1000):
             value = "".join(rng.choices(alphabet, k=rng.randrange(1, 80)))
             split = rng.randrange(len(value) + 1)
             with self.subTest(value=ascii(value), split=split):
-                partial = (
-                    json_codec.dumps(value[:split])[1:-1]
-                    + json_codec.dumps(value[split:])[1:-1]
-                )
+                partial = json_codec.string_fragment(
+                    value[:split]
+                ) + json_codec.string_fragment(value[split:])
                 self.assertEqual(partial, json_codec.dumps(value)[1:-1])
                 self.assert_roundtrip({"text": value})
 

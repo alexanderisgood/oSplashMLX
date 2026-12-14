@@ -193,6 +193,15 @@ template [[host_name("hyper_up_mix_m32_af6g64")]] kernel HyperUpMix hyper_up_mix
   GGUF_MATRIX_AUX(gguf_matrix_r_m##R, EpResidual, F)                                                           \
   GGUF_MATRIX_AUX(gguf_matrix_g_m##R, EpUpWithGate, F)                                                         \
   GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, F)
+kernel void gguf_matrix_masked_f32_m16(GGUF_MATRIX_ARGS, device float *output [[buffer(4)]],
+                                      GGUF_MATRIX_SPLIT_ARGS(5), constant GgufMaskedHeadParams &p [[buffer(7)]],
+                                      GGUF_MATRIX_THREAD_ARGS) {
+  threadgroup gguf_matrix::Shared shared;
+  if (!gguf_head_active(p, output, group.x, sg, lane)) return;
+  gguf_matrix::project<EpNone, 1, float>(input, {w0, w1, meta}, input, output, partials, counters, p.plain,
+                                        group.x, group.y, group.z, sg, lane, shared);
+}
+
 GGUF_MATRIX_ROWS(1, 16)
 GGUF_MATRIX_ROWS(2, 32)
 GGUF_MATRIX_ROWS(3, 48)

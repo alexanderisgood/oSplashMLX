@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/DraftAttention.hpp"
+#include "ops/GDN.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -50,8 +51,11 @@ public:
   // step's rows, DFlashDraft::addContextCommit): draftLinear's in a decode step.
   [[nodiscard]] const Linear &draftDecodeLinear() const noexcept { return draftDecodeLinear_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return linear_.calibration(); }
+  // Read OSPLASH_GDN_WY once at startup. The memory plan, the arena
+  // views and every serving dispatch use the same supported scan.
+  [[nodiscard]] GdnScan gdnPrefillScan() const noexcept { return gdnPrefillScan_; }
   // What the target's plans round to int8 activations, as the start's
-  // precision line names it: `bf16` with int8 activations off; else `auto`
+  // precision line names it: `bf16` with int8 activations off, else `auto` or `auto-streamed`
   // and the int8 paths its plans have selected so far (Int8PathsTaken),
   // which the start reads once warmup has planned every class of chunk and
   // step, and whether its attention of `queryHeads` over `layout`'s pages, in its `paged`
@@ -142,6 +146,7 @@ private:
   Linear decodeLinear_;
   Linear draftLinear_;
   Linear draftDecodeLinear_;
+  GdnScan gdnPrefillScan_;
 };
 
 } // namespace splash::ops
